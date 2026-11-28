@@ -277,6 +277,10 @@ jobs:
               echo "Closed-unmerged event for PR #$pr_number is stale because the PR merged; the merge hook owns cleanup."
               exit 0
             fi
+            if [ -n "$trigger_head_sha" ] && [ "$current_head_sha" != "$trigger_head_sha" ]; then
+              echo "Closed-unmerged event for PR #$pr_number moved from $trigger_head_sha to $current_head_sha; the latest close owns cleanup."
+              exit 0
+            fi
           elif [ "$pr_state" != "open" ]; then
             echo "PR #$pr_number is $pr_state after the debounce; skipping."
             exit 0
