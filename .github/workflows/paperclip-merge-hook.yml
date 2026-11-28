@@ -123,7 +123,7 @@ jobs:
 
           if [ -z "$skip_reason" ]; then
             case "$event_name" in
-              pull_request_target|pull_request_review|pull_request_review_thread)
+              pull_request_target|pull_request_review)
                 jq '.pull_request // empty' "$GITHUB_EVENT_PATH" > pr.json
                 trigger_head_sha=$(jq -r '.head.sha // ""' pr.json)
                 if [ "$event_name" = "pull_request_target" ] && [ "$action" = "closed" ] && [ "$(jq -r '.merged // false' pr.json)" = "false" ]; then
