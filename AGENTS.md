@@ -368,6 +368,11 @@ fork divergence.
     upstream sync can restore them — keep them deleted on merge rather than
     re-adopting them. The only workflows that survive on the fork are the
     test-only `ci.yml` (rule 19) and the fork-added `paperclip-merge-hook.yml`.
+    The merge hook is fork-only automation: besides merge notifications it sends
+    Paperclip readiness signals for open/reopened/synchronized/ready-for-review
+    PRs, submitted reviews, Devin Review commit statuses, CI completion, and
+    still-closed unmerged PRs so terminal cards and `prs.md` entries can be
+    cleaned up. Upstream has no equivalent receiver or cleanup contract.
 22. **`PersonalRecordResponse` has no `id`.** Upstream #1807 dropped the field
     when it rewrote the personal-record endpoints — `GET` returns an unsaved
     fallback record that has no id, so a required `id` 500s the no-record path.
