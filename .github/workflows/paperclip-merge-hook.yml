@@ -171,6 +171,13 @@ jobs:
             fi
           fi
 
+          if [ -z "$skip_reason" ] && { [ "$event_name" = "status" ] || [ "$event_name" = "workflow_run" ]; }; then
+            resolved_pr_head=$(jq -r '.head.sha // ""' pr.json)
+            if [ "$resolved_pr_head" != "$trigger_head_sha" ]; then
+              skip_reason="PR #$pr_number head is $resolved_pr_head, not commit-specific $event_name head $trigger_head_sha; skipping stale event."
+            fi
+          fi
+
           if [ -z "$skip_reason" ]; then
             initial_state=$(jq -r '.state // "open"' pr.json)
             initial_draft=$(jq -r '.draft // false' pr.json)
@@ -201,7 +208,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: paperclip-pr-ready-${{ github.repository }}-${{ needs.resolve_pr.outputs.pr_number }}
+      group: paperclip-pr-ready-${{ github.repository }}-${{ needs.resolve_pr.outputs.pr_number }}-${{ needs.resolve_pr.outputs.trigger_head_sha }}
       cancel-in-progress: true
     steps:
       - name: Debounce and wake Paperclip
@@ -248,7 +255,8 @@ jobs:
           }
 
           # Use the 60s quiet period both as a debounce and as a cancellation window:
-          # when another event for this PR arrives, GitHub cancels this job before it posts.
+          # another event for this PR head cancels this job before it posts. Events for
+          # older heads stay out of the group so a stale job cannot cancel the current push.
           echo "Waiting 60s to collapse bursts of PR/check events for $GITHUB_REPOSITORY#$pr_number ($trigger_head_sha)."
           sleep 60
 
@@ -259,13 +267,21 @@ jobs:
           pr_state=$(jq -r '.state // ""' pr-current.json)
           pr_draft=$(jq -r '.draft // false' pr-current.json)
           pr_merged=$(jq -r '.merged // false' pr-current.json)
+          current_head_sha=$(jq -r '.head.sha // ""' pr-current.json)
           if [ "$closing_unmerged" = "true" ]; then
             if [ "$pr_state" != "closed" ]; then
               echo "Closed-unmerged event for PR #$pr_number is stale because the PR is $pr_state; skipping."
               exit 0
             fi
+            if [ "$pr_merged" = "true" ]; then
+              echo "Closed-unmerged event for PR #$pr_number is stale because the PR merged; the merge hook owns cleanup."
+              exit 0
+            fi
           elif [ "$pr_state" != "open" ]; then
             echo "PR #$pr_number is $pr_state after the debounce; skipping."
+            exit 0
+          elif [ -n "$trigger_head_sha" ] && [ "$current_head_sha" != "$trigger_head_sha" ]; then
+            echo "PR #$pr_number moved from $trigger_head_sha to $current_head_sha during the debounce; skipping stale $event_name."
             exit 0
           fi
           if [ "$pr_state" = "open" ] && [ "$pr_draft" = "true" ]; then
@@ -273,13 +289,6 @@ jobs:
             exit 0
           fi
 
-          current_head_sha=$(jq -r '.head.sha // ""' pr-current.json)
-          if [ "$event_name" = "status" ] || [ "$event_name" = "workflow_run" ]; then
-            if [ "$current_head_sha" != "$trigger_head_sha" ]; then
-              echo "PR #$pr_number moved from $trigger_head_sha to $current_head_sha during the debounce; skipping commit-specific $event_name."
-              exit 0
-            fi
-          fi
           head_sha="$trigger_head_sha"
           if [ -n "$current_head_sha" ]; then
             head_sha="$current_head_sha"
