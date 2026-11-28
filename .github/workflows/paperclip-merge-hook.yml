@@ -1,11 +1,22 @@
 name: paperclip-merge-hook
 on:
   pull_request_target:
-    types: [closed]
-permissions: {}
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_thread:
+    types: [resolved, unresolved]
+  status:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
-  notify:
-    if: github.event.pull_request.merged == true
+  merged:
+    if: github.event_name == 'pull_request_target' && github.event.action == 'closed' && github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -27,6 +38,152 @@ jobs:
             --arg title "$PR_TITLE" --arg url "$PR_URL" --arg base "$PR_BASE" \
             --arg head "$PR_HEAD" --arg merged_by "$MERGED_BY" --arg merge_sha "$MERGE_SHA" \
             '{event:"pr_merged",repo:$repo,number:$number,title:$title,url:$url,base:$base,head:$head,merged_by:$merged_by,merge_sha:$merge_sha}')
+          ts=$(date +%s)
+          sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$HOOK_SECRET" | awk '{print $NF}')
+          curl -fsS --retry 3 --retry-all-errors -X POST "$HOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "X-Paperclip-Timestamp: $ts" -H "X-Paperclip-Signature: $sig" \
+            --data "$body"
+
+  pr_ready:
+    if: github.event_name != 'pull_request_target' || github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: paperclip-pr-ready-${{ github.repository }}-${{ (github.event.pull_request && github.event.pull_request.head.sha) || github.event.sha || github.event.workflow_run.head_sha || github.run_id }}
+      cancel-in-progress: true
+    steps:
+      - name: Debounce and wake Paperclip
+        env:
+          HOOK_URL: ${{ secrets.PAPERCLIP_MERGE_HOOK_URL }}
+          HOOK_SECRET: ${{ secrets.PAPERCLIP_MERGE_HOOK_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${HOOK_URL:-}" ] || [ -z "${HOOK_SECRET:-}" ]; then
+            echo "::warning::paperclip merge-hook secrets are not installed; skipping PR readiness notification"
+            exit 0
+          fi
+
+          event_name="$GITHUB_EVENT_NAME"
+          action=$(jq -r '.action // ""' "$GITHUB_EVENT_PATH")
+          head_sha=""
+          status_context=""
+          status_state=""
+          workflow_name=""
+          workflow_conclusion=""
+          workflow_run_id=""
+          : > pr.json
+
+          fetch_pr_by_number() {
+            curl -fsS --retry 3 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls/$1"
+          }
+
+          resolve_pr_by_head_sha() {
+            curl -fsS --retry 3 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/commits/$head_sha/pulls?per_page=100" \
+              -o associated-prs.json
+            jq --arg sha "$head_sha" '
+              (map(select(.state == "open" and .head.sha == $sha)) | .[0])
+              // (map(select(.state == "open")) | .[0])
+              // empty
+            ' associated-prs.json > pr.json
+          }
+
+          case "$event_name" in
+            pull_request_target|pull_request_review|pull_request_review_thread)
+              jq '.pull_request // empty' "$GITHUB_EVENT_PATH" > pr.json
+              head_sha=$(jq -r '.head.sha // ""' pr.json)
+              ;;
+            status)
+              status_context=$(jq -r '.context // ""' "$GITHUB_EVENT_PATH")
+              status_state=$(jq -r '.state // ""' "$GITHUB_EVENT_PATH")
+              if [ "$status_context" != "Devin Review" ]; then
+                echo "Skipping status context '$status_context'; only 'Devin Review' triggers PR readiness."
+                exit 0
+              fi
+              head_sha=$(jq -r '.sha // ""' "$GITHUB_EVENT_PATH")
+              resolve_pr_by_head_sha
+              ;;
+            workflow_run)
+              workflow_name=$(jq -r '.workflow_run.name // ""' "$GITHUB_EVENT_PATH")
+              workflow_conclusion=$(jq -r '.workflow_run.conclusion // ""' "$GITHUB_EVENT_PATH")
+              workflow_run_id=$(jq -r '.workflow_run.id // empty' "$GITHUB_EVENT_PATH")
+              head_sha=$(jq -r '.workflow_run.head_sha // ""' "$GITHUB_EVENT_PATH")
+              workflow_pr_number=$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")
+              if [ -n "$workflow_pr_number" ]; then
+                fetch_pr_by_number "$workflow_pr_number" > pr.json
+              else
+                resolve_pr_by_head_sha
+              fi
+              ;;
+            *)
+              echo "Skipping unsupported event '$event_name'."
+              exit 0
+              ;;
+          esac
+
+          if [ ! -s pr.json ]; then
+            echo "No open PR found for $event_name head $head_sha; skipping."
+            exit 0
+          fi
+
+          pr_number=$(jq -r '.number // empty' pr.json)
+          if [ -z "$pr_number" ]; then
+            echo "No PR number found for $event_name head $head_sha; skipping."
+            exit 0
+          fi
+          initial_state=$(jq -r '.state // "open"' pr.json)
+          initial_draft=$(jq -r '.draft // false' pr.json)
+          if [ "$initial_state" != "open" ] || [ "$initial_draft" = "true" ]; then
+            echo "PR #$pr_number is $initial_state/draft=$initial_draft; skipping."
+            exit 0
+          fi
+
+          # Use the 60s quiet period both as a debounce and as a cancellation window:
+          # when another event for this head arrives, GitHub cancels this job before it posts.
+          echo "Waiting 60s to collapse bursts of PR/check events for $GITHUB_REPOSITORY#$pr_number ($head_sha)."
+          sleep 60
+
+          # Events can race a close/merge or conversion back to draft. Re-read the PR after
+          # the debounce and only post for an open, non-draft PR.
+          fetch_pr_by_number "$pr_number" > pr-current.json
+          pr_state=$(jq -r '.state // ""' pr-current.json)
+          pr_draft=$(jq -r '.draft // false' pr-current.json)
+          if [ "$pr_state" != "open" ]; then
+            echo "PR #$pr_number is $pr_state after the debounce; skipping."
+            exit 0
+          fi
+          if [ "$pr_draft" = "true" ]; then
+            echo "PR #$pr_number is draft after the debounce; skipping."
+            exit 0
+          fi
+
+          pr_title=$(jq -r '.title // ""' pr-current.json)
+          pr_url=$(jq -r '.html_url // ""' pr-current.json)
+          pr_base=$(jq -r '.base.ref // ""' pr-current.json)
+          pr_head=$(jq -r '.head.ref // ""' pr-current.json)
+          extra='{}'
+          if [ "$event_name" = "status" ]; then
+            extra=$(jq -cn --arg context "$status_context" --arg state "$status_state" '{status_context:$context,status_state:$state}')
+          elif [ "$event_name" = "workflow_run" ]; then
+            extra=$(jq -cn --arg name "$workflow_name" --arg conclusion "$workflow_conclusion" --argjson run_id "${workflow_run_id:-0}" '{workflow_name:$name,workflow_conclusion:$conclusion,workflow_run_id:$run_id}')
+          fi
+
+          body=$(jq -cn \
+            --arg event "$event_name" --arg action "$action" --arg repo "$GITHUB_REPOSITORY" \
+            --argjson pr "$pr_number" --arg head_sha "$head_sha" \
+            --arg title "$pr_title" --arg url "$pr_url" --arg base "$pr_base" --arg head "$pr_head" \
+            --argjson extra "$extra" \
+            '{event:$event,action:$action,repo:$repo,pr:$pr,number:$pr,head_sha:$head_sha,title:$title,url:$url,base:$base,head:$head,draft:false} + $extra')
           ts=$(date +%s)
           sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$HOOK_SECRET" | awk '{print $NF}')
           curl -fsS --retry 3 --retry-all-errors -X POST "$HOOK_URL" \
