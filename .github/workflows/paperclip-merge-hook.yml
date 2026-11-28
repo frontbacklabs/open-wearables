@@ -52,6 +52,7 @@ jobs:
       pr_number: ${{ steps.resolve.outputs.pr_number }}
       trigger_head_sha: ${{ steps.resolve.outputs.trigger_head_sha }}
       closing_unmerged: ${{ steps.resolve.outputs.closing_unmerged }}
+      debounce_key: ${{ steps.resolve.outputs.debounce_key }}
     steps:
       - name: Resolve pull request
         id: resolve
@@ -64,6 +65,7 @@ jobs:
           pr_number=""
           trigger_head_sha=""
           closing_unmerged=false
+          debounce_key=""
           skip_reason=""
           : > pr.json
 
@@ -72,6 +74,7 @@ jobs:
             echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
             echo "trigger_head_sha=$trigger_head_sha" >> "$GITHUB_OUTPUT"
             echo "closing_unmerged=$closing_unmerged" >> "$GITHUB_OUTPUT"
+            echo "debounce_key=$debounce_key" >> "$GITHUB_OUTPUT"
           }
           trap write_outputs EXIT
 
@@ -196,6 +199,12 @@ jobs:
             fi
           fi
 
+          if [ "$closing_unmerged" = "true" ]; then
+            debounce_key="closed"
+          else
+            debounce_key="$trigger_head_sha"
+          fi
+
           if [ "$deliver" = "true" ]; then
             echo "Resolved $event_name to $GITHUB_REPOSITORY#$pr_number; readiness debounce can run."
           else
@@ -208,7 +217,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: paperclip-pr-ready-${{ github.repository }}-${{ needs.resolve_pr.outputs.pr_number }}-${{ needs.resolve_pr.outputs.trigger_head_sha }}
+      group: paperclip-pr-ready-${{ github.repository }}-${{ needs.resolve_pr.outputs.pr_number }}-${{ needs.resolve_pr.outputs.debounce_key }}
       cancel-in-progress: true
     steps:
       - name: Debounce and wake Paperclip
@@ -275,10 +284,6 @@ jobs:
             fi
             if [ "$pr_merged" = "true" ]; then
               echo "Closed-unmerged event for PR #$pr_number is stale because the PR merged; the merge hook owns cleanup."
-              exit 0
-            fi
-            if [ -n "$trigger_head_sha" ] && [ "$current_head_sha" != "$trigger_head_sha" ]; then
-              echo "Closed-unmerged event for PR #$pr_number moved from $trigger_head_sha to $current_head_sha; the latest close owns cleanup."
               exit 0
             fi
           elif [ "$pr_state" != "open" ]; then
