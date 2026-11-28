@@ -4,8 +4,6 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, closed]
   pull_request_review:
     types: [submitted]
-  pull_request_review_thread:
-    types: [resolved, unresolved]
   status:
   workflow_run:
     workflows: ["CI"]
@@ -46,7 +44,7 @@ jobs:
             --data "$body"
 
   pr_ready:
-    if: github.event_name != 'pull_request_target' || github.event.action != 'closed'
+    if: (github.event_name != 'pull_request_target' || github.event.action != 'closed' || github.event.pull_request.merged == false) && (github.event_name != 'status' || github.event.context == 'Devin Review')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
@@ -74,6 +72,7 @@ jobs:
           workflow_name=""
           workflow_conclusion=""
           workflow_run_id=""
+          closing_unmerged=false
           : > pr.json
 
           fetch_pr_by_number() {
@@ -102,6 +101,9 @@ jobs:
             pull_request_target|pull_request_review|pull_request_review_thread)
               jq '.pull_request // empty' "$GITHUB_EVENT_PATH" > pr.json
               head_sha=$(jq -r '.head.sha // ""' pr.json)
+              if [ "$event_name" = "pull_request_target" ] && [ "$action" = "closed" ] && [ "$(jq -r '.merged // false' pr.json)" = "false" ]; then
+                closing_unmerged=true
+              fi
               ;;
             status)
               status_context=$(jq -r '.context // ""' "$GITHUB_EVENT_PATH")
@@ -143,8 +145,14 @@ jobs:
           fi
           initial_state=$(jq -r '.state // "open"' pr.json)
           initial_draft=$(jq -r '.draft // false' pr.json)
-          if [ "$initial_state" != "open" ] || [ "$initial_draft" = "true" ]; then
-            echo "PR #$pr_number is $initial_state/draft=$initial_draft; skipping."
+          if [ "$initial_state" != "open" ]; then
+            if [ "$closing_unmerged" != "true" ] || [ "$initial_state" != "closed" ]; then
+              echo "PR #$pr_number is $initial_state; skipping."
+              exit 0
+            fi
+          fi
+          if [ "$initial_state" = "open" ] && [ "$initial_draft" = "true" ]; then
+            echo "PR #$pr_number is draft; skipping."
             exit 0
           fi
 
@@ -159,12 +167,18 @@ jobs:
           pr_state=$(jq -r '.state // ""' pr-current.json)
           pr_draft=$(jq -r '.draft // false' pr-current.json)
           if [ "$pr_state" != "open" ]; then
-            echo "PR #$pr_number is $pr_state after the debounce; skipping."
-            exit 0
+            if [ "$closing_unmerged" != "true" ] || [ "$pr_state" != "closed" ]; then
+              echo "PR #$pr_number is $pr_state after the debounce; skipping."
+              exit 0
+            fi
           fi
-          if [ "$pr_draft" = "true" ]; then
+          if [ "$pr_state" = "open" ] && [ "$pr_draft" = "true" ]; then
             echo "PR #$pr_number is draft after the debounce; skipping."
             exit 0
+          fi
+          current_head_sha=$(jq -r '.head.sha // ""' pr-current.json)
+          if [ -n "$current_head_sha" ]; then
+            head_sha="$current_head_sha"
           fi
 
           pr_title=$(jq -r '.title // ""' pr-current.json)
