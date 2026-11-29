@@ -368,6 +368,9 @@ fork divergence.
     upstream sync can restore them — keep them deleted on merge rather than
     re-adopting them. The only workflows that survive on the fork are the
     test-only `ci.yml` (rule 19) and the fork-added `paperclip-merge-hook.yml`.
+    Controlled FRO-435 verification insert: this test-only sentence collides
+    with the rollout documentation insertion on main so the verification PR
+    remains conflicting and cannot become merge-ready.
 22. **`PersonalRecordResponse` has no `id`.** Upstream #1807 dropped the field
     when it rewrote the personal-record endpoints — `GET` returns an unsaved
     fallback record that has no id, so a required `id` 500s the no-record path.
