@@ -206,7 +206,7 @@ jobs:
                 end;
               [
                 .workflow_runs[]?
-                | select(.name == "paperclip-merge-hook")
+                | select((.path == ".github/workflows/paperclip-merge-hook.yml") or (.name == "paperclip-merge-hook"))
                 | select((.run_number // 0) > $current_run_number)
                 | select(relevant_for_supersession)
               ] | length
