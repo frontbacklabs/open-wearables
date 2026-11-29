@@ -1,4 +1,5 @@
 name: paperclip-merge-hook
+run-name: paperclip-merge-hook|event=${{ github.event_name }}|action=${{ github.event.action || '' }}|devin=${{ github.event.context == 'Devin Review' && 'true' || 'false' }}|pr=${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || 0 }}|fork=${{ github.event.pull_request.head.repo.fork && 'true' || 'false' }}|head=${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha || '' }}|
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review, closed]
@@ -9,54 +10,19 @@ on:
     workflows: ["CI"]
     types: [completed]
 permissions:
+  actions: read
   contents: read
   pull-requests: read
 
 jobs:
-  merged:
-    if: github.event_name == 'pull_request_target' && github.event.action == 'closed' && github.event.pull_request.merged == true
+  pr_ready:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
-      - name: Wake Bobert in Paperclip
+      - name: Resolve, debounce, and wake Paperclip
         env:
           HOOK_URL: ${{ secrets.PAPERCLIP_MERGE_HOOK_URL }}
           HOOK_SECRET: ${{ secrets.PAPERCLIP_MERGE_HOOK_SECRET }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_BASE: ${{ github.event.pull_request.base.ref }}
-          PR_HEAD: ${{ github.event.pull_request.head.ref }}
-          MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-        run: |
-          set -euo pipefail
-          body=$(jq -cn \
-            --arg repo "$GITHUB_REPOSITORY" --argjson number "$PR_NUMBER" \
-            --arg title "$PR_TITLE" --arg url "$PR_URL" --arg base "$PR_BASE" \
-            --arg head "$PR_HEAD" --arg merged_by "$MERGED_BY" --arg merge_sha "$MERGE_SHA" \
-            '{event:"pr_merged",repo:$repo,number:$number,title:$title,url:$url,base:$base,head:$head,merged_by:$merged_by,merge_sha:$merge_sha}')
-          ts=$(date +%s)
-          sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$HOOK_SECRET" | awk '{print $NF}')
-          curl -fsS --retry 3 --retry-all-errors -X POST "$HOOK_URL" \
-            -H "Content-Type: application/json" \
-            -H "X-Paperclip-Timestamp: $ts" -H "X-Paperclip-Signature: $sig" \
-            --data "$body"
-
-  resolve_pr:
-    if: (github.event_name != 'pull_request_target' || github.event.action != 'closed' || github.event.pull_request.merged == false) && (github.event_name != 'status' || github.event.context == 'Devin Review')
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    outputs:
-      deliver: ${{ steps.resolve.outputs.deliver }}
-      pr_number: ${{ steps.resolve.outputs.pr_number }}
-      trigger_head_sha: ${{ steps.resolve.outputs.trigger_head_sha }}
-      closing_unmerged: ${{ steps.resolve.outputs.closing_unmerged }}
-      debounce_key: ${{ steps.resolve.outputs.debounce_key }}
-    steps:
-      - name: Resolve pull request
-        id: resolve
-        env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -65,18 +31,8 @@ jobs:
           pr_number=""
           trigger_head_sha=""
           closing_unmerged=false
-          debounce_key=""
           skip_reason=""
           : > pr.json
-
-          write_outputs() {
-            echo "deliver=$deliver" >> "$GITHUB_OUTPUT"
-            echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
-            echo "trigger_head_sha=$trigger_head_sha" >> "$GITHUB_OUTPUT"
-            echo "closing_unmerged=$closing_unmerged" >> "$GITHUB_OUTPUT"
-            echo "debounce_key=$debounce_key" >> "$GITHUB_OUTPUT"
-          }
-          trap write_outputs EXIT
 
           fetch_pr_by_number() {
             curl -fsS --retry 3 --retry-all-errors \
@@ -129,8 +85,12 @@ jobs:
               pull_request_target|pull_request_review)
                 jq '.pull_request // empty' "$GITHUB_EVENT_PATH" > pr.json
                 trigger_head_sha=$(jq -r '.head.sha // ""' pr.json)
-                if [ "$event_name" = "pull_request_target" ] && [ "$action" = "closed" ] && [ "$(jq -r '.merged // false' pr.json)" = "false" ]; then
-                  closing_unmerged=true
+                if [ "$event_name" = "pull_request_target" ] && [ "$action" = "closed" ]; then
+                  if [ "$(jq -r '.merged // false' pr.json)" = "true" ]; then
+                    skip_reason="Merged close is owned by paperclip-merge-hook-merged; skipping readiness."
+                  else
+                    closing_unmerged=true
+                  fi
                 fi
                 ;;
               status)
@@ -199,48 +159,16 @@ jobs:
             fi
           fi
 
-          if [ "$closing_unmerged" = "true" ]; then
-            debounce_key="closed"
-          else
-            debounce_key="$trigger_head_sha"
-          fi
-
-          if [ "$deliver" = "true" ]; then
-            echo "Resolved $event_name to $GITHUB_REPOSITORY#$pr_number; readiness debounce can run."
-          else
+          if [ "$deliver" != "true" ]; then
             echo "$skip_reason"
+            exit 0
           fi
-
-  pr_ready:
-    needs: resolve_pr
-    if: needs.resolve_pr.outputs.deliver == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    concurrency:
-      group: paperclip-pr-ready-${{ github.repository }}-${{ needs.resolve_pr.outputs.pr_number }}-${{ needs.resolve_pr.outputs.debounce_key }}
-      cancel-in-progress: true
-    steps:
-      - name: Debounce and wake Paperclip
-        env:
-          HOOK_URL: ${{ secrets.PAPERCLIP_MERGE_HOOK_URL }}
-          HOOK_SECRET: ${{ secrets.PAPERCLIP_MERGE_HOOK_SECRET }}
-          GH_TOKEN: ${{ github.token }}
-          RESOLVED_PR_NUMBER: ${{ needs.resolve_pr.outputs.pr_number }}
-          RESOLVED_TRIGGER_HEAD_SHA: ${{ needs.resolve_pr.outputs.trigger_head_sha }}
-          RESOLVED_CLOSING_UNMERGED: ${{ needs.resolve_pr.outputs.closing_unmerged }}
-        run: |
-          set -euo pipefail
 
           if [ -z "${HOOK_URL:-}" ] || [ -z "${HOOK_SECRET:-}" ]; then
             echo "::warning::paperclip merge-hook secrets are not installed; skipping PR readiness notification"
             exit 0
           fi
 
-          event_name="$GITHUB_EVENT_NAME"
-          action=$(jq -r '.action // ""' "$GITHUB_EVENT_PATH")
-          pr_number="$RESOLVED_PR_NUMBER"
-          trigger_head_sha="$RESOLVED_TRIGGER_HEAD_SHA"
-          closing_unmerged="$RESOLVED_CLOSING_UNMERGED"
           status_context=""
           status_state=""
           workflow_name=""
@@ -255,19 +183,55 @@ jobs:
             workflow_run_id=$(jq -r '.workflow_run.id // empty' "$GITHUB_EVENT_PATH")
           fi
 
-          fetch_pr_by_number() {
-            curl -fsS --retry 3 --retry-all-errors \
+          newer_relevant_run_count() {
+            runs_json=$(curl -fsS --retry 3 --retry-all-errors \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls/$1"
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/paperclip-merge-hook.yml/runs?per_page=100" 2>/dev/null) || {
+              echo "::warning::could not check for superseding paperclip-merge-hook runs; continuing without cancellation" >&2
+              echo 0
+              return
+            }
+            printf '%s' "$runs_json" | jq --argjson current_run_number "$GITHUB_RUN_NUMBER" --argjson closing_unmerged "$closing_unmerged" --arg trigger_head_sha "$trigger_head_sha" --arg pr_number "$pr_number" --arg event_name "$event_name" '
+              def closed_target:
+                .event == "pull_request_target" and ((.display_title // "") | contains("|action=closed|"));
+              def relevant_status:
+                .event != "status" or ((.display_title // "") | contains("|devin=true|"));
+              def same_pr_and_head:
+                (.display_title // "") as $title
+                | ($title | contains("|head=" + $trigger_head_sha + "|"))
+                  and (($title | contains("|pr=" + $pr_number + "|"))
+                    or (($event_name != "pull_request_target") and ($event_name != "pull_request_review") and ($title | contains("|pr=0|"))));
+              def deliverable_candidate:
+                .event != "pull_request_review" or ((.display_title // "") | contains("|fork=false|"));
+              def relevant_for_supersession:
+                if $closing_unmerged then
+                  closed_target
+                else
+                  (closed_target | not) and relevant_status
+                end;
+              [
+                .workflow_runs[]?
+                | select((.path == ".github/workflows/paperclip-merge-hook.yml") or (.name == "paperclip-merge-hook"))
+                | select((.run_number // 0) > $current_run_number)
+                | select(same_pr_and_head)
+                | select(deliverable_candidate)
+                | select(relevant_for_supersession)
+              ] | length
+            ' 2>/dev/null || echo 0
           }
 
-          # Use the 60s quiet period both as a debounce and as a cancellation window:
-          # another event for this PR head cancels this job before it posts. Events for
-          # older heads stay out of the group so a stale job cannot cancel the current push.
+          # Use the 60s quiet period as a debounce. A newer relevant run for this
+          # PR head supersedes this one after the wait instead of cancellation.
           echo "Waiting 60s to collapse bursts of PR/check events for $GITHUB_REPOSITORY#$pr_number ($trigger_head_sha)."
           sleep 60
+
+          superseded_count=$(newer_relevant_run_count)
+          if [ "$superseded_count" -gt 0 ]; then
+            echo "A newer relevant paperclip-merge-hook run exists for $GITHUB_REPOSITORY#$pr_number ($trigger_head_sha); superseded."
+            exit 0
+          fi
 
           # Events can race a close/merge, reopen, or conversion back to draft. Re-read the
           # PR after the debounce; readiness posts require open/non-draft, while only a

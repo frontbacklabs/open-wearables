@@ -367,8 +367,9 @@ fork divergence.
     cron never ran on the fork anyway. Upstream still ships all three, so an
     upstream sync can restore them — keep them deleted on merge rather than
     re-adopting them. The only workflows that survive on the fork are the
-    test-only `ci.yml` (rule 19) and the fork-added `paperclip-merge-hook.yml`.
-    The merge hook is fork-only automation: besides merge notifications it sends
+    test-only `ci.yml` (rule 19) and the fork-added `paperclip-merge-hook.yml` /
+    `paperclip-merge-hook-merged.yml` pair.
+    The merge hooks are fork-only automation: besides merge notifications it sends
     Paperclip readiness signals for open/reopened/synchronized/ready-for-review
     PRs, submitted reviews, Devin Review commit statuses, CI completion, and
     still-closed unmerged PRs so terminal cards and `prs.md` entries can be
