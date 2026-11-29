@@ -1,5 +1,5 @@
 name: paperclip-merge-hook
-run-name: paperclip-merge-hook|event=${{ github.event_name }}|action=${{ github.event.action || '' }}|context=${{ github.event.context || '' }}|pr=${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || 0 }}|head=${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha || '' }}|
+run-name: paperclip-merge-hook|event=${{ github.event_name }}|action=${{ github.event.action || '' }}|devin=${{ github.event.context == 'Devin Review' && 'true' || 'false' }}|pr=${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || 0 }}|fork=${{ github.event.pull_request.head.repo.fork && 'true' || 'false' }}|head=${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha || '' }}|
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review, closed]
@@ -193,15 +193,18 @@ jobs:
               echo 0
               return
             }
-            printf '%s' "$runs_json" | jq --argjson current_run_number "$GITHUB_RUN_NUMBER" --argjson closing_unmerged "$closing_unmerged" --arg trigger_head_sha "$trigger_head_sha" --arg pr_number "$pr_number" '
+            printf '%s' "$runs_json" | jq --argjson current_run_number "$GITHUB_RUN_NUMBER" --argjson closing_unmerged "$closing_unmerged" --arg trigger_head_sha "$trigger_head_sha" --arg pr_number "$pr_number" --arg event_name "$event_name" '
               def closed_target:
                 .event == "pull_request_target" and ((.display_title // "") | contains("|action=closed|"));
               def relevant_status:
-                .event != "status" or ((.display_title // "") | contains("|context=Devin Review|"));
+                .event != "status" or ((.display_title // "") | contains("|devin=true|"));
               def same_pr_and_head:
                 (.display_title // "") as $title
                 | ($title | contains("|head=" + $trigger_head_sha + "|"))
-                  and (($title | contains("|pr=" + $pr_number + "|")) or ($title | contains("|pr=0|")));
+                  and (($title | contains("|pr=" + $pr_number + "|"))
+                    or (($event_name != "pull_request_target") and ($event_name != "pull_request_review") and ($title | contains("|pr=0|"))));
+              def deliverable_candidate:
+                .event != "pull_request_review" or ((.display_title // "") | contains("|fork=false|"));
               def relevant_for_supersession:
                 if $closing_unmerged then
                   closed_target
@@ -213,6 +216,7 @@ jobs:
                 | select((.path == ".github/workflows/paperclip-merge-hook.yml") or (.name == "paperclip-merge-hook"))
                 | select((.run_number // 0) > $current_run_number)
                 | select(same_pr_and_head)
+                | select(deliverable_candidate)
                 | select(relevant_for_supersession)
               ] | length
             ' 2>/dev/null || echo 0
