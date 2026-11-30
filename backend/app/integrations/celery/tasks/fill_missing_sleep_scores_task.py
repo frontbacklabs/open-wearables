@@ -67,7 +67,7 @@ def fill_missing_sleep_scores() -> dict:
             return {"saved": 0, "skipped": 0}
 
         # Group (record_id, wake_date, local_end_datetime) triples per user
-        records_by_user: dict[UUID, list[tuple[UUID, UUID, date, datetime]]] = defaultdict(list)
+        records_by_user: dict[str, list[tuple[UUID, UUID, date, datetime]]] = defaultdict(list)
         for user_id, data_source_id, record_id, wake_date, local_end in rows:
             records_by_user[user_id].append((record_id, data_source_id, wake_date, local_end))
 

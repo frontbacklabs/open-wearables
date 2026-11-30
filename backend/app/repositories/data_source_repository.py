@@ -470,7 +470,7 @@ class DataSourceRepository(
 
     def sleep_sources(
         self, db_session: DbSession, providers: Iterable[ProviderName], after: UUID | None, limit: int
-    ) -> list[tuple[UUID, UUID]]:
+    ) -> list[tuple[UUID, str]]:
         """(id, user id) of the providers' data sources that hold sleep, by id after ``after``."""
         has_sleep = (
             select(EventRecord.id)
@@ -482,7 +482,7 @@ class DataSourceRepository(
             query = query.where(self.model.id > after)
         return [(row.id, row.user_id) for row in db_session.execute(query.order_by(self.model.id).limit(limit))]
 
-    def apple_app_sources(self, db_session: DbSession, after: UUID | None, limit: int) -> list[tuple[UUID, UUID, str]]:
+    def apple_app_sources(self, db_session: DbSession, after: UUID | None, limit: int) -> list[tuple[UUID, str, str]]:
         """(id, user id, source app id) of the data sources Apple's own apps wrote, by id after ``after``."""
         query = select(self.model.id, self.model.user_id, self.model.source_app_id).where(
             self.model.source_app_id.like(f"{APPLE_SOURCE_APP_PREFIX}%")
@@ -516,7 +516,7 @@ class DataSourceRepository(
         owners = select(self.model.user_id).where(self.model.id.in_(data_source_ids))
         rows = db_session.query(self.model).filter(self.model.user_id.in_(owners)).all()
         writers = {row.id: (row.user_id, row.provider, row.source_app_id or row.source) for row in rows}
-        by_writer: dict[tuple[UUID, str, str | None], list[UUID]] = defaultdict(list)
+        by_writer: dict[tuple[str, str, str | None], list[UUID]] = defaultdict(list)
         for source_id, writer in writers.items():
             by_writer[writer].append(source_id)
         # A source with neither an app id nor a source name has no writer to share

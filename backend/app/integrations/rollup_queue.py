@@ -267,7 +267,7 @@ def _index_by_source(pipe: Any, members: Iterable[str]) -> None:
         pipe.sadd(QUEUED_SOURCES_KEY, *by_source)
 
 
-def _members(days: Iterable[tuple[UUID, date]]) -> list[str]:
+def _members(days: Iterable[tuple[UUID | str, date]]) -> list[str]:
     return [f"{source_id}:{day.isoformat()}" for source_id, day in days]
 
 

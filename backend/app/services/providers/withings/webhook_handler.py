@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta
 from typing import Any, assert_never
 from urllib.parse import parse_qs
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from celery import current_app as celery_app
 from fastapi import Request
@@ -176,7 +176,7 @@ class WithingsWebhookHandler(BaseWebhookHandler):
 
         saved = 0
         user_ids: list[str] = []
-        per_user: list[tuple[UUID, int]] = []
+        per_user: list[tuple[str, int]] = []
         for connection in connections:
             user_id = connection.user_id
             items = self._fetch_domain(db, user_id, domain, start, end)

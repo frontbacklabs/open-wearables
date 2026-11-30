@@ -34,7 +34,7 @@ from app.utils.exceptions import (
 
 @pytest.fixture
 def run() -> Sync247Run:
-    return Sync247Run("testprovider", MagicMock(), str(uuid4()))
+    return Sync247Run("testprovider", MagicMock(spec=Session), str(uuid4()))
 
 
 class TestWriteCountsArithmetic:

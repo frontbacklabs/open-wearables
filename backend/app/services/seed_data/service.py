@@ -135,6 +135,7 @@ class SeedDataService:
         factory = ProviderFactory()
         seed = request.random_seed if request.random_seed is not None else random.randint(0, 2**31 - 1)
         random.seed(seed)
+        rng = random.Random(seed)
         fake = Faker()
         Faker.seed(seed)
         # Unseeded Faker for user identity fields (name, email, UUID) so they
@@ -166,7 +167,7 @@ class SeedDataService:
             user = user_service.create(
                 db,
                 UserCreate(
-                    id=_seed_user_id(random),
+                    id=_seed_user_id(rng),
                     first_name=f"[SEED:{seed}|{profile.preset or 'custom'}] {identity_fake.first_name()}",
                     last_name=identity_fake.last_name(),
                     email=identity_fake.unique.email(),

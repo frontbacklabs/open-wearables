@@ -266,19 +266,7 @@ fork divergence.
     rounding are the per-night RHR contract Ren's wearable ingest reads as a
     fallback. Upstream has no sleep-summary field for it today; keep it through
     merges and upstream the shape rather than dropping it in a sync.
-13. **No savepoint around google sleep.** `GoogleHealth247Data.load_and_save_all`
-    runs its `"sleep"` step without `savepoint=True`:
-    `event_record_service.create_or_merge_sleep` commits internally on
-    re-ingested sessions, and under `begin_nested` that commit closes the
-    step's context — the next statement raises `InvalidRequestError`, every pull
-    re-reading a known session fails, and the sync reports `partial`. Upstream
-    still wraps the step in a savepoint; keep it off through merges until
-    upstream fixes it (candidate for upstreaming), and never re-add a savepoint
-    around any step whose handler commits internally. Upstream `76a504f5`
-    (flag naps) adds more internal commits in `reclassify_sleep_naps` — when
-    that merge lands it widens this collision surface rather than fixing it,
-    so resolve the step wrapper toward no-savepoint regardless.
-14. **Google Health webhook degenerate intervals.** `GoogleWebhookHandler._window`
+13. **Google Health webhook degenerate intervals.** `GoogleWebhookHandler._window`
     widens any window under one second (`end < start + 1s`) to ±1 min around the
     instant, and `physical_interval` in `google_health/helpers.py` lifts the
     emitted `endTime` a second past `startTime` when the formatted bounds would
@@ -290,7 +278,7 @@ fork divergence.
     `min(starts), max(ends)` bare and formats the interval unchecked; taking its
     versions reintroduces guaranteed-400 syncs. Candidate for upstreaming; until
     then keep both guards through merges.
-15. **Statement timeout and cancelled-statement recovery.** `db_statement_timeout_ms`
+14. **Statement timeout and cancelled-statement recovery.** `db_statement_timeout_ms`
     (15 s) in `config.py` and the `connect_args` `-c statement_timeout` in
     `database.py` are fork-only — upstream sets no global timeout. Two compensations
     hang off it: `_BULK_STATEMENT_TIMEOUT_MS` + `SET LOCAL` in
@@ -300,12 +288,11 @@ fork divergence.
     inside a savepoint's release leaves a transaction context registered over a
     closed transaction that neither `rollback()` nor `close()` clears — unwind it
     via `__exit__` or every later statement raises "closed transaction inside
-    context manager"). The same wedged state is what rule 13's internal commits
-    produce, so `_reset_session` also recovers savepoint steps whose handlers
-    still commit internally. Upstream's `step` only calls `rollback()`; taking it
-    drops the recovery. Keep all three through merges; if the global timeout is
+    context manager"). `_reset_session` also recovers savepoint steps whose
+    handlers commit internally. Upstream's `step` only calls `rollback()`; taking
+    it drops the recovery. Keep all three through merges; if the global timeout is
     ever dropped the two compensations go with it.
-16. **Live-sync mode switcher stays hidden.** This deployment runs a hybrid
+15. **Live-sync mode switcher stays hidden.** This deployment runs a hybrid
     upstream cannot express — `pull` mode plus manually registered provider
     subscriptions, i.e. webhook push freshness *and* pull reconciliation
     (runbook: `ren-bbb/areas/eng/wearable-sync-latency.md`). The fork UI
@@ -318,7 +305,7 @@ fork divergence.
     deletes them on `pull` — for `oura` that removes the subscriptions
     registered via `POST /api/v1/oura/webhooks/subscriptions`, and for
     `google_health` registration 500s without `GOOGLE_PROJECT_ID`.
-17. **Prev-page order on `_page_days` summaries.** `_page_days` returns
+16. **Prev-page order on `_page_days` summaries.** `_page_days` returns
     `direction == "prev"` pages nearest-first — the reverse of `sort_order` —
     so `results[:limit]` keeps the days closest to the cursor.
     `get_recovery_summaries` and `get_activity_summaries` must then decode the
@@ -333,7 +320,7 @@ fork divergence.
     test catches it. Candidate for upstreaming; until then keep the
     direction/reverse/cursor block through merges rather than resolving
     `summaries_service.py` toward upstream's shape.
-18. **Provider priorities are API-key readable.** `GET /api/v1/priorities/providers`
+17. **Provider priorities are API-key readable.** `GET /api/v1/priorities/providers`
     takes `ApiKeyDep` (developer JWT *or* org API key), not `DeveloperDep` — Ren's
     DAS measurement ingest reads the configured order with the org API key so its
     provider-precedence mirror follows dashboard edits instead of drifting on a
@@ -342,8 +329,8 @@ fork divergence.
     breaks every Ren ingest refresh (401s on a route the dashboard still calls
     fine). Candidate for upstreaming; until then keep `ApiKeyDep` on the GET
     through merges.
-19. **CI `gate` job and ungated PR trigger.** `.github/workflows/ci.yml` is the
-    fork's own test-only workflow (upstream's ci.yml is deleted — see rule 21):
+18. **CI `gate` job and ungated PR trigger.** `.github/workflows/ci.yml` is the
+    fork's own test-only workflow (upstream's ci.yml is deleted — see rule 20):
     `backend-test`, `mcp-test`, `frontend-test`, and a closing `gate` job that
     `needs` all three and fails unless each result is `success` or `skipped`;
     `gate` is a required status check on `main`. The `pull_request` trigger
@@ -352,14 +339,14 @@ fork divergence.
     path-filtered workflow produces for docs-only or workflow-only changes.
     Taking upstream's ci.yml wholesale drops both pieces; the required check
     then waits forever and no PR can merge. Candidate for upstreaming.
-20. **No `pr-validation.yml` workflow.** `.github/workflows/pr-validation.yml`
+19. **No `pr-validation.yml` workflow.** `.github/workflows/pr-validation.yml`
     (semantic PR-title lint via `amannn/action-semantic-pull-request`) is
     deleted on the fork: Ren wants PR checks limited to Devin Review + CI
     tests, and a title lint is not a test. Upstream still ships the file, so an
     upstream sync can restore it — keep it deleted on merge rather than
     re-adopting the lint. CodeQL default setup is likewise disabled in repo
     settings (Settings → Code security) so it cannot add non-test checks.
-21. **Upstream CI automation stays deleted.** `.github/workflows/publish-images.yml`
+20. **Upstream CI automation stays deleted.** `.github/workflows/publish-images.yml`
     (Docker Hub publishing aimed at upstream's org), `.github/dependabot.yml`,
     and `.github/actions/nightly-guard/` are deleted on the fork: Ren wants PR
     checks limited to Devin Review + CI tests, and none of these produce test
@@ -367,20 +354,20 @@ fork divergence.
     cron never ran on the fork anyway. Upstream still ships all three, so an
     upstream sync can restore them — keep them deleted on merge rather than
     re-adopting them. The only workflows that survive on the fork are the
-    test-only `ci.yml` (rule 19) and the fork-added `paperclip-merge-hook.yml`.
+    test-only `ci.yml` (rule 18) and the fork-added `paperclip-merge-hook.yml`.
     The merge hook is fork-only automation: besides merge notifications it sends
     Paperclip readiness signals for open/reopened/synchronized/ready-for-review
     PRs, submitted reviews, Devin Review commit statuses, CI completion, and
     still-closed unmerged PRs so terminal cards and `prs.md` entries can be
     cleaned up. Upstream has no equivalent receiver or cleanup contract.
-22. **`PersonalRecordResponse` has no `id`.** Upstream #1807 dropped the field
+21. **`PersonalRecordResponse` has no `id`.** Upstream #1807 dropped the field
     when it rewrote the personal-record endpoints — `GET` returns an unsaved
     fallback record that has no id, so a required `id` 500s the no-record path.
     Our copy survived the 2026-11-01 sync only as a merge-resolution artifact,
     and #44 removed it; the response contract is upstream's shape. Do not
     re-add `id` (or a deprecated nullable copy) in a sync or review — if upstream
     reintroduces the field, take upstream's version and delete this rule.
-23. **Oura `sleep_total_duration_minutes` prefers the provider total.** In
+22. **Oura `sleep_total_duration_minutes` prefers the provider total.** In
     `backend/app/services/providers/oura/data_247.py`, `save_sleep_data` stores
     Oura's own `total_sleep_duration` (normalized into the `total_sleep_duration`
     key) as `sleep_total_duration_minutes`, falling back to the deep+light+REM
@@ -390,7 +377,7 @@ fork divergence.
     frontbacklabs/ren-backend FRO-199). Sleep scores and nap inference consume
     this field as net-asleep minutes, so the provider figure is authoritative.
     Candidate for upstreaming.
-24. **Raw timeseries `total_count` is opt-in.** `include_total` on
+23. **Raw timeseries `total_count` is opt-in.** `include_total` on
     `TimeSeriesQueryParams` (`backend/app/schemas/model_crud/activities/data_point_series.py`),
     the same-named query param on `GET /api/v1/users/{id}/timeseries`
     (`backend/app/api/routes/v1/timeseries.py`), and the count guard in

@@ -315,7 +315,7 @@ class TimeSeriesService(
         if not samples:
             return
         try:
-            groups: dict[tuple[UUID, str, str], list[Any]] = defaultdict(list)
+            groups: dict[tuple[str, str, str], list[Any]] = defaultdict(list)
             for s in samples:
                 key = (s.user_id, s.provider or s.source or "unknown", s.series_type.value)
                 groups[key].append(s)

@@ -6,7 +6,6 @@ Supports both PUSH (inline records) and PING (callbackURL) per notification.
 
 import logging
 from typing import Any
-from uuid import UUID
 
 from app.database import DbSession
 from app.repositories import UserConnectionRepository
@@ -42,9 +41,9 @@ def process_wellness_items(
     Returns:
         {"processed": int, "saved": int, "succeeded_users": list[str]}
     """
-    user_items: dict[UUID, list[dict[str, Any]]] = {}
+    user_items: dict[str, list[dict[str, Any]]] = {}
     # Maps secondary user_id → primary user_id for LINKED_ACCOUNT events.
-    secondary_primary: dict[UUID, UUID] = {}
+    secondary_primary: dict[str, str] = {}
 
     for notification in notifications:
         garmin_user_id: str | None = notification.get("userId")
