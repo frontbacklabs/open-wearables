@@ -44,7 +44,7 @@ jobs:
             --data "$body"
 
   resolve_pr:
-    if: (github.event_name != 'pull_request_target' || github.event.action != 'closed' || github.event.pull_request.merged == false) && (github.event_name != 'status' || github.event.context == 'Devin Review')
+    if: (github.event_name != 'pull_request_target' || github.event.action != 'closed' || github.event.pull_request.merged == false) && (github.event_name != 'status' || (github.event.context == 'Devin Review' && github.event.state != 'pending'))
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
