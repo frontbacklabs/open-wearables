@@ -914,6 +914,8 @@ phases:
         fi
 
         # OUTGOING_WEBHOOKS_ENABLED moved to SHARED_ENVIRONMENT — see above.
+        # Garmin portal uses the tokenized callback URL (see scripts/garmin_webhook_url.py);
+        # tokenless URLs now return 401.
         BACKEND_ENVIRONMENT="$(jq -c \
           --arg port "$BACKEND_CONTAINER_PORT" \
           --arg cors "$CORS_ALLOW_ALL" \
@@ -924,7 +926,8 @@ phases:
             {"name":"OAUTH_REDIRECT_ALLOWLIST","value":$oauth_redirect_allowlist},
             {"name":"DB_POOL_SIZE","value":"10"},
             {"name":"DB_MAX_OVERFLOW","value":"20"},
-            {"name":"OUTGOING_WEBHOOKS_ENABLED","value":"true"}
+            {"name":"OUTGOING_WEBHOOKS_ENABLED","value":"true"},
+            {"name":"GARMIN_ACCEPT_WEBHOOKS_WITHOUT_TOKEN","value":"false"}
           ]' <<<"$SHARED_ENVIRONMENT")"
         # app.sh runs seed scripts before uvicorn starts (migrations run in
         # post_build above, never at task boot), so the first task on a fresh
