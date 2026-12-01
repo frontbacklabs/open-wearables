@@ -22,7 +22,6 @@ from sqlalchemy import (
     cast,
     column,
     delete,
-    desc,
     func,
     literal,
     literal_column,
@@ -584,10 +583,10 @@ class DataPointSeriesRepository(
 
     def _staging_rows(
         self, creators: list[TimeSeriesSampleCreate], source_map: dict[DataSourceIdentity, UUID]
-    ) -> tuple[list["DataPointSeriesRepository._StagingRow"], dict[UUID, tuple[UUID, str]]]:
+    ) -> tuple[list["DataPointSeriesRepository._StagingRow"], dict[UUID, tuple[str, str]]]:
         """The rows to merge, one per key, and the user and provider each data source belongs to."""
         rows: list[DataPointSeriesRepository._StagingRow] = []
-        owners: dict[UUID, tuple[UUID, str]] = {}
+        owners: dict[UUID, tuple[str, str]] = {}
         for creator in creators:
             source_id = source_map.get(DataSourceIdentity.of(creator))
             if not source_id:
@@ -772,8 +771,10 @@ class DataPointSeriesRepository(
                 query = query.filter(comparison)
 
                 # Reverse sort order for backward pagination
-                backward_order = desc if is_asc else asc
-                query = query.order_by(backward_order(self.model.recorded_at), backward_order(self.model.id))
+                query = query.order_by(
+                    self.model.recorded_at.desc() if is_asc else self.model.recorded_at.asc(),
+                    self.model.id.desc() if is_asc else self.model.id.asc(),
+                )
                 # Limit + 1 to check for previous page
                 limit = params.limit or 50
                 results = query.limit(limit + 1).all()
@@ -788,8 +789,10 @@ class DataPointSeriesRepository(
             query = query.filter(comparison)
 
         # Forward sort order for first page / forward pagination
-        sort_order = asc if is_asc else desc
-        query = query.order_by(sort_order(self.model.recorded_at), sort_order(self.model.id))
+        query = query.order_by(
+            self.model.recorded_at.asc() if is_asc else self.model.recorded_at.desc(),
+            self.model.id.asc() if is_asc else self.model.id.desc(),
+        )
 
         # Limit + 1 to check for next page
         limit = params.limit or 50

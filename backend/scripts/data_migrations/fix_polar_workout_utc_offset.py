@@ -141,7 +141,7 @@ def fix_polar_workout_times(db: Session, workouts_api: PolarWorkouts, *, dry_run
     return counts
 
 
-def _served_exercises(workouts_api: PolarWorkouts, db: Session, user_id: UUID) -> dict[str, dict]:
+def _served_exercises(workouts_api: PolarWorkouts, db: Session, user_id: str) -> dict[str, dict]:
     """The exercises Polar still lists for the user, by id; none if it refuses the token."""
     try:
         exercises = workouts_api.get_workouts_from_api(db, user_id) or []

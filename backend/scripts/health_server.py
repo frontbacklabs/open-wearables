@@ -18,7 +18,7 @@ class _HealthHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"ok")
 
-    def log_message(self, *args) -> None:
+    def log_message(self, format: str, *args: object) -> None:
         """Silence per-request access logging."""
 
 

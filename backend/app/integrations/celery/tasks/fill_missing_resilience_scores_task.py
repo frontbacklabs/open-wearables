@@ -1,6 +1,6 @@
 from collections import defaultdict
 from datetime import date, datetime, timezone
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from celery import shared_task
 from sqlalchemy import text
@@ -89,7 +89,7 @@ def fill_missing_resilience_scores() -> dict[str, int]:
             return {"saved": 0, "skipped": 0}
 
         # Group reference dates per user
-        dates_by_user: dict[UUID, list[date]] = defaultdict(list)
+        dates_by_user: dict[str, list[date]] = defaultdict(list)
         for user_id, reference_date in rows:
             dates_by_user[user_id].append(reference_date)
 
