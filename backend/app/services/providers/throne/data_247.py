@@ -202,10 +202,11 @@ class Throne247Data(Base247DataTemplate):
                 try:
                     source_frozen[row.data_source_id] = source_deleted_before(row.data_source_id)
                 except Exception:
-                    # If the in-progress retention watermark cannot be read, preserve the aggregate
-                    # rather than risk deleting a frozen day that cannot be rebuilt.
+                    # If the in-progress retention watermark cannot be read, the correct frozen
+                    # set is unknown. Make the whole read incomplete instead of choosing between
+                    # deleting frozen rollups and keeping deleted data in fresh rollups.
                     logger.warning("Throne retention watermark unavailable", category="unavailable")
-                    source_frozen[row.data_source_id] = date.max
+                    raise ThroneSyncRetryableError("throne retention watermark unavailable") from None
             row_frozen = source_frozen[row.data_source_id]
             if frozen_before is not None and (row_frozen is None or frozen_before > row_frozen):
                 row_frozen = frozen_before
@@ -259,9 +260,7 @@ class Throne247Data(Base247DataTemplate):
             )
         return len(stale_rows)
 
-    def _requeue(
-        self, user_id: str, start: datetime, end: datetime, retry_after: float | None, is_first_sync: bool
-    ) -> None:
+    def _requeue(self, user_id: str, start: datetime, end: datetime, retry_after: float | None) -> None:
         from app.integrations.celery.tasks import sync_vendor_data
 
         sync_vendor_data.apply_async(
@@ -314,7 +313,11 @@ class Throne247Data(Base247DataTemplate):
             run.result.skip("sessions")
             return run.result
         except ThroneRateLimitedError as e:
-            self._requeue(user_id, start, end, e.retry_after, is_first_sync)
+            try:
+                self._requeue(user_id, start, end, e.retry_after)
+            except Exception as queue_error:
+                logger.warning("Throne sync requeue failed", category="unavailable", user_id=user_id)
+                raise ThroneSyncRetryableError("throne sync could not be requeued") from queue_error
             logger.warning("Throne sync rate limited", category="rate_limited", user_id=user_id)
             raise ThroneSyncRetryableError("throne sync requeued after rate limit") from e
         except ThroneSyncRetryableError:
@@ -326,8 +329,12 @@ class Throne247Data(Base247DataTemplate):
         if (connection := self._unchanged_connection(db, user_id, ciphertext)) is None:
             run.result.skip("sessions")
             return run.result
-        with run.step("sessions", commit=True) as step:
-            counts = timeseries_service.bulk_create_samples(db, self._samples(connection, user_id, sessions))
-            deleted = self._delete_stale(db, user_id, sessions, start, end)
-            step.record(counts, skipped=deleted)
+        try:
+            with run.step("sessions", commit=True) as step:
+                counts = timeseries_service.bulk_create_samples(db, self._samples(connection, user_id, sessions))
+                deleted = self._delete_stale(db, user_id, sessions, start, end)
+                step.record(counts, skipped=deleted)
+        except ThroneSyncRetryableError:
+            db.rollback()
+            raise
         return run.result

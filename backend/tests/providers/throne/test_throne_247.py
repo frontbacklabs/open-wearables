@@ -339,3 +339,26 @@ def test_malformed_payload_suppresses_validation_context(db: Session, strategy: 
 
     assert caught.value.__suppress_context__ is True
     assert "72.5" not in str(caught.value)
+
+
+def test_unreadable_retention_watermark_is_incomplete_and_deletes_nothing(
+    db: Session, strategy: ThroneStrategy, mocker: MockerFixture
+) -> None:
+    user = UserFactory()
+    connection_for(db, user)
+    responses = [[session_json("drop")], []]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return list_response(responses.pop(0))
+
+    wire_strategy(strategy, handler, [])
+    run_sync(db, strategy, user)
+    before = rows(db, user.id)
+    mocker.patch(
+        "app.services.providers.throne.data_247.source_deleted_before", side_effect=redis_lib.RedisError("down")
+    )
+
+    with pytest.raises(ThroneSyncRetryableError, match="watermark"):
+        run_sync(db, strategy, user)
+
+    assert rows(db, user.id) == before
