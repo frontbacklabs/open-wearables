@@ -86,15 +86,15 @@ class ThroneStrategy(BaseProviderStrategy):
 
         try:
             profile = Profile.model_validate(self.client.get_me(api_key))
-        except ThroneUnauthorizedError as e:
-            raise InvalidApiKeyError("Throne rejected the API key") from e
+        except ThroneUnauthorizedError:
+            raise InvalidApiKeyError("Throne rejected the API key") from None
         except ThroneRateLimitedError as e:
             detail = "Throne is temporarily rate limited"
             if e.retry_after is not None:
                 detail += f"; retry after {int(e.retry_after)} seconds"
-            raise ProviderUnavailableError(detail) from e
-        except (ThroneInvalidArgumentError, ThroneUnavailableError, ValueError) as e:
-            raise ProviderUnavailableError("Throne could not validate the API key right now") from e
+            raise ProviderUnavailableError(detail) from None
+        except (ThroneInvalidArgumentError, ThroneUnavailableError, ValueError):
+            raise ProviderUnavailableError("Throne could not validate the API key right now") from None
 
         # Serialize concurrent connects of the same Throne account so the duplicate check
         # below cannot both pass before either transaction commits.

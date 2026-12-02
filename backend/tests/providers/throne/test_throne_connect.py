@@ -158,3 +158,18 @@ def test_different_throne_account_requires_disconnect(db: Session, strategy: Thr
     db.commit()
     switched = strategy.connect_with_api_key(db, user.id, TEST_TOKEN + "_other")
     assert switched.provider_user_id == "throne-user-2"
+
+
+def test_malformed_profile_response_does_not_chain_names(db: Session, strategy: ThroneStrategy) -> None:
+    wire_strategy(
+        strategy,
+        lambda request: httpx.Response(200, json={"firstName": "SentinelFirst", "lastName": "SentinelLast"}),
+        [],
+    )
+
+    with pytest.raises(ProviderUnavailableError) as caught:
+        strategy.connect_with_api_key(db, "user", TEST_TOKEN)
+
+    assert caught.value.__suppress_context__ is True
+    assert "SentinelFirst" not in str(caught.value)
+    assert "SentinelLast" not in str(caught.value)
