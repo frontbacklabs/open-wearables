@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models import UserConnection
 from app.schemas.auth import ConnectionStatus
+from app.schemas.model_crud.data_priority import ProviderSettingUpdate
+from app.services.provider_settings_service import provider_settings_service
 from app.services.providers.base_strategy import InvalidApiKeyError, ProviderUnavailableError
 from app.services.providers.throne.api_key import decrypt_token
 from app.services.providers.throne.strategy import ThroneStrategy
@@ -116,3 +118,35 @@ def test_disabled_key_states_raise_configuration_error(
 def test_valid_key_round_trip() -> None:
     ciphertext = Fernet(TEST_KEY.encode()).encrypt(TEST_TOKEN.encode()).decode()
     assert decrypt_token(ciphertext) == TEST_TOKEN
+
+
+def test_admin_disabled_provider_rejects_before_network(
+    client: TestClient, db: Session, strategy: ThroneStrategy, mocker: MockerFixture
+) -> None:
+    provider_settings_service.update_provider_setting(db, "throne", ProviderSettingUpdate(is_enabled=False))
+    requests = []
+    wire_strategy(strategy, lambda request: me_response(), requests)
+    mocker.patch("app.api.routes.v1.connections.factory.get_provider", return_value=strategy)
+    user = UserFactory()
+
+    response = client.post(
+        f"/api/v1/users/{user.id}/connections/throne",
+        json={"api_key": TEST_TOKEN},
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+    )
+
+    assert response.status_code == 400
+    assert requests == []
+
+
+def test_different_throne_account_requires_disconnect(db: Session, strategy: ThroneStrategy) -> None:
+    wire_strategy(strategy, lambda request: me_response(), [])
+    user = UserFactory()
+    strategy.connect_with_api_key(db, user.id, TEST_TOKEN)
+    other_account = httpx.Response(
+        200, json={"id": "throne-user-2", "firstName": "Never", "lastName": "Stored", "created": "2026-01-01T00:00:00"}
+    )
+    wire_strategy(strategy, lambda request: other_account, [])
+
+    with pytest.raises(ConflictError, match="different Throne account"):
+        strategy.connect_with_api_key(db, user.id, TEST_TOKEN + "_other")
