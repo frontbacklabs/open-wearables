@@ -98,7 +98,13 @@ def connect_provider_with_api_key_endpoint(
     Only providers with ``capabilities.api_key_connect`` accept this; OAuth providers
     must go through /oauth/{provider}/authorize.
     """
-    strategy = factory.get_provider(provider.value)
+    try:
+        strategy = factory.get_provider(provider.value)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Provider {provider.value} does not support API-key connect; use the OAuth flow",
+        ) from e
     if not strategy.capabilities.api_key_connect or not isinstance(strategy, ApiKeyConnectable):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

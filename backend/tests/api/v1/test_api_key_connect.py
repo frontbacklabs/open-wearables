@@ -203,6 +203,18 @@ class TestApiKeyConnectEndpoint:
         assert response.status_code == 400
         assert "does not support API-key connect" in response.json()["detail"]
 
+    def test_internal_provider_rejects_api_key_connect(self, client: TestClient, db: Session) -> None:
+        user = UserFactory()
+
+        response = client.post(
+            f"/api/v1/users/{user.id}/connections/internal",
+            json={"api_key": TEST_API_KEY},
+            headers=_headers(),
+        )
+
+        assert response.status_code == 400
+        assert "does not support API-key connect" in response.json()["detail"]
+
     def test_missing_api_key_header_rejected(self, client: TestClient, db: Session) -> None:
         user = UserFactory()
 
