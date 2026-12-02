@@ -136,7 +136,7 @@ class ThroneStrategy(BaseProviderStrategy):
             assert created is not None
             return created
 
-        if existing.provider_user_id != profile.id:
+        if existing.status == ConnectionStatus.ACTIVE and existing.provider_user_id != profile.id:
             raise ConflictError("A different Throne account is already connected; disconnect it first")
         existing.provider_user_id = profile.id
         existing.access_token = ciphertext

@@ -150,3 +150,9 @@ def test_different_throne_account_requires_disconnect(db: Session, strategy: Thr
 
     with pytest.raises(ConflictError, match="different Throne account"):
         strategy.connect_with_api_key(db, user.id, TEST_TOKEN + "_other")
+
+    existing = db.query(UserConnection).filter_by(user_id=user.id, provider="throne").one()
+    existing.status = ConnectionStatus.REVOKED
+    db.commit()
+    switched = strategy.connect_with_api_key(db, user.id, TEST_TOKEN + "_other")
+    assert switched.provider_user_id == "throne-user-2"
