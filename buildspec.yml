@@ -260,6 +260,10 @@ env:
     # Optional: only used for Google Health API subscriber (webhook push)
     # registration. Omitted from the task definition if the secret is absent.
     GOOGLE_PROJECT_ID_SECRET: ren-gcp-project-number
+    # Optional (FRO-1507): Fernet key for Throne personal tokens. Omitted from
+    # the task definition when the secret is absent, has no current value, or
+    # is pending deletion; Throne then stays disabled and the deploy is unaffected.
+    THRONE_TOKEN_KEY_SECRET: ren-throne-token-key  # fork-provider: throne
 
 phases:
   pre_build:
@@ -422,6 +426,14 @@ phases:
         secret_arn() {
           aws secretsmanager describe-secret --region "$DEPLOY_REGION" --secret-id "$1" \
             --query ARN --output text
+        }
+
+        # fork-provider: throne
+        optional_secret_arn() {
+          aws secretsmanager describe-secret --region "$DEPLOY_REGION" --secret-id "$1" \
+            --output json 2>/dev/null | jq -r \
+            'select(.DeletedDate == null)
+             | select(any(.VersionIdsToStages[]?[]?; . == "AWSCURRENT")) | .ARN' || true
         }
 
         register_task_definition() {
@@ -789,6 +801,12 @@ phases:
         # secret doesn't fail the build (it is only used for Health API
         # subscriber/webhook registration).
         GOOGLE_PROJECT_ID_ARN="$(secret_arn "$GOOGLE_PROJECT_ID_SECRET" 2>/dev/null || true)"
+        THRONE_TOKEN_KEY_ARN="$(optional_secret_arn "$THRONE_TOKEN_KEY_SECRET")"  # fork-provider: throne
+        if [[ -n "$THRONE_TOKEN_KEY_ARN" ]]; then  # fork-provider: throne
+          echo "Throne key: wired"  # fork-provider: throne
+        else  # fork-provider: throne
+          echo "Throne key: absent, Throne disabled"  # fork-provider: throne
+        fi  # fork-provider: throne
         BACKEND_SECRETS="$(jq -cn \
           --arg db_credentials "$DB_CREDENTIALS_SECRET_ARN" \
           --arg admin_email "$(secret_arn "$ADMIN_EMAIL_SECRET")" \
@@ -801,6 +819,7 @@ phases:
           --arg secret_key "$(secret_arn "$SECRET_KEY_SECRET")" \
           --arg withings_client_id "$(secret_arn "$WITHINGS_CLIENT_ID_SECRET")" \
           --arg withings_client_secret "$(secret_arn "$WITHINGS_CLIENT_SECRET_SECRET")" \
+          --arg throne_token_key "$THRONE_TOKEN_KEY_ARN" \
           '[
             {"name":"DB_USER","valueFrom":($db_credentials + ":username::")},
             {"name":"DB_PASSWORD","valueFrom":($db_credentials + ":password::")},
@@ -819,6 +838,9 @@ phases:
             {"name":"SECRET_KEY","valueFrom":$secret_key}
           ] + (if $google_project_id != "" then
             [{"name":"GOOGLE_PROJECT_ID","valueFrom":$google_project_id}]
+          else [] end)
+          + (if $throne_token_key != "" then
+            [{"name":"THRONE_TOKEN_ENCRYPTION_KEY","valueFrom":$throne_token_key}]
           else [] end)')"
         # Worker/beat don't seed the admin account, so they don't get ADMIN_*.
         WORKER_BEAT_SECRETS="$(jq -c \

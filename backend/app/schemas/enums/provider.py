@@ -20,6 +20,9 @@ class ProviderName(str, Enum):
     WITHINGS = "withings"
     UNKNOWN = "unknown"
     INTERNAL = "internal"
+    # begin fork-provider: throne
+    THRONE = "throne"
+    # end fork-provider: throne
 
     @classmethod
     def from_source_string(cls, source: str | None) -> "ProviderName":
@@ -62,4 +65,5 @@ DEFAULT_PROVIDER_PRIORITY: dict[ProviderName, int] = {
     ProviderName.STRAVA: 12,
     ProviderName.ULTRAHUMAN: 13,
     ProviderName.WITHINGS: 14,
+    ProviderName.THRONE: 101,  # fork-provider: throne
 }

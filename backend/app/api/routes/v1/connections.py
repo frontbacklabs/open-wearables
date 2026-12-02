@@ -125,9 +125,10 @@ def connect_provider_with_api_key_endpoint(
         from app.integrations.celery.tasks import sync_vendor_data
 
         now = datetime.now(timezone.utc)
+        backfill_days = strategy.capabilities.max_historical_days or 90  # fork-provider: throne
         sync_vendor_data.delay(
             user_id=str(user_id),
-            start_date=(now - timedelta(days=90)).isoformat(),
+            start_date=(now - timedelta(days=backfill_days)).isoformat(),
             end_date=now.isoformat(),
             providers=[provider.value],
             is_historical=True,

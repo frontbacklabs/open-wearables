@@ -18948,7 +18948,8 @@
           "sensorbio",
           "withings",
           "unknown",
-          "internal"
+          "internal",
+          "throne"
         ],
         "title": "ProviderName",
         "description": "Supported data providers."
@@ -20057,7 +20058,13 @@
           "number_of_times_fallen",
           "number_of_alcoholic_beverages",
           "nike_fuel",
-          "hydration"
+          "hydration",
+          "throne_gut_health_score",
+          "throne_hydration_score",
+          "throne_bathroom_habits_score",
+          "throne_bristol_stool_type",
+          "throne_bowel_movement",
+          "throne_urination"
         ],
         "title": "SeriesType",
         "description": "All supported time-series metric types."
