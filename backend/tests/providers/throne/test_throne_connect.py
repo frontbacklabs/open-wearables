@@ -17,7 +17,7 @@ from app.services.providers.base_strategy import InvalidApiKeyError, ProviderUna
 from app.services.providers.throne.api_key import decrypt_token
 from app.services.providers.throne.strategy import ThroneStrategy
 from app.utils.exceptions import ConfigurationError, ConflictError
-from tests.factories import ApiKeyFactory, UserFactory
+from tests.factories import ApiKeyFactory, DataSourceFactory, UserFactory
 from tests.providers.throne.conftest import TEST_KEY, TEST_TOKEN, wire_strategy
 from tests.utils import api_key_headers
 
@@ -143,6 +143,7 @@ def test_different_throne_account_requires_disconnect(db: Session, strategy: Thr
     wire_strategy(strategy, lambda request: me_response(), [])
     user = UserFactory()
     strategy.connect_with_api_key(db, user.id, TEST_TOKEN)
+    retained = DataSourceFactory(user=user, provider="throne")
     other_account = httpx.Response(
         200, json={"id": "throne-user-2", "firstName": "Never", "lastName": "Stored", "created": "2026-01-01T00:00:00"}
     )
@@ -153,6 +154,7 @@ def test_different_throne_account_requires_disconnect(db: Session, strategy: Thr
 
     existing = db.query(UserConnection).filter_by(user_id=user.id, provider="throne").one()
     existing.status = ConnectionStatus.REVOKED
+    db.delete(retained)
     db.commit()
     switched = strategy.connect_with_api_key(db, user.id, TEST_TOKEN + "_other")
     assert switched.provider_user_id == "throne-user-2"

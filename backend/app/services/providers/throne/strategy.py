@@ -7,7 +7,7 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.database import DbSession
-from app.models import UserConnection
+from app.models import DataSource, UserConnection
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ProviderName
 from app.schemas.model_crud.user_management import UserConnectionCreate
@@ -136,8 +136,15 @@ class ThroneStrategy(BaseProviderStrategy):
             assert created is not None
             return created
 
-        if existing.status == ConnectionStatus.ACTIVE and existing.provider_user_id != profile.id:
-            raise ConflictError("A different Throne account is already connected; disconnect it first")
+        if existing.provider_user_id != profile.id:
+            has_retained_data = (
+                db.query(DataSource)
+                .filter(DataSource.user_id == user_id, DataSource.provider == ProviderName.THRONE)
+                .first()
+                is not None
+            )
+            if has_retained_data:
+                raise ConflictError("A different Throne account has retained data; purge it before switching accounts")
         existing.provider_user_id = profile.id
         existing.access_token = ciphertext
         existing.refresh_token = None
