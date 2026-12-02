@@ -5,15 +5,16 @@ from math import ceil
 from typing import Any, cast
 from uuid import uuid4
 
-from sqlalchemy import delete
+from pydantic import ValidationError
+from sqlalchemy import delete, text
 
 from app.constants.series_types.throne import THRONE_SCORE_SERIES, THRONE_SERIES
 from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days
-from app.models import DataSource, SeriesSample
+from app.models import DataSource, SeriesSample, UserConnection
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.auth import ConnectionStatus
-from app.schemas.enums import SeriesType
+from app.schemas.enums import ComputedBy, PeriodKind, SeriesType
 from app.schemas.enums.series_types import get_series_type_id
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.schemas.providers.throne import SessionList, SessionSummary
@@ -112,6 +113,9 @@ class Throne247Data(Base247DataTemplate):
                         page_token=page_token,
                     )
                 )
+            except ValidationError:
+                # from None: pydantic validation errors echo the malformed session's health values.
+                raise ThroneSyncRetryableError("invalid throne session payload") from None
             except ThroneInvalidArgumentError as e:
                 if page_token is not None and restarts < MAX_PAGE_TOKEN_RESTARTS:
                     restarts += 1
@@ -170,6 +174,48 @@ class Throne247Data(Base247DataTemplate):
             expected[get_series_type_id(SeriesType.throne_urination)].add(session.id)
         return expected
 
+    def _unchanged_connection(self, db: DbSession, user_id: str, ciphertext: str) -> UserConnection | None:
+        """The same active credential, row-locked until the write commits.
+
+        A purge or rotation during the provider read must not be overwritten by this sync;
+        a purge after the lock waits for the commit and then deletes what it wrote.
+        """
+        connection = (
+            db.query(UserConnection)
+            .filter(UserConnection.user_id == user_id, UserConnection.provider == self.provider_name)
+            .with_for_update()
+            .one_or_none()
+        )
+        if connection is None or connection.status != ConnectionStatus.ACTIVE or connection.access_token != ciphertext:
+            return None
+        return connection
+
+    @staticmethod
+    def _delete_stale_day_rollups(db: DbSession, stale_rows: list[SeriesSample]) -> None:
+        """Remove stale day rows the rollup cannot infer once their last sample is gone."""
+        keys = {
+            (row.data_source_id, row.series_type_definition_id, local_date(row.recorded_at, row.zone_offset))
+            for row in stale_rows
+        }
+        for source_id, type_id, day in keys:
+            db.execute(
+                text(
+                    """
+                    DELETE FROM series_aggregate
+                    WHERE data_source_id = :source_id AND computed_by = :computed_by AND period_kind = :period_kind
+                      AND series_type_definition_id = :type_id
+                      AND ((period_start AT TIME ZONE 'UTC') + zone_offset::interval)::date = :day
+                    """
+                ),
+                {
+                    "source_id": source_id,
+                    "type_id": type_id,
+                    "day": day,
+                    "computed_by": ComputedBy.OPEN_WEARABLES,
+                    "period_kind": PeriodKind.DAY,
+                },
+            )
+
     def _delete_stale(
         self, db: DbSession, user_id: str, sessions: list[SessionSummary], start: datetime, end: datetime
     ) -> int:
@@ -191,6 +237,7 @@ class Throne247Data(Base247DataTemplate):
         )
         stale_rows = [row for row in rows if row.external_id not in expected.get(row.series_type_definition_id, set())]
         if stale_rows:
+            self._delete_stale_day_rollups(db, stale_rows)
             db.execute(delete(SeriesSample).where(SeriesSample.id.in_([row.id for row in stale_rows])))
             mark_dirty_days(
                 db, {(row.data_source_id, local_date(row.recorded_at, row.zone_offset)) for row in stale_rows}
@@ -229,8 +276,9 @@ class Throne247Data(Base247DataTemplate):
         if not is_first_sync and connection.last_synced_at is not None:
             start = min(start, connection.last_synced_at - LOOKBACK)
 
+        ciphertext = connection.access_token
         try:
-            token = decrypt_token(connection.access_token)
+            token = decrypt_token(ciphertext)
         except ConfigurationError:
             # A missing/malformed deployment key disables Throne only; other providers continue.
             run.result.skip("sessions")
@@ -239,6 +287,9 @@ class Throne247Data(Base247DataTemplate):
         try:
             sessions = self._fetch_window(token, start, end)
         except ThroneUnauthorizedError:
+            if (connection := self._unchanged_connection(db, user_id, ciphertext)) is None:
+                run.result.skip("sessions")
+                return run.result
             connection.status = ConnectionStatus.REVOKED
             connection.access_token = None
             connection.updated_at = datetime.now(timezone.utc)
@@ -257,6 +308,9 @@ class Throne247Data(Base247DataTemplate):
             logger.warning("Throne session read incomplete", category="unavailable", user_id=user_id)
             raise ThroneSyncRetryableError("incomplete throne session read") from e
 
+        if (connection := self._unchanged_connection(db, user_id, ciphertext)) is None:
+            run.result.skip("sessions")
+            return run.result
         with run.step("sessions", commit=True) as step:
             counts = timeseries_service.bulk_create_samples(db, self._samples(connection, user_id, sessions))
             deleted = self._delete_stale(db, user_id, sessions, start, end)

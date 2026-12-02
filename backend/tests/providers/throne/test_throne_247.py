@@ -307,3 +307,19 @@ def test_sync_with_missing_encryption_key_skips_throne(
     assert result.rows_written == 0
     assert result.outcomes["sessions"].attempted is False
     assert requests == []
+
+
+def test_malformed_payload_suppresses_validation_context(db: Session, strategy: ThroneStrategy) -> None:
+    user = UserFactory()
+    connection_for(db, user)
+    wire_strategy(
+        strategy,
+        lambda request: list_response([{"id": "broken", "scores": {"gutHealthScore": 72.5}}]),
+        [],
+    )
+
+    with pytest.raises(ThroneSyncRetryableError) as caught:
+        run_sync(db, strategy, user)
+
+    assert caught.value.__suppress_context__ is True
+    assert "72.5" not in str(caught.value)
