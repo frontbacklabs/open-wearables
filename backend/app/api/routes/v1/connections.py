@@ -110,6 +110,11 @@ def connect_provider_with_api_key_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Provider {provider.value} does not support API-key connect; use the OAuth flow",
         )
+    settings_map = provider_settings_service.get_settings_map(db)  # fork-provider: throne
+    if (setting := settings_map.get(provider.value)) is not None and not setting.is_enabled:  # fork-provider: throne
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=f"Provider '{provider.value}' is not enabled"
+        )
     try:
         connection = strategy.connect_with_api_key(db, user_id, body.api_key.get_secret_value())
     except InvalidApiKeyError as e:
@@ -134,7 +139,6 @@ def connect_provider_with_api_key_endpoint(
             is_historical=True,
         )
 
-    settings_map = provider_settings_service.get_settings_map(db)
     return _with_capabilities(connection, settings_map)
 
 
