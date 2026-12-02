@@ -30,6 +30,10 @@ Containers never migrate on boot (`app.sh` does not call Alembic, and the runtim
   The migration step requires CodeBuild to reach the private RDS cluster. It runs under `set -euo pipefail`, so losing VPC connectivity fails the build and blocks the deploy — it never silently skips.
 </Note>
 
+## OAuth redirect allowlist
+
+Production OAuth callback targets are injected through `OAUTH_REDIRECT_ALLOWLIST` in `buildspec.yml`. The temporary Botopia Devin Apps preview entry, `https://ren-botopia--av6g9ns4.preview.devinapps.com/integrations/callback`, is demo infrastructure rather than a permanent Ren host. When the preview is retired or redeployed under a new host, remove or replace that entry in `buildspec.yml` and update `backend/tests/deployment/test_buildspec_oauth_redirect_allowlist.py` in the same change; MAS keeps its matching origin allowlist in `ren-backend`. For a replacement host, deploy this Open Wearables allowlist before or alongside the matching MAS change so MAS never accepts a callback upstream still rejects.
+
 ## Prerequisites
 
 The migration step needs all of the following; the canonical definitions live in the `ren-infra` Terraform module.

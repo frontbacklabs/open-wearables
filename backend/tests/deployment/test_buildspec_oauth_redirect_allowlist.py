@@ -52,6 +52,7 @@ def test_deployed_allowlist_covers_every_ren_callback() -> None:
     assert {
         "https://web.ren.so",
         "https://staging.web.ren.so",
+        "https://ren-botopia--av6g9ns4.preview.devinapps.com",
         "http://localhost:3000",
     } <= origins
     assert {
