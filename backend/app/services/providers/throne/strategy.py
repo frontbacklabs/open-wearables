@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 
 from pydantic import ValidationError
+from sqlalchemy import text
 
 from app.config import settings
 from app.database import DbSession
@@ -96,6 +97,11 @@ class ThroneStrategy(BaseProviderStrategy):
         except (ThroneInvalidArgumentError, ThroneUnavailableError, ValidationError) as e:
             raise ProviderUnavailableError("Throne could not validate the API key right now") from e
 
+        # Serialize concurrent connects of the same Throne account so the duplicate check
+        # below cannot both pass before either transaction commits.
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"throne-connect:{profile.id}"}
+        )
         duplicate = (
             db.query(UserConnection)
             .filter(

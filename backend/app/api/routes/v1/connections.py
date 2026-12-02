@@ -119,7 +119,7 @@ def connect_provider_with_api_key_endpoint(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e)) from e
 
     # Mirror the OAuth callback's post-connect behaviour: cursor to now, then a
-    # 90-day historical backfill (HISTORICAL_SYNC_ON_CONNECT) off the request thread.
+    # capability-sized historical backfill (HISTORICAL_SYNC_ON_CONNECT) off the request thread.
     user_connection_service.stamp_last_synced_at(db, user_id, provider.value)
     if settings.historical_sync_on_connect and strategy.capabilities.rest_pull:
         from app.integrations.celery.tasks import sync_vendor_data

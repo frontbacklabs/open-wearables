@@ -254,7 +254,7 @@ class Throne247Data(Base247DataTemplate):
         except ThroneSyncRetryableError:
             raise
         except Exception as e:
-            logger.warning("Throne session read incomplete", category="unavailable", user_id=user_id, exc_info=e)
+            logger.warning("Throne session read incomplete", category="unavailable", user_id=user_id)
             raise ThroneSyncRetryableError("incomplete throne session read") from e
 
         with run.step("sessions", commit=True) as step:
