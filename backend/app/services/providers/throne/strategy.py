@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta, timezone
 
-from pydantic import ValidationError
 from sqlalchemy import text
 
 from app.config import settings
@@ -94,7 +93,7 @@ class ThroneStrategy(BaseProviderStrategy):
             if e.retry_after is not None:
                 detail += f"; retry after {int(e.retry_after)} seconds"
             raise ProviderUnavailableError(detail) from e
-        except (ThroneInvalidArgumentError, ThroneUnavailableError, ValidationError) as e:
+        except (ThroneInvalidArgumentError, ThroneUnavailableError, ValueError) as e:
             raise ProviderUnavailableError("Throne could not validate the API key right now") from e
 
         # Serialize concurrent connects of the same Throne account so the duplicate check
@@ -119,7 +118,14 @@ class ThroneStrategy(BaseProviderStrategy):
         # Throne says a personal token lasts one year but exposes no expiry timestamp;
         # this upper-bound estimate is informational only and is never refreshed.
         expires_at = now + timedelta(days=365)
-        existing = self.connection_repo.get_by_user_and_provider(db, user_id, self.name)
+        # Row-lock the current connection through the update. An in-flight sync makes the
+        # same lock before writing, so account rotation cannot race it into resurrecting data.
+        existing = (
+            db.query(UserConnection)
+            .filter(UserConnection.user_id == user_id, UserConnection.provider == self.name)
+            .with_for_update()
+            .one_or_none()
+        )
         if existing is None:
             created = self.connection_repo.create(
                 db,
