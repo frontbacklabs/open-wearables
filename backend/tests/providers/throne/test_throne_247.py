@@ -194,6 +194,18 @@ def test_backfill_pages_one_at_a_time_and_restarts_once_on_bad_page_token(
     assert {row[0] for row in rows(db, user.id)} == {"newest", "oldest"}
 
 
+def test_repeated_page_token_is_incomplete(db: Session, strategy: ThroneStrategy) -> None:
+    user = UserFactory()
+    connection_for(db, user)
+    requests = []
+    wire_strategy(strategy, lambda request: list_response([], "same"), requests)
+
+    with pytest.raises(ThroneSyncRetryableError, match="page token"):
+        run_sync(db, strategy, user)
+
+    assert len(requests) == 2
+
+
 def test_incremental_start_uses_last_synced_minus_seven_day_lookback(db: Session, strategy: ThroneStrategy) -> None:
     user = UserFactory()
     connection = connection_for(db, user)

@@ -15,6 +15,14 @@ from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
 
+_RATE_LIMIT_SCRIPT = """
+local count = redis.call('incr', KEYS[1])
+if count == 1 then
+  redis.call('expire', KEYS[1], 70)
+end
+return count
+"""
+
 
 class ThroneApiError(Exception):
     category = "api_error"
@@ -65,9 +73,7 @@ class ThroneClient:
             now = time.time()
             window = int(now // 60)
             key = f"throne:ratelimit:{window}"
-            count = int(self._redis().incr(key))
-            if count == 1:
-                self._redis().expire(key, 70)
+            count = int(self._redis().eval(_RATE_LIMIT_SCRIPT, 1, key))
             if count <= self.requests_per_minute:
                 return
             delay = max(1.0, 60 - (now - window * 60) + 0.05)

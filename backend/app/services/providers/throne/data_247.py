@@ -100,6 +100,7 @@ class Throne247Data(Base247DataTemplate):
         """Read every page once; a rejected page token restarts the complete read once."""
         sessions: list[SessionSummary] = []
         page_token: str | None = None
+        seen_page_tokens: set[str] = set()
         restarts = 0
         while True:
             try:
@@ -115,6 +116,7 @@ class Throne247Data(Base247DataTemplate):
                 if page_token is not None and restarts < MAX_PAGE_TOKEN_RESTARTS:
                     restarts += 1
                     page_token = None
+                    seen_page_tokens.clear()
                     sessions = []
                     logger.warning("Throne page token rejected; restarting window read", category="invalid_argument")
                     continue
@@ -122,6 +124,9 @@ class Throne247Data(Base247DataTemplate):
             sessions.extend(page.sessions)
             if not page.next_page_token:
                 return sessions
+            if page.next_page_token in seen_page_tokens:
+                raise ThroneSyncRetryableError("throne session pagination repeated a page token")
+            seen_page_tokens.add(page.next_page_token)
             page_token = page.next_page_token
 
     def _sample(
