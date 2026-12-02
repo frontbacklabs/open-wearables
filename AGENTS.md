@@ -394,3 +394,15 @@ fork divergence.
     upstream's unconditional count silently restores the amplification, so
     keep the flag and guard through merges. Candidate for upstreaming; until
     upstream ships an equivalent opt-in, this rule stays.
+24. **API-key connect.** `POST /api/v1/users/{user_id}/connections/{provider}` in
+    `backend/app/api/routes/v1/connections.py`, the `api_key_connect` capability and
+    `ApiKeyConnectable` protocol in `services/providers/base_strategy.py`,
+    `ApiKeyConnectRequest` in `schemas/model_crud/user_management/user_connection.py`,
+    and the sync-cursor handling in `integrations/celery/tasks/sync_vendor_data_task.py`
+    (all marked `fork: api-key-connect (upstream #1780)`) let providers without OAuth
+    connect with a user-pasted key. They are a port of the-momentum/open-wearables#1780's
+    generic piece, with identical names. Upstream has no paste-a-key connect flow, and
+    taking upstream's versions of those files would drop the route once a fork provider
+    relies on it. **When upstream merges #1780 (or an equivalent API-key connect), take
+    upstream's generic piece and delete this rule.** Additive only: no migrations, and no
+    change to existing routes or providers. Experimental (Ryan, FRO-1486).
