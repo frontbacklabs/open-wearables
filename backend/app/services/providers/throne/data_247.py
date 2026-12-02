@@ -1,16 +1,16 @@
 """Throne session-list synchronisation."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from math import ceil
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 from sqlalchemy import delete, text
 
 from app.constants.series_types.throne import THRONE_SCORE_SERIES, THRONE_SERIES
 from app.database import DbSession
-from app.integrations.rollup_queue import mark_dirty_days
+from app.integrations.rollup_queue import mark_dirty_days, source_deleted_before
 from app.models import DataSource, SeriesSample, UserConnection
 from app.repositories.archival_repository import ArchivalSettingRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
@@ -195,11 +195,23 @@ class Throne247Data(Base247DataTemplate):
     def _delete_stale_day_rollups(db: DbSession, stale_rows: list[SeriesSample]) -> None:
         """Remove stale day rows the rollup cannot infer once their last sample is gone."""
         frozen_before = ArchivalSettingRepository().deleted_before(db)
-        keys = {
-            (row.data_source_id, row.series_type_definition_id, local_date(row.recorded_at, row.zone_offset))
-            for row in stale_rows
-            if frozen_before is None or local_date(row.recorded_at, row.zone_offset) >= frozen_before
-        }
+        keys = set()
+        source_frozen: dict[UUID, date | None] = {}
+        for row in stale_rows:
+            if row.data_source_id not in source_frozen:
+                try:
+                    source_frozen[row.data_source_id] = source_deleted_before(row.data_source_id)
+                except Exception:
+                    # If the in-progress retention watermark cannot be read, preserve the aggregate
+                    # rather than risk deleting a frozen day that cannot be rebuilt.
+                    logger.warning("Throne retention watermark unavailable", category="unavailable")
+                    source_frozen[row.data_source_id] = date.max
+            row_frozen = source_frozen[row.data_source_id]
+            if frozen_before is not None and (row_frozen is None or frozen_before > row_frozen):
+                row_frozen = frozen_before
+            day = local_date(row.recorded_at, row.zone_offset)
+            if row_frozen is None or day >= row_frozen:
+                keys.add((row.data_source_id, row.series_type_definition_id, day))
         for source_id, type_id, day in keys:
             db.execute(
                 text(
@@ -233,7 +245,7 @@ class Throne247Data(Base247DataTemplate):
                 DataSource.provider == self.provider_name,
                 SeriesSample.series_type_definition_id.in_(type_ids),
                 SeriesSample.external_id.isnot(None),
-                SeriesSample.recorded_at >= start,
+                SeriesSample.recorded_at > start,
                 SeriesSample.recorded_at < end,
             )
             .all()

@@ -150,6 +150,22 @@ def test_complete_reread_deletes_dropped_sessions_and_nulled_scores(db: Session,
     assert not any(row[1] == get_series_type_id(SeriesType.throne_gut_health_score) for row in written)
 
 
+def test_session_exactly_at_exclusive_window_start_is_not_deleted(db: Session, strategy: ThroneStrategy) -> None:
+    user = UserFactory()
+    connection_for(db, user)
+    responses = [[session_json("boundary", start=START.isoformat())], []]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return list_response(responses.pop(0))
+
+    wire_strategy(strategy, handler, [])
+    run_sync(db, strategy, user)
+    assert {row[0] for row in rows(db, user.id)} == {"boundary"}
+    run_sync(db, strategy, user)
+
+    assert {row[0] for row in rows(db, user.id)} == {"boundary"}
+
+
 def test_failed_reread_deletes_nothing(db: Session, strategy: ThroneStrategy) -> None:
     user = UserFactory()
     connection_for(db, user)
