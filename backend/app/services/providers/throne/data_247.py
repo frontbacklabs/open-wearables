@@ -12,6 +12,7 @@ from app.constants.series_types.throne import THRONE_SCORE_SERIES, THRONE_SERIES
 from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days
 from app.models import DataSource, SeriesSample, UserConnection
+from app.repositories.archival_repository import ArchivalSettingRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ComputedBy, PeriodKind, SeriesType
@@ -193,9 +194,11 @@ class Throne247Data(Base247DataTemplate):
     @staticmethod
     def _delete_stale_day_rollups(db: DbSession, stale_rows: list[SeriesSample]) -> None:
         """Remove stale day rows the rollup cannot infer once their last sample is gone."""
+        frozen_before = ArchivalSettingRepository().deleted_before(db)
         keys = {
             (row.data_source_id, row.series_type_definition_id, local_date(row.recorded_at, row.zone_offset))
             for row in stale_rows
+            if frozen_before is None or local_date(row.recorded_at, row.zone_offset) >= frozen_before
         }
         for source_id, type_id, day in keys:
             db.execute(
