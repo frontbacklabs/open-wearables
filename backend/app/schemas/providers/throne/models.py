@@ -57,8 +57,12 @@ class SessionList(BaseModel):
     next_page_token: str | None = Field(None, alias="nextPageToken")
 
 
+class ErrorBody(BaseModel):
+    code: str | None = None
+    message: str | None = None
+
+
 class ErrorEnvelope(BaseModel):
     """Throne error envelope shape; bodies are never logged or exposed."""
 
-    code: str | None = None
-    message: str | None = None
+    error: ErrorBody
