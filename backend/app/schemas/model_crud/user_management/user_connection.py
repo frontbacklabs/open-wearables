@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr  # fork: api-key-connect (upstream #1780)
 
 from app.schemas.auth import ConnectionStatus, LiveSyncMode
 
@@ -58,6 +58,14 @@ class UserConnectionRead(UserConnectionBase):
     updated_at: datetime
 
 
+# begin fork: api-key-connect (upstream #1780)
+class ApiKeyConnectRequest(BaseModel):
+    """Body of POST /users/{user_id}/connections/{provider} for api_key_connect providers."""
+
+    api_key: SecretStr = Field(min_length=1, description="The user's personal API key issued by the provider.")
+
+
+# end fork: api-key-connect (upstream #1780)
 class UserConnectionWithCapabilities(UserConnectionRead):
     """UserConnectionRead enriched with provider capability metadata.
 

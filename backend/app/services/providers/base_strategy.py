@@ -1,12 +1,13 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, Protocol, runtime_checkable  # fork: api-key-connect (upstream #1780)
 
 from celery import current_app as celery_app
 
 from app.constants.celery_tasks import CeleryQueue, CeleryTask
-from app.models import EventRecord, User
+from app.database import DbSession  # fork: api-key-connect (upstream #1780)
+from app.models import EventRecord, User, UserConnection  # fork: api-key-connect (upstream #1780)
 from app.repositories.event_record_repository import EventRecordRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.repositories.user_repository import UserRepository
@@ -116,9 +117,17 @@ class ProviderCapabilities:
     webhook_registration_api: bool = False
     webhook_subscription_per_user: bool = False
     webhook_inbound_secret: bool = False
+    # begin fork: api-key-connect (upstream #1780)
+    # Provider has no OAuth; the user supplies a personal API key which is stored on
+    # the connection and sent with every REST request. Requires rest_pull=True.
+    api_key_connect: bool = False
+    # end fork: api-key-connect (upstream #1780)
     max_historical_days: int | None = None
 
     def __post_init__(self) -> None:
+        # fork: api-key-connect (upstream #1780)
+        if self.api_key_connect and not self.rest_pull:
+            raise ValueError("api_key_connect requires rest_pull=True (the key is only used for REST polling)")
         if self.webhook_stream and self.webhook_ping:
             raise ValueError("webhook_stream and webhook_ping are mutually exclusive")
         if self.webhook_ping and not self.rest_pull:
@@ -129,6 +138,34 @@ class ProviderCapabilities:
             raise ValueError("webhook_subscription_per_user requires webhook_registration_api=True")
 
 
+# begin fork: api-key-connect (upstream #1780)
+class InvalidApiKeyError(Exception):
+    """An api_key_connect provider rejected the supplied API key."""
+
+
+class ProviderUnavailableError(Exception):
+    """The provider could not confirm the key for a reason unrelated to its validity."""
+
+
+class IncompleteSyncError(Exception):
+    """A provider's load_data did not fully apply the requested window.
+
+    Raised by providers whose feed is cursor-based, where advancing ``last_synced_at``
+    past a partial fetch would lose the rest for good. A live sync keeps the cursor
+    where it was, so the next run fetches the window again.
+    """
+
+
+@runtime_checkable
+class ApiKeyConnectable(Protocol):
+    """What ``ProviderCapabilities.api_key_connect = True`` promises."""
+
+    def connect_with_api_key(self, db: DbSession, user_id: str, api_key: str) -> UserConnection:
+        """Validate the key against the provider and store it on the connection."""
+        ...
+
+
+# end fork: api-key-connect (upstream #1780)
 class BaseProviderStrategy(ABC):
     """Abstract base class for all fitness data providers."""
 
