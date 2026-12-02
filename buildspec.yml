@@ -479,6 +479,7 @@ phases:
               --argjson environment "$environment" \
               --argjson secrets "$secrets" \
               --argjson command "$command" \
+              --arg throne_token_key "${THRONE_TOKEN_KEY_ARN:-}" \
               'del(
                 .taskDefinitionArn,
                 .revision,
@@ -521,6 +522,10 @@ phases:
                         .secrets[]?
                         | select(.name as $name | $secret_names | index($name) | not)
                       ] + $secrets)
+                    # fork-provider: throne: removal must not leave the old ECS secret reference behind.
+                    | if $throne_token_key == "" then
+                        .secrets = [.secrets[]? | select(.name != "THRONE_TOKEN_ENCRYPTION_KEY")]
+                      else . end
                     | .healthCheck = {
                         "command": ["CMD-SHELL", $health_command],
                         "interval": 30,
@@ -559,6 +564,7 @@ phases:
               --argjson environment "$environment" \
               --argjson secrets "$secrets" \
               --argjson command "$command" \
+              --arg throne_token_key "${THRONE_TOKEN_KEY_ARN:-}" \
               '{
                 "family": $family,
                 "executionRoleArn": $execution_role,
