@@ -11,6 +11,7 @@ from app.services.providers.samsung.strategy import SamsungStrategy
 from app.services.providers.sensorbio.strategy import SensorBioStrategy
 from app.services.providers.strava.strategy import StravaStrategy
 from app.services.providers.suunto.strategy import SuuntoStrategy
+from app.services.providers.throne.strategy import ThroneStrategy  # fork-provider: throne
 from app.services.providers.ultrahuman.strategy import UltrahumanStrategy
 from app.services.providers.whoop.strategy import WhoopStrategy
 from app.services.providers.withings.strategy import WithingsStrategy
@@ -21,6 +22,8 @@ class ProviderFactory:
 
     def get_provider(self, provider_name: str) -> BaseProviderStrategy:
         match provider_name:
+            case ProviderName.THRONE.value:  # fork-provider: throne
+                return ThroneStrategy()
             case ProviderName.APPLE.value:
                 return AppleStrategy()
             case ProviderName.SAMSUNG.value:

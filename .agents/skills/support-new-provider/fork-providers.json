@@ -1,0 +1,37 @@
+{
+  "providers": [
+    {
+      "slug": "throne",
+      "display_name": "Throne",
+      "aliases": [],
+      "added": "2026-12-02",
+      "registered_against": "upstream/main @ 3a3dec0c (2026-12-02)",
+      "notes": "API-key (personal token) provider, experimental, FRO-1486",
+      "owned_paths": [
+        "backend/app/constants/series_types/throne.py",
+        "backend/app/schemas/providers/throne/",
+        "backend/app/services/providers/throne/",
+        "backend/app/static/provider-icons/throne.svg",
+        "backend/tests/providers/throne/",
+        "docs/providers/throne-api-integration.mdx"
+      ],
+      "footprint": {
+        ".aider.md": 13,
+        ".windsurfrules": 13,
+        "AGENTS.md": 13,
+        "GEMINI.md": 13,
+        "backend/app/api/routes/v1/connections.py": 3,
+        "backend/app/config.py": 5,
+        "backend/app/schemas/enums/aggregation_method.py": 8,
+        "backend/app/schemas/enums/provider.py": 6,
+        "backend/app/schemas/enums/series_types.py": 23,
+        "backend/app/services/providers/factory.py": 4,
+        "backend/config/.env.example": 7,
+        "buildspec.yml": 30,
+        "docs/openapi.json": 1,
+        "docs/providers/coverage.mdx": 1,
+        "docs/providers/supported.mdx": 3
+      }
+    }
+  ]
+}

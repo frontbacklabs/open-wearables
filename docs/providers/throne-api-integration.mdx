@@ -1,0 +1,51 @@
+---
+title: "Throne API Integration"
+description: "Fork-only experimental Throne personal-token integration"
+---
+
+{/* fork-provider: throne */}
+
+<Warning>
+Throne is a fork-only, experimental Open Wearables provider. It uses a read-only personal access token, is not part of upstream Open Wearables, and is not enabled for Ren users until the downstream backend lists `throne` as available.
+</Warning>
+
+## Data coverage
+
+Throne sessions produce these fork-reserved series types:
+
+| Series type | Meaning | Null handling |
+|---|---|---|
+| `throne_gut_health_score` | Gut health score | omitted when Throne returns null |
+| `throne_hydration_score` | Throne hydration score | omitted when null; unrelated to liquid-intake `hydration` |
+| `throne_bathroom_habits_score` | Bathroom habits score | omitted when null |
+| `throne_bristol_stool_type` | Bristol stool scale value | omitted when null |
+| `throne_bowel_movement` | `1` when the session has stool, otherwise `0` | emitted for every session |
+| `throne_urination` | `1` when the session has urination, otherwise `0` | emitted for every session |
+
+The raw Throne session type (`THRONE_DEVICE`, `APP_IMAGE`, or `MANUAL`) is carried in the sample source metadata's `source` writer field. The integration intentionally does not call the per-session detail endpoint and does not ingest `insights`, names, or free text.
+
+## Connect
+
+Connect through the generic API-key endpoint:
+
+```http
+POST /api/v1/users/{user_id}/connections/throne
+X-Open-Wearables-API-Key: <server-api-key>
+Content-Type: application/json
+
+{"api_key":"thr_pat_live_..."}
+```
+
+The token is validated with `GET /me`, encrypted with the deployment's `THRONE_TOKEN_ENCRYPTION_KEY` Fernet key, and stored only as ciphertext. The response never contains the token or ciphertext. Posting again for the same user rotates the token and reactivates a revoked connection. The same active Throne account cannot be connected to two Open Wearables users.
+
+If `THRONE_TOKEN_ENCRYPTION_KEY` is unset or malformed, Throne is disabled while every other provider continues to run. The default request budget is `THRONE_REQUESTS_PER_MINUTE=6`, shared by the API and workers through Redis.
+
+## Sync
+
+After connect, Open Wearables backfills up to 365 days of completed sessions, 200 per page. The hourly pull sync re-reads a trailing seven-day window so corrected sessions update in place. Only after a complete window re-read does the sync remove samples for sessions Throne no longer returns or scores that became null; failed or partial reads delete nothing.
+
+Throne tokens cannot be refreshed. A `401` marks the Open Wearables connection revoked and clears the stored ciphertext; the user must paste a new token. A `429` honors `Retry-After` and requeues the sync without revoking the connection.
+
+## Disconnect and revocation
+
+Disconnecting inside Open Wearables cannot revoke the token at Throne. The user must revoke it in the Throne app under **Settings → API access**. Throne personal tokens are single-token, read-only, and expire after approximately one year.
