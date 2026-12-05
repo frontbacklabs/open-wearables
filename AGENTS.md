@@ -398,7 +398,8 @@ fork divergence.
     `DataPointSeriesRepository.get_ranked_latest_values` finds the newest reading
     before `before_date` with a lateral `ORDER BY recorded_at DESC LIMIT 1` for
     each user data source × requested series type before grouping to one newest
-    timestamp per type. That probe shape is what uses
+    timestamp per type, then reads each two-day window through a lateral probe
+    with an `OFFSET 0` flattening barrier. Those probe shapes are what use
     `uq_series_sample_source_type_time (data_source_id, series_type_definition_id,
     recorded_at)`: the user-wide grouped `max(recorded_at)` cannot use the index's
     leading `data_source_id`, scans a heavy user's whole `series_sample` history,

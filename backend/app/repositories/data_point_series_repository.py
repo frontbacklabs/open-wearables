@@ -16,7 +16,6 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
-    and_,
     asc,
     case,
     cast,
@@ -1703,6 +1702,8 @@ class DataPointSeriesRepository(
         ranking: SourceRanking,
     ) -> dict[SeriesType, LatestValue]:
         """Per series, the best-ranked source's last reading on the local day of the newest before ``before_date``."""
+        if not series_types:
+            return {}
         type_ids = [get_series_type_id(t) for t in series_types]
         types = values(column("type_id", Integer), name="types").data([(type_id,) for type_id in type_ids])
         sources = select(DataSource.id.label("source_id")).where(DataSource.user_id == user_id).subquery()
@@ -1731,29 +1732,36 @@ class DataPointSeriesRepository(
             .subquery("newest")
         )
         # Two days back reaches every reading that can share the newest one's local day, whatever the offsets.
-        rows = (
-            db_session.query(
+        # The lateral probe keeps each source/type window inside the same index; OFFSET 0 stops the
+        # planner from flattening it back into one scan over series_sample.
+        window_probe = (
+            select(
                 self.model.series_type_definition_id,
                 self.model.value,
                 self.model.recorded_at,
                 self.model.zone_offset,
+            )
+            .where(
+                self.model.data_source_id == DataSource.id,
+                self.model.series_type_definition_id == newest.c.type_id,
+                self.model.recorded_at <= newest.c.at,
+                self.model.recorded_at > newest.c.at - timedelta(days=2),
+            )
+            .offset(0)
+            .lateral("window_probe")
+        )
+        rows = db_session.execute(
+            select(
+                window_probe.c.series_type_definition_id,
+                window_probe.c.value,
+                window_probe.c.recorded_at,
+                window_probe.c.zone_offset,
                 DataSource.provider,
                 DataSource.source,
                 DataSource.device_model,
                 DataSource.device_type,
-            )
-            .join(DataSource, self.model.data_source_id == DataSource.id)
-            .join(
-                newest,
-                and_(
-                    self.model.series_type_definition_id == newest.c.type_id,
-                    self.model.recorded_at <= newest.c.at,
-                    self.model.recorded_at > newest.c.at - timedelta(days=2),
-                ),
-            )
-            .filter(DataSource.user_id == user_id)
-            .all()
-        )
+            ).select_from(newest.join(DataSource, DataSource.user_id == user_id).join(window_probe, true()))
+        ).all()
 
         by_type: dict[int, list] = {}
         for row in rows:

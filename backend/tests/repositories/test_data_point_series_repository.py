@@ -1333,6 +1333,18 @@ class TestRankedLatestValues:
             zone_offset=zone_offset,
         )
 
+    def test_empty_series_types_still_returns_empty(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
+        assert (
+            series_repo.get_ranked_latest_values(
+                db,
+                UserFactory().id,
+                datetime(2026, 3, 11, 12, 0, tzinfo=timezone.utc),
+                [],
+                SourceRanking({}, {}),
+            )
+            == {}
+        )
+
     def test_matches_the_legacy_grouped_max_selection(
         self, db: Session, series_repo: DataPointSeriesRepository
     ) -> None:
