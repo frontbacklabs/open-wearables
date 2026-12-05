@@ -394,3 +394,15 @@ fork divergence.
     upstream's unconditional count silently restores the amplification, so
     keep the flag and guard through merges. Candidate for upstreaming; until
     upstream ships an equivalent opt-in, this rule stays.
+24. **Body-summary latest lookup probes per source/type.**
+    `DataPointSeriesRepository.get_ranked_latest_values` finds the newest reading
+    before `before_date` with a lateral `ORDER BY recorded_at DESC LIMIT 1` for
+    each user data source × requested series type before grouping to one newest
+    timestamp per type, then reads each two-day window through a lateral probe
+    with an `OFFSET 0` flattening barrier. Those probe shapes are what use
+    `uq_series_sample_source_type_time (data_source_id, series_type_definition_id,
+    recorded_at)`: the user-wide grouped `max(recorded_at)` cannot use the index's
+    leading `data_source_id`, scans a heavy user's whole `series_sample` history,
+    and is cancelled by the fork's 15 s statement timeout on `/summaries/body`.
+    Keep the per-pair probes through merges; dropping them reintroduces the scan.
+    Candidate for upstreaming.
