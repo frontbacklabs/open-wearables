@@ -1704,19 +1704,31 @@ class DataPointSeriesRepository(
     ) -> dict[SeriesType, LatestValue]:
         """Per series, the best-ranked source's last reading on the local day of the newest before ``before_date``."""
         type_ids = [get_series_type_id(t) for t in series_types]
-        newest = (
-            db_session.query(
-                self.model.series_type_definition_id.label("type_id"),
-                func.max(self.model.recorded_at).label("at"),
-            )
-            .join(DataSource, self.model.data_source_id == DataSource.id)
-            .filter(
-                DataSource.user_id == user_id,
+        types = values(column("type_id", Integer), name="types").data([(type_id,) for type_id in type_ids])
+        sources = select(DataSource.id.label("source_id")).where(DataSource.user_id == user_id).subquery()
+        pairs = select(sources.c.source_id, types.c.type_id).select_from(sources.join(types, true())).subquery("pairs")
+        # One backward index probe per source/type pair. Grouping samples across all of a user's
+        # sources cannot use the (data_source, type, recorded_at) index's leading column.
+        latest_probe = (
+            select(self.model.recorded_at.label("at"))
+            .where(
+                self.model.data_source_id == pairs.c.source_id,
+                self.model.series_type_definition_id == pairs.c.type_id,
                 self.model.recorded_at < before_date,
-                self.model.series_type_definition_id.in_(type_ids),
             )
-            .group_by(self.model.series_type_definition_id)
-            .subquery()
+            .order_by(self.model.recorded_at.desc())
+            .limit(1)
+            .lateral("latest_probe")
+        )
+        per_pair = (
+            select(pairs.c.type_id, latest_probe.c.at)
+            .select_from(pairs.join(latest_probe, true()))
+            .subquery("per_pair")
+        )
+        newest = (
+            select(per_pair.c.type_id.label("type_id"), func.max(per_pair.c.at).label("at"))
+            .group_by(per_pair.c.type_id)
+            .subquery("newest")
         )
         # Two days back reaches every reading that can share the newest one's local day, whatever the offsets.
         rows = (
