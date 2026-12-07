@@ -10,6 +10,7 @@ from sqlalchemy import create_engine, inspect, make_url, text
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREVIOUS_HEAD = "3546515d4f19"
+MIGRATION = "d70d3c7dabd1"
 GIN_INDEXES = {
     "ix_workout_details_segments_gin",
     "ix_workout_details_hr_zones_gin",
@@ -63,11 +64,11 @@ def test_workout_jsonb_gin_index_migration_upgrade_downgrade_upgrade(migration_d
     _alembic(migration_database_url, "upgrade", PREVIOUS_HEAD)
     assert _workout_indexes(migration_database_url) >= GIN_INDEXES
 
-    _alembic(migration_database_url, "upgrade", "head")
+    _alembic(migration_database_url, "upgrade", MIGRATION)
     assert not GIN_INDEXES & _workout_indexes(migration_database_url)
 
-    _alembic(migration_database_url, "downgrade", "-1")
+    _alembic(migration_database_url, "downgrade", PREVIOUS_HEAD)
     assert _workout_indexes(migration_database_url) >= GIN_INDEXES
 
-    _alembic(migration_database_url, "upgrade", "head")
+    _alembic(migration_database_url, "upgrade", MIGRATION)
     assert not GIN_INDEXES & _workout_indexes(migration_database_url)

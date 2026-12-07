@@ -10,6 +10,7 @@ workout-detail inserts and updates.
 
 from typing import Sequence, Union
 
+import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
@@ -39,6 +40,22 @@ def upgrade() -> None:
 def downgrade() -> None:
     with op.get_context().autocommit_block():
         for index_name, column in _INDEX_COLUMNS.items():
+            # A failed earlier build leaves an invalid index that IF NOT EXISTS would keep; drop it so a retry
+            # rebuilds it, as in 76f7f8b66312.
+            invalid = (
+                op.get_bind()
+                .execute(
+                    sa.text("SELECT NOT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:index_name)"),
+                    {"index_name": index_name},
+                )
+                .scalar()
+            )
+            if invalid:
+                op.drop_index(
+                    index_name,
+                    table_name="workout_details",
+                    postgresql_concurrently=True,
+                )
             op.create_index(
                 index_name,
                 "workout_details",
@@ -47,4 +64,5 @@ def downgrade() -> None:
                 postgresql_using="gin",
                 postgresql_ops={column: "jsonb_path_ops"},
                 postgresql_concurrently=True,
+                if_not_exists=True,
             )
