@@ -71,13 +71,17 @@ _SAMPLES_OF_PAIR = """
 # Days are disjoint groups, so filtering them after the aggregate returns the same rows while the scan keeps only
 # its sargable time bounds. OFFSET 0 keeps PostgreSQL from pushing the day filter back into the scan: with the
 # filter there, the planner underestimates the input and sorts the whole range for a GroupAggregate. The latest
-# sample is read by its (source, type, time) unique key instead of sorting every value in the aggregate.
+# sample is read as a scalar subplan by its (source, type, time) unique key instead of sorting every value in
+# the aggregate; as a subplan it cannot be reordered ahead of the aggregate row it probes.
 _SAMPLE_DAYS = text(f"""
     SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id,
-        d.day, d.sum, d.avg, d.min, d.max, d.count, last_sample.value AS last, d.zone_offset
+        d.day, d.sum, d.avg, d.min, d.max, d.count, d.last, d.zone_offset
     FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
     CROSS JOIN LATERAL (
-        SELECT grouped.*
+        SELECT grouped.*,
+            (SELECT l.value FROM series_sample l
+             WHERE l.data_source_id = c.source_id AND l.series_type_definition_id = c.type_id
+                AND l.recorded_at = grouped.last_at) AS last
         FROM (
             SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
                 max(s.value) AS max, count(*) AS count, max(s.recorded_at) AS last_at,
@@ -88,20 +92,18 @@ _SAMPLE_DAYS = text(f"""
         ) grouped
         WHERE grouped.day BETWEEN :first_day AND :last_day
     ) d
-    CROSS JOIN LATERAL (
-        SELECT l.value FROM series_sample l
-        WHERE l.data_source_id = c.source_id AND l.series_type_definition_id = c.type_id
-            AND l.recorded_at = d.last_at
-    ) last_sample
 """)
 
 # The same, for only the local days in :days: those the rollup has not caught up with.
 _SAMPLE_DAYS_OF = text(f"""
     SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id,
-        d.day, d.sum, d.avg, d.min, d.max, d.count, last_sample.value AS last, d.zone_offset
+        d.day, d.sum, d.avg, d.min, d.max, d.count, d.last, d.zone_offset
     FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
     CROSS JOIN LATERAL (
-        SELECT grouped.*
+        SELECT grouped.*,
+            (SELECT l.value FROM series_sample l
+             WHERE l.data_source_id = c.source_id AND l.series_type_definition_id = c.type_id
+                AND l.recorded_at = grouped.last_at) AS last
         FROM (
             SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
                 max(s.value) AS max, count(*) AS count, max(s.recorded_at) AS last_at,
@@ -110,13 +112,8 @@ _SAMPLE_DAYS_OF = text(f"""
             GROUP BY 1
             OFFSET 0
         ) grouped
-        WHERE grouped.day = ANY(:days)
+        WHERE grouped.day BETWEEN :first_day AND :last_day AND grouped.day = ANY(:days)
     ) d
-    CROSS JOIN LATERAL (
-        SELECT l.value FROM series_sample l
-        WHERE l.data_source_id = c.source_id AND l.series_type_definition_id = c.type_id
-            AND l.recorded_at = d.last_at
-    ) last_sample
 """)
 
 # Per (series, data source) pair, the local day of its first (or last) sample in the range.
