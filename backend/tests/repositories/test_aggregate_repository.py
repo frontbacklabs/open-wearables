@@ -1,12 +1,14 @@
 import importlib
+from collections.abc import Iterable
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.integrations.celery.tasks.archival_task import roll_up_queued_days
@@ -39,7 +41,8 @@ from app.models.archival_setting import ArchivalSetting
 from app.repositories import AggregateRepository, DataPointSeriesRepository, EventRecordDetailRepository
 from app.repositories.data_migration_repository import DataMigrationRepository
 from app.repositories.event_record_repository import EventRecordRepository
-from app.repositories.series_aggregate_repository import daily_activity
+from app.repositories.local_day import sample_day_sql
+from app.repositories.series_aggregate_repository import _SAMPLE_DAYS, _SAMPLE_DAYS_OF, _pair_params, daily_activity
 from app.repositories.series_rollup_repository import SeriesRollupRepository, _runs
 from app.schemas.enums import AggregationMethod, ComputedBy, PeriodKind, SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import (
@@ -66,6 +69,38 @@ from tests.factories import (
 _ARCHIVAL_SERVICE = importlib.import_module("app.services.archival_service")
 
 DAY = date(2099, 1, 1)
+
+# The pre-FRO-3090 aggregate shape, kept as the oracle for the rewritten production SQL.
+_LEGACY_SAMPLE_DAYS = text(f"""
+    SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id, d.*
+    FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
+    CROSS JOIN LATERAL (
+        SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
+            max(s.value) AS max, count(*) AS count, (array_agg(s.value ORDER BY s.recorded_at DESC))[1] AS last,
+            min(s.zone_offset) AS zone_offset
+        FROM series_sample s
+        WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
+            AND s.recorded_at >= :lo AND s.recorded_at < :hi AND s.is_daily_total IS NOT TRUE
+            AND {sample_day_sql("s")} BETWEEN :first_day AND :last_day
+        GROUP BY 1
+    ) d
+""")
+
+_LEGACY_SAMPLE_DAYS_OF = text(f"""
+    SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id, d.*
+    FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
+    CROSS JOIN LATERAL (
+        SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
+            max(s.value) AS max, count(*) AS count, (array_agg(s.value ORDER BY s.recorded_at DESC))[1] AS last,
+            min(s.zone_offset) AS zone_offset
+        FROM series_sample s
+        WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
+            AND s.recorded_at >= :lo AND s.recorded_at < :hi AND s.is_daily_total IS NOT TRUE
+            AND {sample_day_sql("s")} BETWEEN :first_day AND :last_day
+            AND {sample_day_sql("s")} = ANY(:days)
+        GROUP BY 1
+    ) d
+""")
 
 
 class TestCalendarPeriod:
@@ -522,6 +557,82 @@ class TestDirtyDaysSurviveAKill:
 
         assert recover_dirty_days() == 2
         assert sorted(day for _, day in pop_dirty_days(10)) == [DAY, DAY + timedelta(days=1)]
+
+
+class TestSampleDayQueries:
+    @staticmethod
+    def _canonical(rows: Iterable[Iterable[object]]) -> list[tuple[object, ...]]:
+        return sorted((tuple(row) for row in rows), key=repr)
+
+    @staticmethod
+    def _sample(
+        source: object,
+        series_type: SeriesTypeDefinition,
+        at: datetime,
+        value: str,
+        zone_offset: str | None = None,
+        **fields: object,
+    ) -> None:
+        DataPointSeriesFactory(
+            data_source=source,
+            series_type=series_type,
+            recorded_at=at,
+            value=Decimal(value),
+            zone_offset=zone_offset,
+            **fields,
+        )
+
+    def _seed_days(self) -> tuple[list[tuple[int, UUID]], date, date]:
+        source = DataSourceFactory()
+        other = DataSourceFactory()
+        heart_rate = SeriesTypeDefinitionFactory.get_or_create_heart_rate()
+        steps = SeriesTypeDefinitionFactory.get_or_create_steps()
+        utc = timezone.utc
+
+        # These rows cross local-day boundaries in both directions, include a null offset and a provider total,
+        # and leave boundary days inside the broad UTC scan but outside the requested days.
+        rows = [
+            (source, heart_rate, datetime(2098, 12, 31, 23, 30, tzinfo=utc), "50", "+02:00", {}),
+            (source, heart_rate, datetime(2099, 1, 1, 12, tzinfo=utc), "90", "+02:00", {}),
+            (source, heart_rate, datetime(2099, 1, 1, 10, 1, tzinfo=utc), "999", "+02:00", {"is_daily_total": True}),
+            (source, heart_rate, datetime(2099, 1, 2, 2, tzinfo=utc), "65", "-05:00", {}),
+            (source, heart_rate, datetime(2099, 1, 1, 22, 30, tzinfo=utc), "60", "+02:00", {}),
+            (source, heart_rate, datetime(2099, 1, 2, 12, tzinfo=utc), "75", "-05:00", {}),
+            (source, heart_rate, datetime(2099, 1, 2, 23, 30, tzinfo=utc), "70", "+02:00", {}),
+            (source, heart_rate, datetime(2099, 1, 3, 12, tzinfo=utc), "85", None, {}),
+            (source, heart_rate, datetime(2099, 1, 3, 23, 30, tzinfo=utc), "95", "+02:00", {}),
+            (source, steps, datetime(2099, 1, 1, 10, tzinfo=utc), "100", None, {}),
+            (source, steps, datetime(2099, 1, 1, 11, tzinfo=utc), "200", None, {}),
+            (source, steps, datetime(2099, 1, 3, 10, tzinfo=utc), "300", None, {}),
+            (other, heart_rate, datetime(2099, 1, 1, 8, tzinfo=utc), "55", None, {}),
+            (other, heart_rate, datetime(2099, 1, 2, 8, tzinfo=utc), "65", None, {}),
+            (other, heart_rate, datetime(2099, 1, 4, 8, tzinfo=utc), "75", None, {}),
+        ]
+        for row_source, row_type, at, value, offset, fields in rows:
+            self._sample(row_source, row_type, at, value, offset, **fields)
+        pairs = [(heart_rate.id, source.id), (steps.id, source.id), (heart_rate.id, other.id)]
+        return pairs, DAY, DAY + timedelta(days=2)
+
+    def test_sample_days_match_the_legacy_grouped_max_query(self, db: Session) -> None:
+        pairs, first_day, last_day = self._seed_days()
+        params = _pair_params(pairs, first_day, last_day)
+
+        rewritten = db.execute(_SAMPLE_DAYS, params).all()
+        legacy = db.execute(_LEGACY_SAMPLE_DAYS, params).all()
+
+        assert len(rewritten) == 7
+        assert self._canonical(rewritten) == self._canonical(legacy)
+
+    def test_sample_days_of_match_the_legacy_grouped_max_query(self, db: Session) -> None:
+        pairs, first_day, last_day = self._seed_days()
+        days = [first_day, last_day]
+        params = {**_pair_params(pairs, days[0], days[-1]), "days": days}
+
+        rewritten = db.execute(_SAMPLE_DAYS_OF, params).all()
+        legacy = db.execute(_LEGACY_SAMPLE_DAYS_OF, params).all()
+
+        assert len(rewritten) == 5
+        assert self._canonical(rewritten) == self._canonical(legacy)
 
 
 class TestSeriesRollup:
