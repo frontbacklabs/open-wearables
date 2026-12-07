@@ -41,7 +41,8 @@ from app.schemas.model_crud.activities import (
     TimeSeriesSampleCreate,
 )
 from app.services.timeseries_service import timeseries_service
-from app.utils.pagination import encode_bucket_cursor, encode_date_cursor
+from app.utils.exceptions import InvalidCursorError
+from app.utils.pagination import decode_sample_cursor, encode_bucket_cursor, encode_date_cursor, encode_sample_cursor
 from tests.factories import (
     DataPointSeriesFactory,
     DataSourceFactory,
@@ -63,7 +64,6 @@ class TestTimeSeriesServiceBulkCreateSamples:
         now = datetime.now(timezone.utc)
         samples = [
             HeartRateSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 provider_name="apple",
                 device_model="device_1",
@@ -91,7 +91,6 @@ class TestTimeSeriesServiceBulkCreateSamples:
         now = datetime.now(timezone.utc)
         samples = [
             StepSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 provider_name="apple",
                 device_model="device_2",
@@ -119,7 +118,6 @@ class TestTimeSeriesServiceBulkCreateSamples:
         now = datetime.now(timezone.utc)
         samples = [
             TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 provider_name="apple",
                 device_model="device_3",
@@ -128,7 +126,6 @@ class TestTimeSeriesServiceBulkCreateSamples:
                 series_type=SeriesType.heart_rate,
             ),
             TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 provider_name="apple",
                 device_model="device_3",
@@ -968,6 +965,7 @@ class TestTimeSeriesServiceGetTimeseries:
         cursor: str | None = None,
         sort_order: Literal["asc", "desc"] = "asc",
         limit: int = 2,
+        types: list[SeriesType] | None = None,
     ) -> Any:
         params = TimeSeriesQueryParams(
             start_datetime=datetime(2026, 1, 1, tzinfo=timezone.utc),
@@ -976,7 +974,7 @@ class TestTimeSeriesServiceGetTimeseries:
             cursor=cursor,
             sort_order=sort_order,
         )
-        return timeseries_service.get_timeseries(db, user_id, [SeriesType.heart_rate], params)
+        return timeseries_service.get_timeseries(db, user_id, types or [SeriesType.heart_rate], params)
 
     def test_asc_returns_earliest_first(self, db: Session) -> None:
         """Default (asc) ordering returns the earliest samples on the first page."""
@@ -1025,6 +1023,41 @@ class TestTimeSeriesServiceGetTimeseries:
         back1 = self._fetch_page(db, user.id, cursor=back2.pagination.previous_cursor, sort_order="desc")
         assert [s.timestamp for s in back1.data] == [timestamps[4], timestamps[3]]
         assert back1.pagination.previous_cursor is None
+        assert back1.pagination.next_cursor is not None
+
+    @pytest.mark.parametrize("sort_order", ["asc", "desc"])
+    def test_composite_cursor_paginates_rows_sharing_a_timestamp(
+        self, db: Session, sort_order: Literal["asc", "desc"]
+    ) -> None:
+        """The source/type tie-breakers page through same-timestamp rows without skipping or repeating one."""
+        user = UserFactory()
+        recorded_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        heart_rate = SeriesTypeDefinitionFactory.get_or_create_heart_rate()
+        steps = SeriesTypeDefinitionFactory.get_or_create_steps()
+        apple = DataSourceFactory(user=user, source="apple")
+        garmin = DataSourceFactory(user=user, source="garmin")
+        for source, series_type, value in (
+            (apple, heart_rate, 1),
+            (apple, steps, 2),
+            (garmin, heart_rate, 3),
+            (garmin, steps, 4),
+        ):
+            DataPointSeriesFactory(data_source=source, series_type=series_type, recorded_at=recorded_at, value=value)
+
+        types = [SeriesType.heart_rate, SeriesType.steps]
+        page1 = self._fetch_page(db, user.id, sort_order=sort_order, types=types)
+        page2 = self._fetch_page(
+            db, user.id, cursor=page1.pagination.next_cursor, sort_order=sort_order, types=types
+        )
+
+        values = [sample.value for sample in [*page1.data, *page2.data]]
+        assert sorted(values) == [1, 2, 3, 4]
+        assert page2.pagination.has_more is False
+
+        back1 = self._fetch_page(
+            db, user.id, cursor=page2.pagination.previous_cursor, sort_order=sort_order, types=types
+        )
+        assert [sample.value for sample in back1.data] == [sample.value for sample in page1.data]
         assert back1.pagination.next_cursor is not None
 
     def test_asc_backward_page_exposes_next_cursor(self, db: Session) -> None:
@@ -1555,3 +1588,10 @@ class TestPriorityDayReadsBeforeTheRollup:
         )
 
         assert [(s.timestamp.date(), float(s.value), s.source.provider) for s in result.data] == [(day, 4000, "garmin")]
+
+
+@pytest.mark.parametrize("type_id", [0, -1, 2**31, 2**128])
+def test_sample_cursor_rejects_a_type_id_outside_the_column_range(type_id: int) -> None:
+    cursor = encode_sample_cursor(datetime(2026, 1, 1, tzinfo=timezone.utc), uuid4(), type_id)
+    with pytest.raises(InvalidCursorError):
+        decode_sample_cursor(cursor)

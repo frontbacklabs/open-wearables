@@ -406,3 +406,26 @@ fork divergence.
     and is cancelled by the fork's 15 s statement timeout on `/summaries/body`.
     Keep the per-pair probes through merges; dropping them reintroduces the scan.
     Candidate for upstreaming.
+25. **Raw timeseries `sort_order` uses composite sample cursors.** `sort_order` on
+    `TimeSeriesQueryParams` and `GET /api/v1/users/{id}/timeseries` is fork-only
+    (c8b5d3ab): upstream reads raw samples oldest-first only. After upstream #2155
+    dropped `SeriesSample.id`, the keyset key is
+    `(recorded_at, data_source_id, series_type_definition_id)` and cursors use
+    `encode_sample_cursor`/`decode_sample_cursor`. In
+    `DataPointSeriesRepository.get_samples` the tuple comparison and every `ORDER BY`
+    column must follow the requested direction, and both reverse for a `prev` page;
+    `TimeSeriesService.get_timeseries` must keep the fork's cursor contract
+    (`next_cursor` always on a backward page, `previous_cursor` only when older rows
+    remain). Taking upstream's ascending-only block silently reverses `desc` pages
+    and taking its service cursor block dead-ends backward pagination at the first
+    page. Raw cursors issued before the id-drop deploy are invalid and clients must
+    restart from page 1. Candidate for upstreaming.
+26. **The Whoop cycle re-key migration uses the composite series key.** In
+    `backend/scripts/data_migrations/rekey_whoop_cycle_days.py`, `series_sample`
+    rows are matched by `(data_source_id, series_type_definition_id, recorded_at)`
+    in both the contested-row check and the `UPDATE`; upstream's version still
+    compares and updates `id`, which no longer exists after #2155 while `app.sh`
+    still runs the migration on every start. Keep the composite-key predicates
+    until upstream fixes or removes the script; taking upstream's version makes the
+    migration fail with `column ... id does not exist` on production data. Candidate
+    for upstreaming.
