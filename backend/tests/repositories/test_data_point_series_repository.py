@@ -13,21 +13,91 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import and_, func, text
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, SeriesSample, SeriesTypeDefinition, User
 from app.repositories.data_point_series_repository import (
     Coverage,
     DataPointSeriesRepository,
+    LatestValue,
     StoredWindow,
     TypeCounts,
     WriteCounts,
 )
-from app.schemas.enums import SeriesType, get_series_type_id
+from app.repositories.repositories import SourceRanking
+from app.schemas.enums import DeviceType, ProviderName, SeriesType, get_series_type_from_id, get_series_type_id
 from app.schemas.model_crud.activities import TimeSeriesQueryParams, TimeSeriesSampleCreate
-from tests.factories import DataPointSeriesFactory, DataSourceFactory, UserFactory
+from app.utils.dates import local_date
+from tests.factories import DataPointSeriesFactory, DataSourceFactory, SeriesTypeDefinitionFactory, UserFactory
 from tests.fixtures.healthkit_records import APPLE_WATCH_APP_ID
+
+
+def _legacy_ranked_latest_values(
+    db_session: Session,
+    user_id: str,
+    before_date: datetime,
+    series_types: list[SeriesType],
+    ranking: SourceRanking,
+) -> dict[SeriesType, LatestValue]:
+    """The pre-FRO-2462 user-wide grouped-max implementation, kept only as this test's parity oracle."""
+    type_ids = [get_series_type_id(series_type) for series_type in series_types]
+    newest = (
+        db_session.query(
+            SeriesSample.series_type_definition_id.label("type_id"),
+            func.max(SeriesSample.recorded_at).label("at"),
+        )
+        .join(DataSource, SeriesSample.data_source_id == DataSource.id)
+        .filter(
+            DataSource.user_id == user_id,
+            SeriesSample.recorded_at < before_date,
+            SeriesSample.series_type_definition_id.in_(type_ids),
+        )
+        .group_by(SeriesSample.series_type_definition_id)
+        .subquery()
+    )
+    rows = (
+        db_session.query(
+            SeriesSample.series_type_definition_id,
+            SeriesSample.value,
+            SeriesSample.recorded_at,
+            SeriesSample.zone_offset,
+            DataSource.provider,
+            DataSource.source,
+            DataSource.device_model,
+            DataSource.device_type,
+        )
+        .join(DataSource, SeriesSample.data_source_id == DataSource.id)
+        .join(
+            newest,
+            and_(
+                SeriesSample.series_type_definition_id == newest.c.type_id,
+                SeriesSample.recorded_at <= newest.c.at,
+                SeriesSample.recorded_at > newest.c.at - timedelta(days=2),
+            ),
+        )
+        .filter(DataSource.user_id == user_id)
+        .all()
+    )
+
+    by_type: dict[int, list] = {}
+    for row in rows:
+        by_type.setdefault(row.series_type_definition_id, []).append(row)
+    latest_values: dict[SeriesType, LatestValue] = {}
+    for type_id, readings in by_type.items():
+        newest_reading = max(readings, key=lambda reading: reading.recorded_at)
+        day = local_date(newest_reading.recorded_at, newest_reading.zone_offset)
+        best = min(
+            (reading for reading in readings if local_date(reading.recorded_at, reading.zone_offset) == day),
+            key=lambda reading: (
+                *ranking.rank(reading.provider, reading.device_type),
+                -reading.recorded_at.timestamp(),
+            ),
+        )
+        latest_values[get_series_type_from_id(type_id)] = LatestValue(
+            float(best.value), best.recorded_at, best.provider, best.source, best.device_model, best.device_type
+        )
+    return latest_values
 
 
 class TestDataPointSeriesRepository:
@@ -1240,3 +1310,136 @@ class TestStoredInWindows:
             Coverage(1, 1, Decimal("2"), Decimal("2")),
         ]
         assert series_repo.stored_in_windows(db, source.user_id, []) == []
+
+
+class TestRankedLatestValues:
+    @pytest.fixture
+    def series_repo(self) -> DataPointSeriesRepository:
+        return DataPointSeriesRepository(SeriesSample)
+
+    @staticmethod
+    def _reading(
+        source: DataSource,
+        series_type: SeriesTypeDefinition,
+        at: datetime,
+        value: str,
+        zone_offset: str = "+00:00",
+    ) -> None:
+        DataPointSeriesFactory(
+            data_source=source,
+            series_type=series_type,
+            recorded_at=at,
+            value=Decimal(value),
+            zone_offset=zone_offset,
+        )
+
+    def test_empty_series_types_still_returns_empty(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
+        assert (
+            series_repo.get_ranked_latest_values(
+                db,
+                UserFactory().id,
+                datetime(2026, 3, 11, 12, 0, tzinfo=timezone.utc),
+                [],
+                SourceRanking({}, {}),
+            )
+            == {}
+        )
+
+    def test_matches_the_legacy_grouped_max_selection(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        user = UserFactory()
+        apple_watch = DataSourceFactory(
+            user=user,
+            provider=ProviderName.APPLE,
+            source="apple_watch",
+            device_model="Watch Ultra",
+            device_type="watch",
+        )
+        apple_phone = DataSourceFactory(
+            user=user,
+            provider=ProviderName.APPLE,
+            source="apple_phone",
+            device_model="iPhone 17",
+            device_type="phone",
+        )
+        garmin_watch = DataSourceFactory(
+            user=user,
+            provider=ProviderName.GARMIN,
+            source="garmin_connect",
+            device_model="Fenix 8",
+            device_type="watch",
+        )
+        height = SeriesTypeDefinitionFactory.get_or_create_height()
+        weight = SeriesTypeDefinitionFactory.get_or_create_weight()
+        body_fat = SeriesTypeDefinitionFactory.get_or_create_body_fat_percentage()
+        bmi = SeriesTypeDefinitionFactory.get_or_create_body_mass_index()
+        SeriesTypeDefinitionFactory.get_or_create_lean_body_mass()
+        before = datetime(2026, 3, 11, 12, 0, tzinfo=timezone.utc)
+
+        # Long histories behind every populated type make the newest-day selection visible.
+        for days_before in (35, 21, 14):
+            at = before - timedelta(days=days_before)
+            self._reading(apple_watch, weight, at, "80")
+            self._reading(apple_watch, height, at, "175")
+            self._reading(apple_phone, body_fat, at, "21")
+            self._reading(garmin_watch, bmi, at, "25")
+
+        weight_at = datetime(2026, 3, 10, 10, 30, tzinfo=timezone.utc)
+        self._reading(garmin_watch, weight, weight_at + timedelta(minutes=30), "71.5")
+        self._reading(apple_phone, weight, weight_at, "72.5")
+        self._reading(apple_watch, weight, before, "999")  # exactly at the exclusive bound
+
+        # Garmin owns the newest height instant, but both Apple rows share its local day;
+        # the preferred watch beats the phone despite the differing zone offsets.
+        self._reading(apple_watch, height, datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc), "179")
+        self._reading(garmin_watch, height, datetime(2026, 3, 10, 10, 0, tzinfo=timezone.utc), "178", "-02:00")
+        self._reading(apple_phone, height, datetime(2026, 3, 10, 8, 30, tzinfo=timezone.utc), "181")
+        height_at = datetime(2026, 3, 10, 9, 0, tzinfo=timezone.utc)
+        self._reading(apple_watch, height, height_at, "180", "+02:00")
+
+        body_fat_at = datetime(2026, 3, 10, 6, 0, tzinfo=timezone.utc)
+        self._reading(garmin_watch, body_fat, body_fat_at, "18.5")
+
+        bmi_at = datetime(2026, 3, 9, 23, 0, tzinfo=timezone.utc)
+        self._reading(garmin_watch, bmi, bmi_at - timedelta(hours=1), "24.9")
+        self._reading(apple_phone, bmi, bmi_at, "23.8")
+
+        other_source = DataSourceFactory(user=UserFactory(), provider=ProviderName.APPLE, device_type="watch")
+        self._reading(other_source, weight, datetime(2026, 3, 10, 11, 30, tzinfo=timezone.utc), "200")
+
+        series_types = [
+            SeriesType.height,
+            SeriesType.weight,
+            SeriesType.body_fat_percentage,
+            SeriesType.body_mass_index,
+            SeriesType.lean_body_mass,
+        ]
+        ranking = SourceRanking(
+            {ProviderName.APPLE: 1, ProviderName.GARMIN: 2},
+            {DeviceType.WATCH: 1, DeviceType.PHONE: 2},
+        )
+
+        expected = _legacy_ranked_latest_values(db, user.id, before, series_types, ranking)
+        actual = series_repo.get_ranked_latest_values(db, user.id, before, series_types, ranking)
+
+        assert actual == expected
+        assert SeriesType.lean_body_mass not in actual
+        assert set(actual) == {
+            SeriesType.height,
+            SeriesType.weight,
+            SeriesType.body_fat_percentage,
+            SeriesType.body_mass_index,
+        }
+        assert actual[SeriesType.weight] == LatestValue(
+            72.5, weight_at, ProviderName.APPLE, "apple_phone", "iPhone 17", "phone"
+        )
+        assert actual[SeriesType.height] == LatestValue(
+            180.0, height_at, ProviderName.APPLE, "apple_watch", "Watch Ultra", "watch"
+        )
+        assert actual[SeriesType.body_fat_percentage] == LatestValue(
+            18.5, body_fat_at, ProviderName.GARMIN, "garmin_connect", "Fenix 8", "watch"
+        )
+        assert actual[SeriesType.body_mass_index] == LatestValue(
+            23.8, bmi_at, ProviderName.APPLE, "apple_phone", "iPhone 17", "phone"
+        )
