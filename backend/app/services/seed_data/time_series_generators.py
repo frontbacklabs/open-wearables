@@ -9,7 +9,6 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from uuid import uuid4
 
 from faker import Faker
 
@@ -45,7 +44,6 @@ def _make_sample(
     provider_desc: ProviderDescriptor,
 ) -> TimeSeriesSampleCreate:
     return TimeSeriesSampleCreate(
-        id=uuid4(),
         user_id=user_id,
         source=provider_desc.source,
         device_model=provider_desc.device_model,

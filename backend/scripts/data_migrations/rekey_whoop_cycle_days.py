@@ -49,6 +49,8 @@ class _Table:
     eligible: str  # identifies whole-day cycle rows
     user_id: str  # expression yielding the owning user
     key: str  # the columns the unique constraint scopes recorded_at by
+    different_row: str  # predicate true when x is not the mapped row m
+    update_match: str  # predicate joining the update target tgt to the movable row v
 
 
 _HEALTH_SCORE = _Table(
@@ -62,6 +64,8 @@ _HEALTH_SCORE = _Table(
     ),
     user_id="t.user_id",
     key="t.user_id, t.provider, t.category",
+    different_row="x.id <> m.id",
+    update_match="tgt.id = v.id",
 )
 
 _DATA_POINT_SERIES = _Table(
@@ -76,6 +80,17 @@ _DATA_POINT_SERIES = _Table(
     ),
     user_id="(SELECT ds.user_id FROM data_source ds WHERE ds.id = t.data_source_id)",
     key="t.data_source_id, t.series_type_definition_id",
+    # series_sample has no id column: its unique (source, type, time) key is the row identity.
+    different_row=(
+        "NOT (x.data_source_id = m.data_source_id"
+        " AND x.series_type_definition_id = m.series_type_definition_id"
+        " AND x.recorded_at = m.recorded_at)"
+    ),
+    update_match=(
+        "tgt.data_source_id = v.data_source_id"
+        " AND tgt.series_type_definition_id = v.series_type_definition_id"
+        " AND tgt.recorded_at = v.recorded_at"
+    ),
 )
 
 
@@ -133,18 +148,15 @@ def _movable(table: _Table) -> str:
               SELECT 1 FROM {table.name} x
               WHERE ({table.key.replace("t.", "x.")}) IS NOT DISTINCT FROM ({table.key.replace("t.", "m.")})
                 AND x.recorded_at = m.new_recorded_at
-                AND x.id <> m.id
+                AND {table.different_row}
           )
     """
 
 
 def _rekey(db: Session, table: _Table, *, dry_run: bool) -> int:
-    eligible, contested = db.execute(
-        text(f"""
-            SELECT count(*), count(*) FILTER (WHERE id NOT IN (SELECT id FROM ({_movable(table)}) v))
-            FROM ({_mapping(table)}) m
-        """)
-    ).one()
+    eligible = db.execute(text(f"SELECT count(*) FROM ({_mapping(table)}) m")).scalar_one()
+    movable = db.execute(text(f"SELECT count(*) FROM ({_movable(table)}) v")).scalar_one()
+    contested = eligible - movable
     if not eligible:
         print(f"{table.label}: nothing to do -- no start-keyed Whoop cycle rows found.")
         return 0
@@ -162,7 +174,7 @@ def _rekey(db: Session, table: _Table, *, dry_run: bool) -> int:
             UPDATE {table.name} tgt
             SET recorded_at = v.new_recorded_at
             FROM ({_movable(table)}) v
-            WHERE tgt.id = v.id
+            WHERE {table.update_match}
         """)
     ).rowcount  # ty: ignore[missing-attribute]
     print(f"  re-keyed {moved}")
