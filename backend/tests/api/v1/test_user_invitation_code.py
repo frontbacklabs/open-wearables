@@ -97,6 +97,7 @@ class TestGenerateInvitationCode:
 
         # Assert
         assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
 
     def test_generate_nonexistent_user_returns_404(self, client: TestClient, db: Session, api_v1_prefix: str) -> None:
         # Arrange

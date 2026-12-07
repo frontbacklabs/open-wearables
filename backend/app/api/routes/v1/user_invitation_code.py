@@ -12,6 +12,7 @@ from app.schemas.model_crud.credentials import (
 )
 from app.services.user_invitation_code_service import user_invitation_code_service
 from app.utils.auth import DeveloperOptionalDep, validate_api_key
+from app.utils.exceptions import AuthenticationError
 
 router = APIRouter()
 
@@ -28,10 +29,7 @@ def _issuing_developer_id(db: DbSession, developer: Developer | None, api_key: s
                 detail="This API key has no owner, so it cannot issue invitation codes. Create a new API key.",
             )
         return key.created_by
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Authentication required: provide JWT token or API key",
-    )
+    raise AuthenticationError("Authentication required: provide JWT token or API key")
 
 
 @router.post(
