@@ -429,3 +429,13 @@ fork divergence.
     until upstream fixes or removes the script; taking upstream's version makes the
     migration fail with `column ... id does not exist` on production data. Candidate
     for upstreaming.
+
+27. **Workout JSONB payload columns stay unindexed.** `WorkoutDetails` deliberately has no
+    `ix_workout_details_segments_gin`, `ix_workout_details_hr_zones_gin`, or
+    `ix_workout_details_power_zones_gin`: the fork reads `segments`, `hr_zones`, and
+    `power_zones` only by `record_id` and writes them as payloads, while no application query
+    uses a JSONB containment/path operator those `jsonb_path_ops` indexes serve. The indexes
+    are pure write amplification on the hot workout insert/upsert path (FRO-3090), so taking
+    upstream's model or re-adding the indexes in a sync silently slows every detailed workout
+    write. Candidate for upstreaming; if upstream removes or replaces them with a used access
+    pattern, take upstream's version and delete this rule.
