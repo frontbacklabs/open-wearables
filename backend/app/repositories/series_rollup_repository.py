@@ -207,6 +207,9 @@ class SeriesRollupRepository:
             return
         rows: dict[bool, list[dict]] = {True: [], False: []}
         recomputed: list[tuple[UUID, int]] = []
+        # The planner prices a batch of sessions high enough to JIT-compile it; compilation costs
+        # far more than the short index ranges the query actually reads.
+        db_session.execute(text("SET LOCAL jit = off"))
         for row in db_session.execute(_SESSION_STATS, {"record_ids": list(frozen_by_id)}):
             if not frozen_by_id[row.record_id]:
                 recomputed.append((row.record_id, row.series_type_definition_id))
