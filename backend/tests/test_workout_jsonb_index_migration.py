@@ -7,15 +7,17 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, inspect, make_url, text
+from sqlalchemy.engine.interfaces import ReflectedIndex
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREVIOUS_HEAD = "3546515d4f19"
 MIGRATION = "d70d3c7dabd1"
-GIN_INDEXES = {
-    "ix_workout_details_segments_gin",
-    "ix_workout_details_hr_zones_gin",
-    "ix_workout_details_power_zones_gin",
+GIN_INDEX_COLUMNS = {
+    "ix_workout_details_segments_gin": "segments",
+    "ix_workout_details_hr_zones_gin": "hr_zones",
+    "ix_workout_details_power_zones_gin": "power_zones",
 }
+GIN_INDEXES = set(GIN_INDEX_COLUMNS)
 
 
 def _alembic(database_url: str, *args: str) -> None:
@@ -39,12 +41,24 @@ def _alembic(database_url: str, *args: str) -> None:
     assert result.returncode == 0, result.stderr + result.stdout
 
 
-def _workout_indexes(database_url: str) -> set[str]:
+def _workout_indexes(database_url: str) -> dict[str, ReflectedIndex]:
     engine = create_engine(database_url)
     with engine.connect() as connection:
-        names = {index["name"] for index in inspect(connection).get_indexes("workout_details")}
+        indexes = {
+            index["name"]: index for index in inspect(connection).get_indexes("workout_details") if index["name"]
+        }
     engine.dispose()
-    return names
+    return indexes
+
+
+def _assert_gin_indexes(database_url: str) -> None:
+    indexes = _workout_indexes(database_url)
+    assert indexes.keys() >= GIN_INDEXES
+    for index_name, column in GIN_INDEX_COLUMNS.items():
+        index = indexes[index_name]
+        assert index["column_names"] == [column]
+        assert index["dialect_options"]["postgresql_using"] == "gin"
+        assert index["dialect_options"]["postgresql_ops"] == {column: "jsonb_path_ops"}
 
 
 @pytest.fixture
@@ -62,13 +76,13 @@ def migration_database_url(_postgres_url: str) -> Generator[str, None, None]:
 
 def test_workout_jsonb_gin_index_migration_upgrade_downgrade_upgrade(migration_database_url: str) -> None:
     _alembic(migration_database_url, "upgrade", PREVIOUS_HEAD)
-    assert _workout_indexes(migration_database_url) >= GIN_INDEXES
+    _assert_gin_indexes(migration_database_url)
 
     _alembic(migration_database_url, "upgrade", MIGRATION)
-    assert not GIN_INDEXES & _workout_indexes(migration_database_url)
+    assert not GIN_INDEXES & _workout_indexes(migration_database_url).keys()
 
     _alembic(migration_database_url, "downgrade", PREVIOUS_HEAD)
-    assert _workout_indexes(migration_database_url) >= GIN_INDEXES
+    _assert_gin_indexes(migration_database_url)
 
     _alembic(migration_database_url, "upgrade", MIGRATION)
-    assert not GIN_INDEXES & _workout_indexes(migration_database_url)
+    assert not GIN_INDEXES & _workout_indexes(migration_database_url).keys()
