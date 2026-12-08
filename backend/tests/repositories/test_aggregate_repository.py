@@ -634,6 +634,17 @@ class TestSampleDayQueries:
         assert len(rewritten) == 5
         assert self._canonical(rewritten) == self._canonical(legacy)
 
+    def test_sample_days_of_keeps_the_legacy_day_range_bound(self, db: Session) -> None:
+        pairs, first_day, last_day = self._seed_days()
+        days = [first_day, last_day, last_day + timedelta(days=1)]
+        params = {**_pair_params(pairs, first_day, last_day), "days": days}
+
+        rewritten = db.execute(_SAMPLE_DAYS_OF, params).all()
+        legacy = db.execute(_LEGACY_SAMPLE_DAYS_OF, params).all()
+
+        assert len(rewritten) == 5
+        assert self._canonical(rewritten) == self._canonical(legacy)
+
 
 class TestSeriesRollup:
     def _sample(
