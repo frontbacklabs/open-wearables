@@ -1,7 +1,7 @@
 name: paperclip-merge-hook
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, closed]
+    types: [closed]
   pull_request_review:
     types: [submitted]
   status:
@@ -11,6 +11,14 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  statuses: read
+  actions: read
+
+env:
+  # CI workflows triggered by pull_request are created at push time, long before
+  # Devin Review finishes. If no run of any listed workflow exists for a head SHA,
+  # CI is therefore treated as not applicable and Devin Review alone gates readiness.
+  CI_WORKFLOWS_JSON: '["CI"]'
 
 jobs:
   merged:
@@ -60,156 +68,253 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
 
-          deliver=false
-          pr_number=""
-          trigger_head_sha=""
-          closing_unmerged=false
-          debounce_key=""
-          skip_reason=""
-          : > pr.json
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
+              event = json.load(event_file)
+          ci_workflows = json.loads(os.environ.get("CI_WORKFLOWS_JSON", "[]"))
+          finished_devin_states = {"success", "failure", "error"}
 
-          write_outputs() {
-            echo "deliver=$deliver" >> "$GITHUB_OUTPUT"
-            echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
-            echo "trigger_head_sha=$trigger_head_sha" >> "$GITHUB_OUTPUT"
-            echo "closing_unmerged=$closing_unmerged" >> "$GITHUB_OUTPUT"
-            echo "debounce_key=$debounce_key" >> "$GITHUB_OUTPUT"
-          }
-          trap write_outputs EXIT
-
-          fetch_pr_by_number() {
-            curl -fsS --retry 3 --retry-all-errors \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls/$1"
-          }
-
-          resolve_pr_by_head_sha() {
-            exact_required="${1:-}"
-            curl -fsS --retry 3 --retry-all-errors \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/commits/$trigger_head_sha/pulls?per_page=100" \
-              -o associated-prs.json
-            if [ "$exact_required" = "exact" ]; then
-              jq --arg sha "$trigger_head_sha" '
-                (map(select(.state == "open" and .head.sha == $sha)) | .[0])
-                // empty
-              ' associated-prs.json > pr.json
-            else
-              jq --arg sha "$trigger_head_sha" '
-                (map(select(.state == "open" and .head.sha == $sha)) | .[0])
-                // (map(select(.state == "open")) | .[0])
-                // empty
-              ' associated-prs.json > pr.json
-            fi
+          outputs = {
+              "deliver": "false",
+              "pr_number": "",
+              "trigger_head_sha": "",
+              "closing_unmerged": "false",
+              "debounce_key": "",
           }
 
-          event_name="$GITHUB_EVENT_NAME"
-          action=$(jq -r '.action // ""' "$GITHUB_EVENT_PATH")
+          def write_outputs():
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output_file:
+                  for key, value in outputs.items():
+                      output_file.write(f"{key}={value}\n")
 
-          if [ "$event_name" = "pull_request_review" ]; then
-            default_branch=$(jq -r '.repository.default_branch // "main"' "$GITHUB_EVENT_PATH")
-            curl -fsS --retry 3 --retry-all-errors \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github.raw+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/.github/workflows/paperclip-merge-hook.yml?ref=$default_branch" \
-              -o default-merge-hook.yml
-            if ! grep -Eq '^[[:space:]]+pull_request_review:[[:space:]]*$' default-merge-hook.yml; then
-              skip_reason="pull_request_review is not enabled on the default branch yet; skipping rollout-branch activation."
-            fi
-          fi
+          def request_bytes(url, accept="application/vnd.github+json"):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": accept,
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "paperclip-merge-hook",
+              }
+              for attempt in range(4):
+                  try:
+                      request = urllib.request.Request(url, headers=headers)
+                      with urllib.request.urlopen(request, timeout=20) as response:
+                          return response.read()
+                  except (urllib.error.URLError, TimeoutError):
+                      if attempt == 3:
+                          raise
+                      time.sleep(2 ** attempt)
+              raise RuntimeError("unreachable")
 
-          if [ -z "$skip_reason" ]; then
-            case "$event_name" in
-              pull_request_target|pull_request_review)
-                jq '.pull_request // empty' "$GITHUB_EVENT_PATH" > pr.json
-                trigger_head_sha=$(jq -r '.head.sha // ""' pr.json)
-                if [ "$event_name" = "pull_request_target" ] && [ "$action" = "closed" ] && [ "$(jq -r '.merged // false' pr.json)" = "false" ]; then
-                  closing_unmerged=true
-                fi
-                ;;
-              status)
-                status_context=$(jq -r '.context // ""' "$GITHUB_EVENT_PATH")
-                if [ "$status_context" != "Devin Review" ]; then
-                  skip_reason="Skipping status context '$status_context'; only 'Devin Review' triggers PR readiness."
-                else
-                  trigger_head_sha=$(jq -r '.sha // ""' "$GITHUB_EVENT_PATH")
-                  if [ -n "$trigger_head_sha" ]; then
-                    resolve_pr_by_head_sha exact
-                  else
-                    skip_reason="Status event has no commit SHA; skipping."
-                  fi
-                fi
-                ;;
-              workflow_run)
-                trigger_head_sha=$(jq -r '.workflow_run.head_sha // ""' "$GITHUB_EVENT_PATH")
-                workflow_pr_number=$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")
-                if [ -n "$workflow_pr_number" ]; then
-                  fetch_pr_by_number "$workflow_pr_number" > pr.json
-                elif [ -n "$trigger_head_sha" ]; then
-                  resolve_pr_by_head_sha
-                else
-                  skip_reason="Workflow run has no head SHA; skipping."
-                fi
-                ;;
-              *)
-                skip_reason="Skipping unsupported event '$event_name'."
-                ;;
-            esac
-          fi
+          def api_json(path):
+              url = path if path.startswith("https://") else f"https://api.github.com/repos/{repo}/{path}"
+              return json.loads(request_bytes(url).decode("utf-8"))
 
-          if [ -z "$skip_reason" ]; then
-            if [ ! -s pr.json ]; then
-              skip_reason="No open PR found for $event_name head $trigger_head_sha; skipping."
-            else
-              pr_number=$(jq -r '.number // empty' pr.json)
-              if [ -z "$pr_number" ]; then
-                skip_reason="No PR number found for $event_name head $trigger_head_sha; skipping."
-              fi
-            fi
-          fi
+          def api_raw(path):
+              url = path if path.startswith("https://") else f"https://api.github.com/repos/{repo}/{path}"
+              return request_bytes(url, accept="application/vnd.github.raw+json").decode("utf-8")
 
-          if [ -z "$skip_reason" ] && { [ "$event_name" = "status" ] || [ "$event_name" = "workflow_run" ]; }; then
-            resolved_pr_head=$(jq -r '.head.sha // ""' pr.json)
-            if [ "$resolved_pr_head" != "$trigger_head_sha" ]; then
-              skip_reason="PR #$pr_number head is $resolved_pr_head, not commit-specific $event_name head $trigger_head_sha; skipping stale event."
-            fi
-          fi
+          def fetch_pr_by_number(number):
+              return api_json(f"pulls/{number}")
 
-          if [ -z "$skip_reason" ]; then
-            initial_state=$(jq -r '.state // "open"' pr.json)
-            initial_draft=$(jq -r '.draft // false' pr.json)
-            if [ "$closing_unmerged" = "true" ]; then
-              if [ "$initial_state" = "closed" ]; then
-                deliver=true
-              else
-                skip_reason="Closed-unmerged event snapshot is $initial_state; skipping."
-              fi
-            elif [ "$initial_state" != "open" ]; then
-              skip_reason="PR #$pr_number is $initial_state; skipping."
-            elif [ "$initial_draft" = "true" ]; then
-              skip_reason="PR #$pr_number is draft; skipping."
-            else
-              deliver=true
-            fi
-          fi
+          def resolve_pr_by_head_sha(sha, exact_required):
+              associated_prs = api_json(f"commits/{sha}/pulls?per_page=100")
+              exact = next(
+                  (
+                      pr
+                      for pr in associated_prs
+                      if pr.get("state") == "open" and pr.get("head", {}).get("sha") == sha
+                  ),
+                  None,
+              )
+              if exact is not None or exact_required:
+                  return exact
+              return next((pr for pr in associated_prs if pr.get("state") == "open"), None)
 
-          if [ "$closing_unmerged" = "true" ]; then
-            debounce_key="closed"
-          else
-            debounce_key="$trigger_head_sha"
-          fi
+          def latest_devin_review_state(sha):
+              statuses = api_json(f"commits/{sha}/statuses?per_page=100")
+              statuses = sorted(statuses, key=lambda status: status.get("created_at") or "", reverse=True)
+              latest = next((status for status in statuses if status.get("context") == "Devin Review"), None)
+              return (latest or {}).get("state", "")
 
-          if [ "$deliver" = "true" ]; then
-            echo "Resolved $event_name to $GITHUB_REPOSITORY#$pr_number; readiness debounce can run."
-          else
-            echo "$skip_reason"
-          fi
+          def workflow_runs_for_sha(sha):
+              runs = []
+              page = 1
+              while True:
+                  data = api_json(f"actions/runs?head_sha={sha}&per_page=100&page={page}")
+                  batch = data.get("workflow_runs") or []
+                  runs.extend(batch)
+                  total_count = data.get("total_count") or len(runs)
+                  if len(runs) >= total_count or len(batch) < 100:
+                      return runs
+                  page += 1
+
+          def ci_runs_finished(sha):
+              if not ci_workflows:
+                  return True, "no CI workflows are configured"
+              matching = [
+                  run
+                  for run in workflow_runs_for_sha(sha)
+                  if run.get("name") in ci_workflows
+              ]
+              if not matching:
+                  return True, "no run of any listed CI workflow exists for this head SHA; treating CI as not applicable"
+              incomplete = [run for run in matching if run.get("status") != "completed"]
+              if incomplete:
+                  details = "; ".join(
+                      f"{run.get('name')} run {run.get('id')} is {run.get('status') or 'missing-status'}"
+                      for run in incomplete
+                  )
+                  return False, f"CI is not complete for {sha}: {details}"
+              return True, f"all {len(matching)} matching CI workflow runs are completed"
+
+          def readiness_problems(sha):
+              problems = []
+              notes = []
+
+              if (
+                  event_name == "status"
+                  and event.get("context") == "Devin Review"
+                  and event.get("sha") == sha
+                  and event.get("state") in finished_devin_states
+              ):
+                  devin_finished = True
+                  devin_note = f"triggering Devin Review status is {event.get('state')}"
+              else:
+                  devin_state = latest_devin_review_state(sha)
+                  devin_finished = devin_state in finished_devin_states
+                  devin_note = f"latest Devin Review status is {devin_state or 'missing'}"
+              notes.append(devin_note)
+              if not devin_finished:
+                  problems.append(f"Devin Review is not finished for {sha}: {devin_note}")
+
+              ci_finished, ci_note = ci_runs_finished(sha)
+              notes.append(ci_note)
+              if not ci_finished:
+                  problems.append(ci_note)
+
+              return problems, "; ".join(notes)
+
+          skip_reason = ""
+          readiness_note = ""
+          pr = None
+          pr_number = ""
+          trigger_head_sha = ""
+          closing_unmerged = False
+
+          try:
+              if event_name == "pull_request_review":
+                  default_branch = event.get("repository", {}).get("default_branch") or "main"
+                  default_hook = api_raw(
+                      "contents/.github/workflows/paperclip-merge-hook.yml?ref="
+                      + urllib.parse.quote(default_branch, safe="")
+                  )
+                  if not re.search(r"^\s+pull_request_review:\s*$", default_hook, re.MULTILINE):
+                      skip_reason = "pull_request_review is not enabled on the default branch yet; skipping rollout-branch activation."
+
+              if not skip_reason and event_name == "pull_request_review":
+                  review_user = event.get("review", {}).get("user", {})
+                  review_login = review_user.get("login") or ""
+                  if review_user.get("type") == "Bot" or review_login.endswith("[bot]"):
+                      skip_reason = f"Skipping review by bot {review_login or 'unknown'}; Devin Review status events own bot readiness."
+
+              if not skip_reason:
+                  if event_name in {"pull_request_target", "pull_request_review"}:
+                      pr = event.get("pull_request")
+                      trigger_head_sha = (pr or {}).get("head", {}).get("sha", "")
+                      if (
+                          event_name == "pull_request_target"
+                          and event.get("action") == "closed"
+                          and (pr or {}).get("merged") is False
+                      ):
+                          closing_unmerged = True
+                  elif event_name == "status":
+                      status_context = event.get("context") or ""
+                      if status_context != "Devin Review":
+                          skip_reason = f"Skipping status context '{status_context}'; only 'Devin Review' triggers PR readiness."
+                      else:
+                          trigger_head_sha = event.get("sha") or ""
+                          if trigger_head_sha:
+                              pr = resolve_pr_by_head_sha(trigger_head_sha, exact_required=True)
+                          else:
+                              skip_reason = "Status event has no commit SHA; skipping."
+                  elif event_name == "workflow_run":
+                      workflow_run = event.get("workflow_run", {})
+                      trigger_head_sha = workflow_run.get("head_sha") or ""
+                      workflow_prs = workflow_run.get("pull_requests") or []
+                      workflow_pr_number = (workflow_prs[0] or {}).get("number") if workflow_prs else None
+                      if workflow_pr_number:
+                          pr = fetch_pr_by_number(workflow_pr_number)
+                      elif trigger_head_sha:
+                          pr = resolve_pr_by_head_sha(trigger_head_sha, exact_required=False)
+                      else:
+                          skip_reason = "Workflow run has no head SHA; skipping."
+                  else:
+                      skip_reason = f"Skipping unsupported event '{event_name}'."
+
+              if not skip_reason:
+                  if not pr:
+                      skip_reason = f"No open PR found for {event_name} head {trigger_head_sha}; skipping."
+                  else:
+                      pr_number = str(pr.get("number") or "")
+                      if not pr_number:
+                          skip_reason = f"No PR number found for {event_name} head {trigger_head_sha}; skipping."
+
+              if not skip_reason and event_name in {"status", "workflow_run"}:
+                  resolved_pr_head = pr.get("head", {}).get("sha", "")
+                  if resolved_pr_head != trigger_head_sha:
+                      skip_reason = (
+                          f"PR #{pr_number} head is {resolved_pr_head}, not commit-specific "
+                          f"{event_name} head {trigger_head_sha}; skipping stale event."
+                      )
+
+              deliver = False
+              if not skip_reason:
+                  initial_state = pr.get("state") or "open"
+                  initial_draft = bool(pr.get("draft", False))
+                  if closing_unmerged:
+                      if initial_state == "closed":
+                          deliver = True
+                      else:
+                          skip_reason = f"Closed-unmerged event snapshot is {initial_state}; skipping."
+                  elif initial_state != "open":
+                      skip_reason = f"PR #{pr_number} is {initial_state}; skipping."
+                  elif initial_draft:
+                      skip_reason = f"PR #{pr_number} is draft; skipping."
+                  else:
+                      deliver = True
+
+              if deliver and event_name in {"status", "workflow_run"}:
+                  problems, readiness_note = readiness_problems(trigger_head_sha)
+                  if problems:
+                      deliver = False
+                      skip_reason = "; ".join(problems)
+
+              outputs["deliver"] = "true" if deliver else "false"
+              outputs["pr_number"] = pr_number
+              outputs["trigger_head_sha"] = trigger_head_sha
+              outputs["closing_unmerged"] = "true" if closing_unmerged else "false"
+              outputs["debounce_key"] = "closed" if closing_unmerged else trigger_head_sha
+
+              if deliver:
+                  print(f"Resolved {event_name} to {repo}#{pr_number}; readiness debounce can run.")
+                  if readiness_note:
+                      print(f"Readiness signals finished: {readiness_note}.")
+              else:
+                  print(skip_reason)
+          finally:
+              write_outputs()
+          PY
 
   pr_ready:
     needs: resolve_pr
@@ -230,100 +335,214 @@ jobs:
           RESOLVED_CLOSING_UNMERGED: ${{ needs.resolve_pr.outputs.closing_unmerged }}
         run: |
           set -euo pipefail
+          python3 <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
 
-          if [ -z "${HOOK_URL:-}" ] || [ -z "${HOOK_SECRET:-}" ]; then
-            echo "::warning::paperclip merge-hook secrets are not installed; skipping PR readiness notification"
-            exit 0
-          fi
+          hook_url = os.environ.get("HOOK_URL", "")
+          hook_secret = os.environ.get("HOOK_SECRET", "")
+          if not hook_url or not hook_secret:
+              print("::warning::paperclip merge-hook secrets are not installed; skipping PR readiness notification")
+              raise SystemExit(0)
 
-          event_name="$GITHUB_EVENT_NAME"
-          action=$(jq -r '.action // ""' "$GITHUB_EVENT_PATH")
-          pr_number="$RESOLVED_PR_NUMBER"
-          trigger_head_sha="$RESOLVED_TRIGGER_HEAD_SHA"
-          closing_unmerged="$RESOLVED_CLOSING_UNMERGED"
-          status_context=""
-          status_state=""
-          workflow_name=""
-          workflow_conclusion=""
-          workflow_run_id=""
-          if [ "$event_name" = "status" ]; then
-            status_context=$(jq -r '.context // ""' "$GITHUB_EVENT_PATH")
-            status_state=$(jq -r '.state // ""' "$GITHUB_EVENT_PATH")
-          elif [ "$event_name" = "workflow_run" ]; then
-            workflow_name=$(jq -r '.workflow_run.name // ""' "$GITHUB_EVENT_PATH")
-            workflow_conclusion=$(jq -r '.workflow_run.conclusion // ""' "$GITHUB_EVENT_PATH")
-            workflow_run_id=$(jq -r '.workflow_run.id // empty' "$GITHUB_EVENT_PATH")
-          fi
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
+              event = json.load(event_file)
+          ci_workflows = json.loads(os.environ.get("CI_WORKFLOWS_JSON", "[]"))
+          finished_devin_states = {"success", "failure", "error"}
 
-          fetch_pr_by_number() {
-            curl -fsS --retry 3 --retry-all-errors \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls/$1"
-          }
+          def request_bytes(url, accept="application/vnd.github+json"):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": accept,
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "paperclip-merge-hook",
+              }
+              for attempt in range(4):
+                  try:
+                      request = urllib.request.Request(url, headers=headers)
+                      with urllib.request.urlopen(request, timeout=20) as response:
+                          return response.read()
+                  except (urllib.error.URLError, TimeoutError):
+                      if attempt == 3:
+                          raise
+                      time.sleep(2 ** attempt)
+              raise RuntimeError("unreachable")
+
+          def api_json(path):
+              url = path if path.startswith("https://") else f"https://api.github.com/repos/{repo}/{path}"
+              return json.loads(request_bytes(url).decode("utf-8"))
+
+          def latest_devin_review_state(sha):
+              statuses = api_json(f"commits/{sha}/statuses?per_page=100")
+              statuses = sorted(statuses, key=lambda status: status.get("created_at") or "", reverse=True)
+              latest = next((status for status in statuses if status.get("context") == "Devin Review"), None)
+              return (latest or {}).get("state", "")
+
+          def workflow_runs_for_sha(sha):
+              runs = []
+              page = 1
+              while True:
+                  data = api_json(f"actions/runs?head_sha={sha}&per_page=100&page={page}")
+                  batch = data.get("workflow_runs") or []
+                  runs.extend(batch)
+                  total_count = data.get("total_count") or len(runs)
+                  if len(runs) >= total_count or len(batch) < 100:
+                      return runs
+                  page += 1
+
+          def ci_runs_finished(sha):
+              if not ci_workflows:
+                  return True, "no CI workflows are configured"
+              matching = [
+                  run
+                  for run in workflow_runs_for_sha(sha)
+                  if run.get("name") in ci_workflows
+              ]
+              if not matching:
+                  return True, "no run of any listed CI workflow exists for this head SHA; treating CI as not applicable"
+              incomplete = [run for run in matching if run.get("status") != "completed"]
+              if incomplete:
+                  details = "; ".join(
+                      f"{run.get('name')} run {run.get('id')} is {run.get('status') or 'missing-status'}"
+                      for run in incomplete
+                  )
+                  return False, f"CI is not complete for {sha}: {details}"
+              return True, f"all {len(matching)} matching CI workflow runs are completed"
+
+          def readiness_problems(sha):
+              problems = []
+              devin_state = latest_devin_review_state(sha)
+              devin_note = f"latest Devin Review status is {devin_state or 'missing'}"
+              if devin_state not in finished_devin_states:
+                  problems.append(f"Devin Review is not finished for {sha}: {devin_note}")
+              ci_finished, ci_note = ci_runs_finished(sha)
+              if not ci_finished:
+                  problems.append(ci_note)
+              return problems, f"{devin_note}; {ci_note}"
+
+          action = event.get("action") or ""
+          pr_number = os.environ["RESOLVED_PR_NUMBER"]
+          trigger_head_sha = os.environ["RESOLVED_TRIGGER_HEAD_SHA"]
+          closing_unmerged = os.environ["RESOLVED_CLOSING_UNMERGED"] == "true"
+          status_context = ""
+          status_state = ""
+          workflow_name = ""
+          workflow_conclusion = ""
+          workflow_run_id = 0
+          if event_name == "status":
+              status_context = event.get("context") or ""
+              status_state = event.get("state") or ""
+          elif event_name == "workflow_run":
+              workflow_run = event.get("workflow_run", {})
+              workflow_name = workflow_run.get("name") or ""
+              workflow_conclusion = workflow_run.get("conclusion") or ""
+              workflow_run_id = workflow_run.get("id") or 0
 
           # Use the 60s quiet period both as a debounce and as a cancellation window:
           # another event for this PR head cancels this job before it posts. Events for
           # older heads stay out of the group so a stale job cannot cancel the current push.
-          echo "Waiting 60s to collapse bursts of PR/check events for $GITHUB_REPOSITORY#$pr_number ($trigger_head_sha)."
-          sleep 60
+          print(f"Waiting 60s to collapse bursts of PR/check events for {repo}#{pr_number} ({trigger_head_sha}).")
+          time.sleep(60)
 
           # Events can race a close/merge, reopen, or conversion back to draft. Re-read the
           # PR after the debounce; readiness posts require open/non-draft, while only a
           # still-closed unmerged close remains deliverable for terminal cleanup.
-          fetch_pr_by_number "$pr_number" > pr-current.json
-          pr_state=$(jq -r '.state // ""' pr-current.json)
-          pr_draft=$(jq -r '.draft // false' pr-current.json)
-          pr_merged=$(jq -r '.merged // false' pr-current.json)
-          current_head_sha=$(jq -r '.head.sha // ""' pr-current.json)
-          if [ "$closing_unmerged" = "true" ]; then
-            if [ "$pr_state" != "closed" ]; then
-              echo "Closed-unmerged event for PR #$pr_number is stale because the PR is $pr_state; skipping."
-              exit 0
-            fi
-            if [ "$pr_merged" = "true" ]; then
-              echo "Closed-unmerged event for PR #$pr_number is stale because the PR merged; the merge hook owns cleanup."
-              exit 0
-            fi
-          elif [ "$pr_state" != "open" ]; then
-            echo "PR #$pr_number is $pr_state after the debounce; skipping."
-            exit 0
-          elif [ -n "$trigger_head_sha" ] && [ "$current_head_sha" != "$trigger_head_sha" ]; then
-            echo "PR #$pr_number moved from $trigger_head_sha to $current_head_sha during the debounce; skipping stale $event_name."
-            exit 0
-          fi
-          if [ "$pr_state" = "open" ] && [ "$pr_draft" = "true" ]; then
-            echo "PR #$pr_number is draft after the debounce; skipping."
-            exit 0
-          fi
+          pr_current = api_json(f"pulls/{pr_number}")
+          pr_state = pr_current.get("state") or ""
+          pr_draft = bool(pr_current.get("draft", False))
+          pr_merged = bool(pr_current.get("merged", False))
+          current_head_sha = pr_current.get("head", {}).get("sha") or ""
+          if closing_unmerged:
+              if pr_state != "closed":
+                  print(f"Closed-unmerged event for PR #{pr_number} is stale because the PR is {pr_state}; skipping.")
+                  raise SystemExit(0)
+              if pr_merged:
+                  print(f"Closed-unmerged event for PR #{pr_number} is stale because the PR merged; the merge hook owns cleanup.")
+                  raise SystemExit(0)
+          elif pr_state != "open":
+              print(f"PR #{pr_number} is {pr_state} after the debounce; skipping.")
+              raise SystemExit(0)
+          elif trigger_head_sha and current_head_sha != trigger_head_sha:
+              print(f"PR #{pr_number} moved from {trigger_head_sha} to {current_head_sha} during the debounce; skipping stale {event_name}.")
+              raise SystemExit(0)
+          if pr_state == "open" and pr_draft:
+              print(f"PR #{pr_number} is draft after the debounce; skipping.")
+              raise SystemExit(0)
 
-          head_sha="$trigger_head_sha"
-          if [ -n "$current_head_sha" ]; then
-            head_sha="$current_head_sha"
-          fi
+          if event_name in {"status", "workflow_run"}:
+              problems, readiness_note = readiness_problems(trigger_head_sha)
+              if problems:
+                  print("; ".join(problems) + "; skipping after the debounce.")
+                  raise SystemExit(0)
+              print(f"Readiness signals still finished after the debounce: {readiness_note}.")
 
-          pr_title=$(jq -r '.title // ""' pr-current.json)
-          pr_url=$(jq -r '.html_url // ""' pr-current.json)
-          pr_base=$(jq -r '.base.ref // ""' pr-current.json)
-          pr_head=$(jq -r '.head.ref // ""' pr-current.json)
-          extra='{}'
-          if [ "$event_name" = "status" ]; then
-            extra=$(jq -cn --arg context "$status_context" --arg state "$status_state" '{status_context:$context,status_state:$state}')
-          elif [ "$event_name" = "workflow_run" ]; then
-            extra=$(jq -cn --arg name "$workflow_name" --arg conclusion "$workflow_conclusion" --argjson run_id "${workflow_run_id:-0}" '{workflow_name:$name,workflow_conclusion:$conclusion,workflow_run_id:$run_id}')
-          fi
+          head_sha = trigger_head_sha or current_head_sha
+          if current_head_sha:
+              head_sha = current_head_sha
 
-          body=$(jq -cn \
-            --arg event "$event_name" --arg action "$action" --arg repo "$GITHUB_REPOSITORY" \
-            --argjson pr "$pr_number" --arg head_sha "$head_sha" \
-            --arg title "$pr_title" --arg url "$pr_url" --arg base "$pr_base" --arg head "$pr_head" \
-            --arg state "$pr_state" --argjson merged "$pr_merged" \
-            --argjson extra "$extra" --argjson draft "$pr_draft" \
-            '{event:$event,action:$action,repo:$repo,pr:$pr,number:$pr,head_sha:$head_sha,title:$title,url:$url,base:$base,head:$head,draft:$draft,state:$state,merged:$merged} + $extra')
-          ts=$(date +%s)
-          sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$HOOK_SECRET" | awk '{print $NF}')
-          curl -fsS --retry 3 --retry-all-errors -X POST "$HOOK_URL" \
-            -H "Content-Type: application/json" \
-            -H "X-Paperclip-Timestamp: $ts" -H "X-Paperclip-Signature: $sig" \
-            --data "$body"
+          pr_title = pr_current.get("title") or ""
+          pr_url = pr_current.get("html_url") or ""
+          pr_base = pr_current.get("base", {}).get("ref") or ""
+          pr_head = pr_current.get("head", {}).get("ref") or ""
+          extra = {}
+          if event_name == "status":
+              extra = {"status_context": status_context, "status_state": status_state}
+          elif event_name == "workflow_run":
+              extra = {
+                  "workflow_name": workflow_name,
+                  "workflow_conclusion": workflow_conclusion,
+                  "workflow_run_id": workflow_run_id,
+              }
+
+          pr_number_json = int(pr_number)
+          body_object = {
+              "event": event_name,
+              "action": action,
+              "repo": repo,
+              "pr": pr_number_json,
+              "number": pr_number_json,
+              "head_sha": head_sha,
+              "title": pr_title,
+              "url": pr_url,
+              "base": pr_base,
+              "head": pr_head,
+              "draft": pr_draft,
+              "state": pr_state,
+              "merged": pr_merged,
+          }
+          body_object.update(extra)
+          body = json.dumps(body_object, separators=(",", ":"), ensure_ascii=False)
+          timestamp = str(int(time.time()))
+          signature = hmac.new(
+              hook_secret.encode("utf-8"),
+              f"{timestamp}.{body}".encode("utf-8"),
+              hashlib.sha256,
+          ).hexdigest()
+          payload = body.encode("utf-8")
+          headers = {
+              "Content-Type": "application/json",
+              "X-Paperclip-Timestamp": timestamp,
+              "X-Paperclip-Signature": signature,
+              "User-Agent": "paperclip-merge-hook",
+          }
+          for attempt in range(4):
+              try:
+                  request = urllib.request.Request(hook_url, data=payload, headers=headers, method="POST")
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      if 200 <= response.status < 300:
+                          print(f"Posted {event_name} readiness payload for {repo}#{pr_number}.")
+                          break
+                      raise RuntimeError(f"Paperclip webhook returned HTTP {response.status}")
+              except (urllib.error.URLError, TimeoutError):
+                  if attempt == 3:
+                      raise
+                  time.sleep(2 ** attempt)
+          PY
