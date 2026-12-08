@@ -1,6 +1,5 @@
 from typing import ClassVar
 
-from sqlalchemy import Index
 from sqlalchemy.orm import Mapped
 
 from app.mappings import FKEventRecord, json_binary, numeric_5_2, numeric_10_3, str_10, str_32, str_255
@@ -13,26 +12,6 @@ class WorkoutDetails(EventRecordDetail):
     """Per-workout aggregates and metrics."""
 
     __tablename__ = "workout_details"
-    __table_args__ = (
-        Index(
-            "ix_workout_details_segments_gin",
-            "segments",
-            postgresql_using="gin",
-            postgresql_ops={"segments": "jsonb_path_ops"},
-        ),
-        Index(
-            "ix_workout_details_hr_zones_gin",
-            "hr_zones",
-            postgresql_using="gin",
-            postgresql_ops={"hr_zones": "jsonb_path_ops"},
-        ),
-        Index(
-            "ix_workout_details_power_zones_gin",
-            "power_zones",
-            postgresql_using="gin",
-            postgresql_ops={"power_zones": "jsonb_path_ops"},
-        ),
-    )
 
     detail_type: ClassVar[DetailType] = EventCategory.WORKOUT
 

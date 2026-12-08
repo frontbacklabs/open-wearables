@@ -1702,6 +1702,9 @@ class EventRecordRepository(
         if missing:
             pairs = sorted(missing)
             params = {"record_ids": [r for r, _ in pairs], "type_ids": [t for _, t in pairs]}
+            # The planner prices the correlated batch high enough to JIT-compile it; compilation costs
+            # far more than the short index ranges the query actually reads.
+            db_session.execute(text("SET LOCAL jit = off"))
             for row in db_session.execute(_NIGHT_FROM_SAMPLES, params):
                 if row.avg is not None:
                     averages[(row.record_id, row.type_id)] = float(row.avg)
