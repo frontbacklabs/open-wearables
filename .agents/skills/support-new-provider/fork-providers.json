@@ -5,7 +5,7 @@
       "display_name": "Throne",
       "aliases": [],
       "added": "2026-12-02",
-      "registered_against": "upstream/main @ 3a3dec0c (2026-12-02)",
+      "registered_against": "upstream/main @ e7357376 (2026-12-09)",
       "notes": "API-key (personal token) provider, experimental, FRO-1486",
       "owned_paths": [
         "backend/app/constants/series_types/throne.py",
