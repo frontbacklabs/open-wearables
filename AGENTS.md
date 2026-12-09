@@ -439,15 +439,4 @@ fork divergence.
     upstream's model or re-adding the indexes in a sync silently slows every detailed workout
     write. Candidate for upstreaming; if upstream removes or replaces them with a used access
     pattern, take upstream's version and delete this rule.
-28. **API-key connect.** `POST /api/v1/users/{user_id}/connections/{provider}` in
-    `backend/app/api/routes/v1/connections.py`, the `api_key_connect` capability and
-    `ApiKeyConnectable` protocol in `services/providers/base_strategy.py`,
-    `ApiKeyConnectRequest` in `schemas/model_crud/user_management/user_connection.py`,
-    and the sync-cursor handling in `integrations/celery/tasks/sync_vendor_data_task.py`
-    (all marked `fork: api-key-connect (upstream #1780)`) let providers without OAuth
-    connect with a user-pasted key. They are a port of the-momentum/open-wearables#1780's
-    generic piece, with identical names. Upstream has no paste-a-key connect flow, and
-    taking upstream's versions of those files would drop the route once a fork provider
-    relies on it. **When upstream merges #1780 (or an equivalent API-key connect), take
-    upstream's generic piece and delete this rule.** Additive only: no migrations, and no
-    change to existing routes or providers. Experimental (Ryan, FRO-1486).
+28. **API-key connect and the Throne provider.** `POST /api/v1/users/{user_id}/connections/{provider}` in `backend/app/api/routes/v1/connections.py`, the `api_key_connect` capability, `ApiKeyConnectable` protocol, and `IncompleteSyncError` in `services/providers/base_strategy.py`, `ApiKeyConnectRequest` in `schemas/model_crud/user_management/user_connection.py`, and the sync-cursor handling in `integrations/celery/tasks/sync_vendor_data_task.py` (all marked `fork: api-key-connect (upstream #1780)`) let providers without OAuth connect with a user-pasted key. They are a port of the-momentum/open-wearables#1780's generic piece, with identical names. Upstream has no paste-a-key connect flow, and taking upstream's versions of those files would drop the route Ren's Throne connect calls (MAS `POST /integrations/throne/token` would 404, and every Throne user would be stuck unable to reconnect). Throne itself (`services/providers/throne/**`, fork series types 900–905, `throne_*` config, the `ren-throne-token-key` block in `buildspec.yml`) is a fork-only provider under rule 9 and `fork-providers.json`. The Throne token is stored in `user_connection.access_token` as Fernet ciphertext under `THRONE_TOKEN_ENCRYPTION_KEY`. Never store it in plaintext, log it, or return it in any response. **When upstream merges #1780 (or an equivalent API-key connect), take upstream's generic piece, re-point Throne at it, and delete the generic half of this rule; the Throne half stays until upstream supports Throne natively.** Additive only: no migrations, and no change to existing routes or providers. Experimental (Ryan, FRO-1486).

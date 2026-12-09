@@ -420,6 +420,9 @@ def sync_vendor_data(
                                 data_247=summary_247,
                             )
                         except Exception as e:
+                            # fork: api-key-connect (upstream #1780)
+                            if isinstance(e, IncompleteSyncError):
+                                hold_cursor = True
                             logger.error(
                                 "24/7 data sync failed",
                                 exc_info=e,

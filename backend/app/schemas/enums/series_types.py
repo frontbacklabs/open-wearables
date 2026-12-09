@@ -234,6 +234,15 @@ class SeriesType(str, Enum):
     nike_fuel = "nike_fuel"
     hydration = "hydration"
 
+    # begin fork-provider: throne (fork-reserved IDs 900-999)
+    throne_gut_health_score = "throne_gut_health_score"
+    throne_hydration_score = "throne_hydration_score"
+    throne_bathroom_habits_score = "throne_bathroom_habits_score"
+    throne_bristol_stool_type = "throne_bristol_stool_type"
+    throne_bowel_movement = "throne_bowel_movement"
+    throne_urination = "throne_urination"
+    # end fork-provider: throne
+
     # TEMPORARY until 1.0: lookup only, so `.value` stays current and responses carry the new name.
     @classmethod
     def _missing_(cls, value: object) -> "SeriesType | None":
@@ -437,6 +446,14 @@ SERIES_TYPE_DEFINITIONS: list[tuple[int, SeriesType, str]] = [
     (505, SeriesType.number_of_alcoholic_beverages, "count"),
     (506, SeriesType.nike_fuel, "count"),
     (507, SeriesType.hydration, "mL"),
+    # begin fork-provider: throne
+    (900, SeriesType.throne_gut_health_score, "score"),
+    (901, SeriesType.throne_hydration_score, "score"),
+    (902, SeriesType.throne_bathroom_habits_score, "score"),
+    (903, SeriesType.throne_bristol_stool_type, "type"),
+    (904, SeriesType.throne_bowel_movement, "count"),
+    (905, SeriesType.throne_urination, "count"),
+    # end fork-provider: throne
 ]
 
 
@@ -499,6 +516,7 @@ _CATEGORY_RANGES: list[tuple[range, str]] = [
     (range(220, 250), "Provider-Specific"),  # 220-239 Garmin, 240-249 Withings
     (range(260, 302), "Nutrition"),
     (range(500, 600), "Other"),
+    (range(900, 1000), "Provider-Specific (fork)"),  # fork-provider: throne
 ]
 
 SERIES_TYPE_CATEGORY_BY_ENUM: dict[SeriesType, str] = {}

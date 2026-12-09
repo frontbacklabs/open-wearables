@@ -110,6 +110,11 @@ def connect_provider_with_api_key_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Provider {provider.value} does not support API-key connect; use the OAuth flow",
         )
+    settings_map = provider_settings_service.get_settings_map(db)  # fork-provider: throne
+    if (setting := settings_map.get(provider.value)) is not None and not setting.is_enabled:  # fork-provider: throne
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=f"Provider '{provider.value}' is not enabled"
+        )
     try:
         connection = strategy.connect_with_api_key(db, user_id, body.api_key.get_secret_value())
     except InvalidApiKeyError as e:
@@ -119,21 +124,21 @@ def connect_provider_with_api_key_endpoint(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e)) from e
 
     # Mirror the OAuth callback's post-connect behaviour: cursor to now, then a
-    # 90-day historical backfill (HISTORICAL_SYNC_ON_CONNECT) off the request thread.
+    # capability-sized historical backfill (HISTORICAL_SYNC_ON_CONNECT) off the request thread.
     user_connection_service.stamp_last_synced_at(db, user_id, provider.value)
     if settings.historical_sync_on_connect and strategy.capabilities.rest_pull:
         from app.integrations.celery.tasks import sync_vendor_data
 
         now = datetime.now(timezone.utc)
+        backfill_days = strategy.capabilities.max_historical_days or 90  # fork-provider: throne
         sync_vendor_data.delay(
             user_id=str(user_id),
-            start_date=(now - timedelta(days=90)).isoformat(),
+            start_date=(now - timedelta(days=backfill_days)).isoformat(),
             end_date=now.isoformat(),
             providers=[provider.value],
             is_historical=True,
         )
 
-    settings_map = provider_settings_service.get_settings_map(db)
     return _with_capabilities(connection, settings_map)
 
 

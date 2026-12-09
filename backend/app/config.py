@@ -320,6 +320,12 @@ class Settings(BaseSettings):
     withings_webhook_token: SecretStr | None = None
     withings_default_scope: str = "user.info,user.metrics,user.activity"
 
+    # begin fork-provider: throne
+    throne_api_base_url: str = "https://api.thronescience.com/personal/v1"
+    throne_token_encryption_key: SecretStr | None = None
+    throne_requests_per_minute: int = 6
+    # end fork-provider: throne
+
     # EMAIL SETTINGS (SMTP is used when SMTP_HOST is set, otherwise Resend)
     resend_api_key: SecretStr | None = None
     smtp_host: str | None = None
