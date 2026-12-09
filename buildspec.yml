@@ -426,10 +426,24 @@ phases:
 
         # fork-provider: throne
         optional_secret_arn() {
-          aws secretsmanager describe-secret --region "$DEPLOY_REGION" --secret-id "$1" \
-            --output json 2>/dev/null | jq -r \
+          local out err rc=0
+          err="$(mktemp)"
+          out="$(aws secretsmanager describe-secret --region "$DEPLOY_REGION" --secret-id "$1" \
+            --output json 2>"$err")" || rc=$?
+          if [[ "$rc" -ne 0 ]]; then
+            if grep -q "ResourceNotFoundException" "$err"; then
+              rm -f "$err"
+              return 0
+            fi
+            cat "$err" >&2
+            rm -f "$err"
+            echo "Failed to describe optional secret $1 (exit $rc)" >&2
+            return "$rc"
+          fi
+          rm -f "$err"
+          jq -r \
             'select(.DeletedDate == null)
-             | select(any(.VersionIdsToStages[]?[]?; . == "AWSCURRENT")) | .ARN' || true
+             | select(any(.VersionIdsToStages[]?[]?; . == "AWSCURRENT")) | .ARN' <<<"$out"
         }
 
         register_task_definition() {
