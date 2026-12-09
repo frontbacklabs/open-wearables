@@ -3,10 +3,10 @@
 from datetime import date, datetime, timedelta, timezone
 from math import ceil
 from typing import Any, cast
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import delete, text
+from sqlalchemy import delete, text, tuple_
 
 from app.constants.series_types.throne import THRONE_SCORE_SERIES, THRONE_SERIES
 from app.database import DbSession
@@ -42,6 +42,7 @@ logger = get_logger(__name__)
 LOOKBACK = timedelta(days=7)
 PAGE_SIZE = 200
 MAX_PAGE_TOKEN_RESTARTS = 1
+_DELETE_BATCH_SIZE = 1000
 
 
 class ThroneSyncRetryableError(IncompleteSyncError):
@@ -138,7 +139,6 @@ class Throne247Data(Base247DataTemplate):
         self, connection: Any, user_id: str, session: SessionSummary, series_type: SeriesType, value: float | int
     ) -> TimeSeriesSampleCreate:
         return TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user_id,
             provider=self.provider_name,
             user_connection_id=connection.id,
@@ -254,7 +254,18 @@ class Throne247Data(Base247DataTemplate):
         stale_rows = [row for row in rows if row.external_id not in expected.get(row.series_type_definition_id, set())]
         if stale_rows:
             self._delete_stale_day_rollups(db, stale_rows)
-            db.execute(delete(SeriesSample).where(SeriesSample.id.in_([row.id for row in stale_rows])))
+            stale_keys = [(row.data_source_id, row.series_type_definition_id, row.recorded_at) for row in stale_rows]
+            for offset in range(0, len(stale_keys), _DELETE_BATCH_SIZE):
+                batch = stale_keys[offset : offset + _DELETE_BATCH_SIZE]
+                db.execute(
+                    delete(SeriesSample).where(
+                        tuple_(
+                            SeriesSample.data_source_id,
+                            SeriesSample.series_type_definition_id,
+                            SeriesSample.recorded_at,
+                        ).in_(batch)
+                    )
+                )
             mark_dirty_days(
                 db, {(row.data_source_id, local_date(row.recorded_at, row.zone_offset)) for row in stale_rows}
             )

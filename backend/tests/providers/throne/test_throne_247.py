@@ -1,4 +1,6 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -6,15 +8,15 @@ import redis as redis_lib
 from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
-from app.models import DataSource, SeriesSample, User, UserConnection
+from app.models import DataSource, SeriesAggregate, SeriesSample, User, UserConnection
 from app.schemas.auth import ConnectionStatus
-from app.schemas.enums import SeriesType
+from app.schemas.enums import ComputedBy, PeriodKind, SeriesType
 from app.schemas.enums.series_types import get_series_type_id
 from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.throne.api_key import encrypt_token
 from app.services.providers.throne.data_247 import LOOKBACK, ThroneSyncRetryableError
 from app.services.providers.throne.strategy import ThroneStrategy
-from tests.factories import UserConnectionFactory, UserFactory
+from tests.factories import DataSourceFactory, UserConnectionFactory, UserFactory
 from tests.providers.throne.conftest import TEST_TOKEN, list_response, session_json, wire_strategy
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -362,3 +364,92 @@ def test_unreadable_retention_watermark_is_incomplete_and_deletes_nothing(
         run_sync(db, strategy, user)
 
     assert rows(db, user.id) == before
+
+
+def test_composite_key_stale_delete_preserves_other_providers_and_frozen_rollups(
+    db: Session,
+    strategy: ThroneStrategy,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    user = UserFactory()
+    connection_for(db, user)
+    responses = [
+        [
+            session_json("frozen-drop", start="2026-01-05T12:00:00"),
+            session_json("fresh-drop", start="2026-01-12T12:00:00"),
+        ],
+        [],
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return list_response(responses.pop(0))
+
+    wire_strategy(strategy, handler, [])
+    run_sync(db, strategy, user)
+    assert len(rows(db, user.id)) == 12
+
+    throne_source = db.query(DataSource).filter_by(user_id=user.id, provider="throne").one()
+    other_source = DataSourceFactory(user=user, provider="oura", source="oura_api")
+    gut_type_id = get_series_type_id(SeriesType.throne_gut_health_score)
+    other_recorded_at = datetime(2026, 1, 12, 12, 0, tzinfo=timezone.utc)
+    db.add(
+        SeriesSample(
+            data_source_id=other_source.id,
+            series_type_definition_id=gut_type_id,
+            recorded_at=other_recorded_at,
+            value=Decimal("88.0"),
+            external_id="fresh-drop",
+        )
+    )
+    for day_num in (5, 12):
+        day_start = datetime(2026, 1, day_num, tzinfo=timezone.utc)
+        db.add(
+            SeriesAggregate(
+                id=uuid4(),
+                data_source_id=throne_source.id,
+                series_type_definition_id=gut_type_id,
+                period_kind=PeriodKind.DAY,
+                period_start=day_start,
+                period_end=day_start + timedelta(days=1),
+                zone_offset="+00:00",
+                computed_by=ComputedBy.OPEN_WEARABLES,
+                sum=Decimal("71.5"),
+                avg=Decimal("71.5"),
+                min=Decimal("71.5"),
+                max=Decimal("71.5"),
+                last=Decimal("71.5"),
+                count=1,
+            )
+        )
+    db.commit()
+
+    monkeypatch.setattr("app.services.providers.throne.data_247._DELETE_BATCH_SIZE", 2)
+    mocker.patch("app.services.providers.throne.data_247.source_deleted_before", return_value=date(2026, 1, 10))
+    dirty_spy = mocker.patch("app.services.providers.throne.data_247.mark_dirty_days")
+
+    run_sync(db, strategy, user)
+
+    assert rows(db, user.id) == []
+    other_remaining = (
+        db.query(SeriesSample)
+        .filter_by(
+            data_source_id=other_source.id,
+            series_type_definition_id=gut_type_id,
+            recorded_at=other_recorded_at,
+        )
+        .one_or_none()
+    )
+    assert other_remaining is not None
+
+    remaining_rollups = (
+        db.query(SeriesAggregate)
+        .filter_by(data_source_id=throne_source.id, series_type_definition_id=gut_type_id)
+        .all()
+    )
+    assert [agg.period_start.date() for agg in remaining_rollups] == [date(2026, 1, 5)]
+    dirty_spy.assert_called_once()
+    assert dirty_spy.call_args.args[1] == {
+        (throne_source.id, date(2026, 1, 5)),
+        (throne_source.id, date(2026, 1, 12)),
+    }
