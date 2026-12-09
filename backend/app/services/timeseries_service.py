@@ -53,7 +53,7 @@ from app.services.priority_service import priority_service
 from app.services.services import AppService
 from app.utils.context import current_sync_payload
 from app.utils.exceptions import ReconcileWindowTooLargeError
-from app.utils.pagination import decode_date_cursor, encode_bucket_cursor, encode_cursor, encode_date_cursor
+from app.utils.pagination import decode_date_cursor, encode_bucket_cursor, encode_date_cursor, encode_sample_cursor
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -172,6 +172,10 @@ def _to_sample(
 _NO_START, _NO_END = date(1900, 1, 1), date(9000, 1, 1)
 # Day rows one page of periods may load, as the bucket path caps its rows.
 _PERIOD_ROWS_PER_PAGE = 5000
+
+
+def _sample_cursor(sample: SeriesSample, direction: str) -> str:
+    return encode_sample_cursor(sample.recorded_at, sample.data_source_id, sample.series_type_definition_id, direction)
 
 
 def _clamp(at: datetime | None, first: date, last: date) -> datetime | None:
@@ -740,15 +744,15 @@ class TimeSeriesService(
 
             if is_backward:
                 # We came from a later page, so a next page always exists
-                next_cursor = encode_cursor(last_sample.recorded_at, last_sample.id, "next")
+                next_cursor = _sample_cursor(last_sample, "next")
                 if has_more:
-                    previous_cursor = encode_cursor(first_sample.recorded_at, first_sample.id, "prev")
+                    previous_cursor = _sample_cursor(first_sample, "prev")
             else:
                 if has_more:
-                    next_cursor = encode_cursor(last_sample.recorded_at, last_sample.id, "next")
+                    next_cursor = _sample_cursor(last_sample, "next")
                 # Previous cursor only if we used a cursor to get here (not the first page)
                 if params.cursor:
-                    previous_cursor = encode_cursor(first_sample.recorded_at, first_sample.id, "prev")
+                    previous_cursor = _sample_cursor(first_sample, "prev")
 
         data = [
             _to_sample(

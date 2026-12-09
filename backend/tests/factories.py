@@ -160,6 +160,10 @@ class SeriesTypeDefinitionFactory(BaseFactory):
         return cls._seeded(42, "body_fat_percentage", "percent")
 
     @classmethod
+    def get_or_create_body_mass_index(cls) -> SeriesTypeDefinition:
+        return cls._seeded(43, "body_mass_index", "kg_m2")
+
+    @classmethod
     def get_or_create_lean_body_mass(cls) -> SeriesTypeDefinition:
         return cls._seeded(44, "lean_body_mass", "kg")
 
@@ -415,7 +419,6 @@ class DataPointSeriesFactory(BaseFactory):
     class Meta:
         model = SeriesSample
 
-    id = LazyFunction(uuid4)
     value = LazyFunction(lambda: Decimal("72.0"))
     recorded_at = LazyFunction(lambda: datetime.now(timezone.utc))
 
