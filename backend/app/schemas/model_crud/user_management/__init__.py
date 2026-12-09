@@ -27,6 +27,7 @@ from .user import (
     UserUpdateInternal,
 )
 from .user_connection import (
+    ApiKeyConnectRequest,  # fork: api-key-connect (upstream #1780)
     UserConnectionCreate,
     UserConnectionRead,
     UserConnectionUpdate,
@@ -62,6 +63,7 @@ __all__ = [
     "UserConnectionCreate",
     "UserConnectionUpdate",
     "UserConnectionRead",
+    "ApiKeyConnectRequest",  # fork: api-key-connect (upstream #1780)
     "UserConnectionSummary",
     "UserConnectionWithCapabilities",
 ]

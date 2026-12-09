@@ -21,6 +21,7 @@ from app.schemas.sync_status import (
     SyncStatus,
 )
 from app.services.provider_settings_service import include_in_periodic_pull, live_sync_mode_of
+from app.services.providers.base_strategy import IncompleteSyncError  # fork: api-key-connect (upstream #1780)
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.sync_247_result import Sync247TaskOutcome, error_code_of
 from app.services.sync_coordination import (
@@ -294,6 +295,11 @@ def sync_vendor_data(
                     pull_written = 0
                     data_type_outcomes: list[DataTypeOutcome] = []
                     applied_lookback: timedelta | None = None  # set when the lookback actually widened the window
+                    # begin fork: api-key-connect (upstream #1780)
+                    # Set when a provider says its window was only partly applied; the
+                    # live cursor then stays put so the next run fetches it again.
+                    hold_cursor = False
+                    # end fork: api-key-connect (upstream #1780)
 
                     # Resolve effective start: explicit arg > last_synced_at > now
                     # This ensures live syncs never re-pull history.
@@ -352,6 +358,9 @@ def sync_vendor_data(
                                 )
                             )
                         except Exception as e:
+                            # fork: api-key-connect (upstream #1780)
+                            if isinstance(e, IncompleteSyncError):
+                                hold_cursor = True
                             logger.error(
                                 "Workouts sync failed",
                                 exc_info=e,
@@ -437,7 +446,7 @@ def sync_vendor_data(
                                 )
                             )
 
-                    if not is_historical:
+                    if not is_historical and not hold_cursor:  # fork: api-key-connect (upstream #1780)
                         user_connection_repo.update_last_synced_at(db, connection)
 
                     if shared_token and connection.provider_user_id:

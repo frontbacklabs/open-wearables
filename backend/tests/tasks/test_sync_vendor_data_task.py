@@ -4,6 +4,7 @@ Tests for sync_vendor_data Celery task.
 Tests synchronization of workout data from external providers (Garmin, Polar, Suunto).
 """
 
+from datetime import datetime, timezone  # fork: api-key-connect (upstream #1780)
 from unittest.mock import MagicMock, create_autospec, patch
 
 from pytest_mock import MockerFixture
@@ -13,7 +14,11 @@ from app.integrations.celery.tasks.sync_vendor_data_task import sync_vendor_data
 from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.auth import ConnectionStatus
 from app.schemas.sync_status import SyncStatus
-from app.services.providers.base_strategy import BaseProviderStrategy, ProviderCapabilities
+from app.services.providers.base_strategy import (  # fork: api-key-connect (upstream #1780)
+    BaseProviderStrategy,
+    IncompleteSyncError,  # fork: api-key-connect (upstream #1780)
+    ProviderCapabilities,
+)
 from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
@@ -399,6 +404,50 @@ class TestSyncVendorDataTask:
         assert "must not be empty" in result["errors"]["user_id"]
 
 
+# begin fork: api-key-connect (upstream #1780)
+class TestSyncVendorDataCursorOnFailure:
+    """A provider that reports an incomplete window keeps the live cursor where it was."""
+
+    _BEFORE = datetime(2026, 8, 1, 12, 0, tzinfo=timezone.utc)
+
+    def _run(self, mocker: MockerFixture, db: Session, error: Exception) -> datetime:
+        mock_get_provider = mocker.patch("app.services.providers.factory.ProviderFactory.get_provider", autospec=True)
+        mock_session_local = mocker.patch(
+            "app.integrations.celery.tasks.sync_vendor_data_task.SessionLocal", autospec=True
+        )
+        user = UserFactory()
+        connection = UserConnectionFactory(
+            user=user,
+            provider="garmin",
+            status=ConnectionStatus.ACTIVE,
+            last_synced_at=self._BEFORE,
+        )
+        mock_session_local.return_value.__enter__.return_value = db
+        mock_session_local.return_value.__exit__.return_value = None
+
+        mock_workouts = create_autospec(BaseWorkoutsTemplate, instance=True)
+        mock_workouts.load_data.side_effect = error
+        mock_strategy = create_autospec(BaseProviderStrategy, instance=True)
+        mock_strategy.capabilities = ProviderCapabilities(rest_pull=True)
+        mock_strategy.workouts = mock_workouts
+        mock_strategy.data_247 = None
+        mock_get_provider.return_value = mock_strategy
+
+        sync_vendor_data(str(user.id))
+        db.refresh(connection)
+        last = connection.last_synced_at
+        return last if last.tzinfo else last.replace(tzinfo=timezone.utc)
+
+    def test_incomplete_sync_keeps_the_cursor(self, mocker: MockerFixture, db: Session) -> None:
+        last = self._run(mocker, db, IncompleteSyncError("page 2 failed"))
+        assert last == self._BEFORE
+
+    def test_other_errors_still_advance_the_cursor(self, mocker: MockerFixture, db: Session) -> None:
+        last = self._run(mocker, db, RuntimeError("boom"))
+        assert last > self._BEFORE
+
+
+# end fork: api-key-connect (upstream #1780)
 class TestBuildSyncParams:
     """Test suite for build_sync_params helper function."""
 

@@ -1192,6 +1192,106 @@
       }
     },
     "/api/v1/users/{user_id}/connections/{provider}": {
+      "post": {
+        "tags": [
+          "External: Connections"
+        ],
+        "summary": "Connect Provider With Api Key Endpoint",
+        "description": "Connect a user to an API-key provider (no OAuth) by validating and storing their key.\n\nOnly providers with ``capabilities.api_key_connect`` accept this; OAuth providers\nmust go through /oauth/{provider}/authorize.",
+        "operationId": "connect_provider_with_api_key_endpoint_api_v1_users__user_id__connections__provider__post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ProviderName"
+            }
+          },
+          {
+            "name": "X-Open-Wearables-API-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApiKeyConnectRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserConnectionWithCapabilities"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationProblem"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Client error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "5XX": {
+            "description": "Server error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "tags": [
           "External: Connections"
@@ -14858,6 +14958,24 @@
         ],
         "title": "ActivityTotals",
         "description": "The period's daily activity added up: the same days the daily summaries return."
+      },
+      "ApiKeyConnectRequest": {
+        "properties": {
+          "api_key": {
+            "type": "string",
+            "minLength": 1,
+            "format": "password",
+            "title": "Api Key",
+            "description": "The user's personal API key issued by the provider.",
+            "writeOnly": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "api_key"
+        ],
+        "title": "ApiKeyConnectRequest",
+        "description": "Body of POST /users/{user_id}/connections/{provider} for api_key_connect providers."
       },
       "ApiKeyRead": {
         "properties": {
