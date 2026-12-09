@@ -394,7 +394,52 @@ fork divergence.
     upstream's unconditional count silently restores the amplification, so
     keep the flag and guard through merges. Candidate for upstreaming; until
     upstream ships an equivalent opt-in, this rule stays.
-24. **API-key connect.** `POST /api/v1/users/{user_id}/connections/{provider}` in
+24. **Body-summary latest lookup probes per source/type.**
+    `DataPointSeriesRepository.get_ranked_latest_values` finds the newest reading
+    before `before_date` with a lateral `ORDER BY recorded_at DESC LIMIT 1` for
+    each user data source × requested series type before grouping to one newest
+    timestamp per type, then reads each two-day window through a lateral probe
+    with an `OFFSET 0` flattening barrier. Those probe shapes are what use
+    `uq_series_sample_source_type_time (data_source_id, series_type_definition_id,
+    recorded_at)`: the user-wide grouped `max(recorded_at)` cannot use the index's
+    leading `data_source_id`, scans a heavy user's whole `series_sample` history,
+    and is cancelled by the fork's 15 s statement timeout on `/summaries/body`.
+    Keep the per-pair probes through merges; dropping them reintroduces the scan.
+    Candidate for upstreaming.
+25. **Raw timeseries `sort_order` uses composite sample cursors.** `sort_order` on
+    `TimeSeriesQueryParams` and `GET /api/v1/users/{id}/timeseries` is fork-only
+    (c8b5d3ab): upstream reads raw samples oldest-first only. After upstream #2155
+    dropped `SeriesSample.id`, the keyset key is
+    `(recorded_at, data_source_id, series_type_definition_id)` and cursors use
+    `encode_sample_cursor`/`decode_sample_cursor`. In
+    `DataPointSeriesRepository.get_samples` the tuple comparison and every `ORDER BY`
+    column must follow the requested direction, and both reverse for a `prev` page;
+    `TimeSeriesService.get_timeseries` must keep the fork's cursor contract
+    (`next_cursor` always on a backward page, `previous_cursor` only when older rows
+    remain). Taking upstream's ascending-only block silently reverses `desc` pages
+    and taking its service cursor block dead-ends backward pagination at the first
+    page. Raw cursors issued before the id-drop deploy are invalid and clients must
+    restart from page 1. Candidate for upstreaming.
+26. **The Whoop cycle re-key migration uses the composite series key.** In
+    `backend/scripts/data_migrations/rekey_whoop_cycle_days.py`, `series_sample`
+    rows are matched by `(data_source_id, series_type_definition_id, recorded_at)`
+    in both the contested-row check and the `UPDATE`; upstream's version still
+    compares and updates `id`, which no longer exists after #2155 while `app.sh`
+    still runs the migration on every start. Keep the composite-key predicates
+    until upstream fixes or removes the script; taking upstream's version makes the
+    migration fail with `column ... id does not exist` on production data. Candidate
+    for upstreaming.
+
+27. **Workout JSONB payload columns stay unindexed.** `WorkoutDetails` deliberately has no
+    `ix_workout_details_segments_gin`, `ix_workout_details_hr_zones_gin`, or
+    `ix_workout_details_power_zones_gin`: the fork reads `segments`, `hr_zones`, and
+    `power_zones` only by `record_id` and writes them as payloads, while no application query
+    uses a JSONB containment/path operator those `jsonb_path_ops` indexes serve. The indexes
+    are pure write amplification on the hot workout insert/upsert path (FRO-3090), so taking
+    upstream's model or re-adding the indexes in a sync silently slows every detailed workout
+    write. Candidate for upstreaming; if upstream removes or replaces them with a used access
+    pattern, take upstream's version and delete this rule.
+28. **API-key connect.** `POST /api/v1/users/{user_id}/connections/{provider}` in
     `backend/app/api/routes/v1/connections.py`, the `api_key_connect` capability and
     `ApiKeyConnectable` protocol in `services/providers/base_strategy.py`,
     `ApiKeyConnectRequest` in `schemas/model_crud/user_management/user_connection.py`,

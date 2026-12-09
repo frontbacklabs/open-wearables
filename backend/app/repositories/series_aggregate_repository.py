@@ -62,37 +62,57 @@ _EDGE_ROWS = {
     for latest in (False, True)
 }
 
-_SAMPLES_OF_PAIR = f"""
+_SAMPLES_OF_PAIR = """
     FROM series_sample s
     WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
         AND s.recorded_at >= :lo AND s.recorded_at < :hi AND s.is_daily_total IS NOT TRUE
-        AND {sample_day_sql("s")} BETWEEN :first_day AND :last_day
 """
 
-# Per (series, data source) pair, its days counted from the samples as the rollup would count them: one index
-# range per pair.
+# Days are disjoint groups, so filtering them after the aggregate returns the same rows while the scan keeps only
+# its sargable time bounds. OFFSET 0 keeps PostgreSQL from pushing the day filter back into the scan: with the
+# filter there, the planner underestimates the input and sorts the whole range for a GroupAggregate. The latest
+# sample is read as a scalar subplan by its (source, type, time) unique key instead of sorting every value in
+# the aggregate; as a subplan it cannot be reordered ahead of the aggregate row it probes.
 _SAMPLE_DAYS = text(f"""
-    SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id, d.*
+    SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id,
+        d.day, d.sum, d.avg, d.min, d.max, d.count, d.last, d.zone_offset
     FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
     CROSS JOIN LATERAL (
-        SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
-            max(s.value) AS max, count(*) AS count, (array_agg(s.value ORDER BY s.recorded_at DESC))[1] AS last,
-            min(s.zone_offset) AS zone_offset
-        {_SAMPLES_OF_PAIR}
-        GROUP BY 1
+        SELECT grouped.*,
+            (SELECT l.value FROM series_sample l
+             WHERE l.data_source_id = c.source_id AND l.series_type_definition_id = c.type_id
+                AND l.recorded_at = grouped.last_at) AS last
+        FROM (
+            SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
+                max(s.value) AS max, count(*) AS count, max(s.recorded_at) AS last_at,
+                min(s.zone_offset) AS zone_offset
+            {_SAMPLES_OF_PAIR}
+            GROUP BY 1
+            OFFSET 0
+        ) grouped
+        WHERE grouped.day BETWEEN :first_day AND :last_day
     ) d
 """)
 
 # The same, for only the local days in :days: those the rollup has not caught up with.
 _SAMPLE_DAYS_OF = text(f"""
-    SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id, d.*
+    SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id,
+        d.day, d.sum, d.avg, d.min, d.max, d.count, d.last, d.zone_offset
     FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
     CROSS JOIN LATERAL (
-        SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
-            max(s.value) AS max, count(*) AS count, (array_agg(s.value ORDER BY s.recorded_at DESC))[1] AS last,
-            min(s.zone_offset) AS zone_offset
-        {_SAMPLES_OF_PAIR} AND {sample_day_sql("s")} = ANY(:days)
-        GROUP BY 1
+        SELECT grouped.*,
+            (SELECT l.value FROM series_sample l
+             WHERE l.data_source_id = c.source_id AND l.series_type_definition_id = c.type_id
+                AND l.recorded_at = grouped.last_at) AS last
+        FROM (
+            SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
+                max(s.value) AS max, count(*) AS count, max(s.recorded_at) AS last_at,
+                min(s.zone_offset) AS zone_offset
+            {_SAMPLES_OF_PAIR}
+            GROUP BY 1
+            OFFSET 0
+        ) grouped
+        WHERE grouped.day BETWEEN :first_day AND :last_day AND grouped.day = ANY(:days)
     ) d
 """)
 
@@ -103,7 +123,7 @@ _SAMPLE_EDGES = {
         FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
         CROSS JOIN LATERAL (
             SELECT {sample_day_sql("s")} AS day
-            {_SAMPLES_OF_PAIR}
+            {_SAMPLES_OF_PAIR} AND {sample_day_sql("s")} BETWEEN :first_day AND :last_day
             ORDER BY s.recorded_at {"DESC" if latest else "ASC"} LIMIT 1
         ) edge
     """)

@@ -10,24 +10,93 @@ Tests cover:
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import and_, func, text
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, SeriesSample, SeriesTypeDefinition, User
 from app.repositories.data_point_series_repository import (
     Coverage,
     DataPointSeriesRepository,
+    LatestValue,
     StoredWindow,
     TypeCounts,
     WriteCounts,
 )
-from app.schemas.enums import SeriesType, get_series_type_id
+from app.repositories.repositories import SourceRanking
+from app.schemas.enums import DeviceType, ProviderName, SeriesType, get_series_type_from_id, get_series_type_id
 from app.schemas.model_crud.activities import TimeSeriesQueryParams, TimeSeriesSampleCreate
-from tests.factories import DataPointSeriesFactory, DataSourceFactory, UserFactory
+from app.utils.dates import local_date
+from tests.factories import DataPointSeriesFactory, DataSourceFactory, SeriesTypeDefinitionFactory, UserFactory
 from tests.fixtures.healthkit_records import APPLE_WATCH_APP_ID
+
+
+def _legacy_ranked_latest_values(
+    db_session: Session,
+    user_id: str,
+    before_date: datetime,
+    series_types: list[SeriesType],
+    ranking: SourceRanking,
+) -> dict[SeriesType, LatestValue]:
+    """The pre-FRO-2462 user-wide grouped-max implementation, kept only as this test's parity oracle."""
+    type_ids = [get_series_type_id(series_type) for series_type in series_types]
+    newest = (
+        db_session.query(
+            SeriesSample.series_type_definition_id.label("type_id"),
+            func.max(SeriesSample.recorded_at).label("at"),
+        )
+        .join(DataSource, SeriesSample.data_source_id == DataSource.id)
+        .filter(
+            DataSource.user_id == user_id,
+            SeriesSample.recorded_at < before_date,
+            SeriesSample.series_type_definition_id.in_(type_ids),
+        )
+        .group_by(SeriesSample.series_type_definition_id)
+        .subquery()
+    )
+    rows = (
+        db_session.query(
+            SeriesSample.series_type_definition_id,
+            SeriesSample.value,
+            SeriesSample.recorded_at,
+            SeriesSample.zone_offset,
+            DataSource.provider,
+            DataSource.source,
+            DataSource.device_model,
+            DataSource.device_type,
+        )
+        .join(DataSource, SeriesSample.data_source_id == DataSource.id)
+        .join(
+            newest,
+            and_(
+                SeriesSample.series_type_definition_id == newest.c.type_id,
+                SeriesSample.recorded_at <= newest.c.at,
+                SeriesSample.recorded_at > newest.c.at - timedelta(days=2),
+            ),
+        )
+        .filter(DataSource.user_id == user_id)
+        .all()
+    )
+
+    by_type: dict[int, list] = {}
+    for row in rows:
+        by_type.setdefault(row.series_type_definition_id, []).append(row)
+    latest_values: dict[SeriesType, LatestValue] = {}
+    for type_id, readings in by_type.items():
+        newest_reading = max(readings, key=lambda reading: reading.recorded_at)
+        day = local_date(newest_reading.recorded_at, newest_reading.zone_offset)
+        best = min(
+            (reading for reading in readings if local_date(reading.recorded_at, reading.zone_offset) == day),
+            key=lambda reading: (
+                *ranking.rank(reading.provider, reading.device_type),
+                -reading.recorded_at.timestamp(),
+            ),
+        )
+        latest_values[get_series_type_from_id(type_id)] = LatestValue(
+            float(best.value), best.recorded_at, best.provider, best.source, best.device_model, best.device_type
+        )
+    return latest_values
 
 
 class TestDataPointSeriesRepository:
@@ -46,7 +115,6 @@ class TestDataPointSeriesRepository:
         now = datetime.now(timezone.utc)
 
         sample_data = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="watch123",
@@ -60,7 +128,6 @@ class TestDataPointSeriesRepository:
         result = series_repo.create(db, sample_data)
 
         # Assert
-        assert result.id == sample_data.id
         assert result.data_source_id == mapping.id
         assert result.recorded_at == now
         assert result.value == Decimal("72.5")
@@ -69,7 +136,7 @@ class TestDataPointSeriesRepository:
 
         # Verify in database
         db.expire_all()
-        db_sample = series_repo.get(db, sample_data.id)
+        db_sample = db.get(SeriesSample, (result.data_source_id, result.series_type_definition_id, now))
         assert db_sample is not None
 
     def test_create_auto_creates_mapping(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
@@ -79,7 +146,6 @@ class TestDataPointSeriesRepository:
         now = datetime.now(timezone.utc)
 
         sample_data = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="garmin",
             device_model="device456",
@@ -111,7 +177,6 @@ class TestDataPointSeriesRepository:
         mapping = DataSourceFactory(user=user)
 
         sample_data = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="device1",
@@ -141,7 +206,6 @@ class TestDataPointSeriesRepository:
 
         # Create first sample
         first_sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="watch123",
@@ -151,11 +215,10 @@ class TestDataPointSeriesRepository:
             series_type=SeriesType.heart_rate,
         )
         result1 = series_repo.create(db, first_sample)
-        first_id = result1.id
+        first_key = (result1.data_source_id, result1.series_type_definition_id, result1.recorded_at)
 
         # Create duplicate sample with same mapping, series_type, and recorded_at
         duplicate_sample = TimeSeriesSampleCreate(
-            id=uuid4(),  # Different ID
             user_id=user.id,
             source="apple",
             device_model="watch123",
@@ -170,7 +233,7 @@ class TestDataPointSeriesRepository:
 
         # Assert - Should return the first record, not create a new one
         assert result2 is not None
-        assert result2.id == first_id  # Same ID as the first record
+        assert (result2.data_source_id, result2.series_type_definition_id, result2.recorded_at) == first_key
         assert result2.value == Decimal("72.5")  # Original value, not the duplicate's value
         assert result2.data_source_id == mapping.id
         assert result2.recorded_at == recorded_time
@@ -200,7 +263,6 @@ class TestDataPointSeriesRepository:
         # Create samples for device1
         for i in range(3):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -213,7 +275,6 @@ class TestDataPointSeriesRepository:
 
         # Create sample for device2
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="device2",
@@ -242,11 +303,9 @@ class TestDataPointSeriesRepository:
         mapping = DataSourceFactory(user=user, source="apple", device_model="device1")
 
         now = datetime.now(timezone.utc)
-        sample_ids = []
 
         for i in range(3):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -255,8 +314,7 @@ class TestDataPointSeriesRepository:
                 value=70 + i,
                 series_type=SeriesType.heart_rate,
             )
-            result = series_repo.create(db, sample)
-            sample_ids.append(result.id)
+            series_repo.create(db, sample)
 
         query_params = TimeSeriesQueryParams(include_total=True, data_source_id=mapping.id)
 
@@ -279,7 +337,6 @@ class TestDataPointSeriesRepository:
         # Create heart rate samples
         for i in range(2):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -292,7 +349,6 @@ class TestDataPointSeriesRepository:
 
         # Create steps sample
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="device1",
@@ -333,7 +389,6 @@ class TestDataPointSeriesRepository:
         # Create samples at different times
         for dt in [two_days_ago, yesterday, now]:
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -374,7 +429,6 @@ class TestDataPointSeriesRepository:
 
         # Create samples for both providers
         sample1 = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="device1",
@@ -386,7 +440,6 @@ class TestDataPointSeriesRepository:
         series_repo.create(db, sample1)
 
         sample2 = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="garmin",
             device_model="device1",
@@ -419,7 +472,6 @@ class TestDataPointSeriesRepository:
 
         for dt in times:
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -469,7 +521,6 @@ class TestDataPointSeriesRepository:
 
         for i in range(3):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -499,7 +550,6 @@ class TestDataPointSeriesRepository:
         # Create samples at different times
         for i, dt in enumerate([two_days_ago, yesterday, yesterday + timedelta(seconds=1), now]):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -536,7 +586,6 @@ class TestDataPointSeriesRepository:
         for dt, count in dates_and_counts:
             for i in range(count):
                 sample = TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user.id,
                     source="apple",
                     device_model="device1",
@@ -578,7 +627,6 @@ class TestDataPointSeriesRepository:
         # Create samples for Apple
         for i in range(3):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -592,7 +640,6 @@ class TestDataPointSeriesRepository:
         # Create samples for Garmin
         for i in range(2):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="garmin",
                 device_model="device2",
@@ -624,7 +671,6 @@ class TestDataPointSeriesRepository:
         # Create samples for user1
         for i in range(2):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user1.id,
                 source="apple",
                 device_model="device1",
@@ -637,7 +683,6 @@ class TestDataPointSeriesRepository:
 
         # Create sample for user2
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user2.id,
             source="apple",
             device_model="device1",
@@ -668,7 +713,6 @@ class TestDataPointSeriesRepository:
 
         def sample(value: int) -> TimeSeriesSampleCreate:
             return TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="oura",
                 recorded_at=ts,
@@ -694,7 +738,6 @@ class TestDataPointSeriesRepository:
 
         def sample(window_seconds: int | None) -> TimeSeriesSampleCreate:
             return TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="garmin",
                 recorded_at=ts,
@@ -724,7 +767,6 @@ class TestDataPointSeriesRepository:
             db,
             [
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user.id,
                     source="garmin",
                     recorded_at=datetime(2099, 1, 1, tzinfo=timezone.utc),
@@ -749,7 +791,6 @@ class TestDataPointSeriesRepository:
         n = 10_000
         samples = [
             TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="garmin",
                 recorded_at=base + timedelta(seconds=15 * i),
@@ -770,7 +811,6 @@ class TestDataPointSeriesRepository:
         user = UserFactory()
         ts = datetime(2099, 1, 1, tzinfo=timezone.utc)
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="oura",
             recorded_at=ts,
@@ -782,14 +822,13 @@ class TestDataPointSeriesRepository:
         # Act
         series_repo.bulk_create(db, [sample])
         db.commit()
-        row_id = db.query(SeriesSample.id).filter(SeriesSample.recorded_at == ts).one()[0]
-        xmin_before = db.execute(text("SELECT xmin FROM series_sample WHERE id = :id"), {"id": row_id}).scalar()
+        xmin_before = db.execute(text("SELECT xmin FROM series_sample WHERE recorded_at = :ts"), {"ts": ts}).scalar()
 
         # Re-send the exact same row: same value, same everything -> conflicts, but
         # nothing actually differs.
         counts = series_repo.bulk_create(db, [sample])
         db.commit()
-        xmin_after = db.execute(text("SELECT xmin FROM series_sample WHERE id = :id"), {"id": row_id}).scalar()
+        xmin_after = db.execute(text("SELECT xmin FROM series_sample WHERE recorded_at = :ts"), {"ts": ts}).scalar()
 
         # Assert
         assert counts.updated == 1  # still reported as a conflict, per WriteCounts' contract
@@ -805,7 +844,6 @@ class TestDataPointSeriesRepository:
 
         def sample(value: int) -> TimeSeriesSampleCreate:
             return TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="oura",
                 recorded_at=ts,
@@ -835,7 +873,6 @@ class TestDataPointSeriesRepository:
         # Arrange
         user = UserFactory()
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="oura",
             recorded_at=datetime(2099, 1, 3, tzinfo=timezone.utc),
@@ -852,7 +889,7 @@ class TestDataPointSeriesRepository:
         db.commit()
 
         # Assert
-        stored = db.query(SeriesSample).filter(SeriesSample.id == sample.id).one()
+        stored = db.query(SeriesSample).filter(SeriesSample.recorded_at == sample.recorded_at).one()
         assert stored.external_id is None
         assert stored.zone_offset is None
         assert stored.is_daily_total is None
@@ -873,7 +910,7 @@ class TestDataPointSeriesRepository:
         }
         samples = [
             TimeSeriesSampleCreate(
-                id=uuid4(), user_id=user.id, source="garmin", recorded_at=ts, value=value, series_type=series_type
+                user_id=user.id, source="garmin", recorded_at=ts, value=value, series_type=series_type
             )
             for series_type, (value, _) in values.items()
         ]
@@ -885,7 +922,7 @@ class TestDataPointSeriesRepository:
         # Assert
         stored = dict(
             db.query(SeriesSample.series_type_definition_id, SeriesSample.value).filter(
-                SeriesSample.id.in_([s.id for s in samples])
+                SeriesSample.recorded_at.in_({s.recorded_at for s in samples})
             )
         )
         assert {series_type: stored[get_series_type_id(series_type)] for series_type in values} == {
@@ -899,7 +936,6 @@ class TestDataPointSeriesRepository:
         ts = datetime(2099, 1, 4, tzinfo=timezone.utc)
         bulk, single = (
             TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="garmin",
                 recorded_at=ts + timedelta(minutes=n),
@@ -914,7 +950,11 @@ class TestDataPointSeriesRepository:
         series_repo.create(db, single)
         db.commit()
 
-        stored = db.query(SeriesSample.is_daily_total).filter(SeriesSample.id.in_([bulk.id, single.id])).all()
+        stored = (
+            db.query(SeriesSample.is_daily_total)
+            .filter(SeriesSample.recorded_at.in_([bulk.recorded_at, single.recorded_at]))
+            .all()
+        )
         assert [flag for (flag,) in stored] == [None, None]
 
     # ------------------------------------------------------------------
@@ -931,7 +971,6 @@ class TestDataPointSeriesRepository:
         is_daily_total: bool | None,
     ) -> TimeSeriesSampleCreate:
         return TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user_id,
             source=source,
             device_model=device_model,
@@ -953,7 +992,6 @@ class TestPerTypeWriteCounts:
     @staticmethod
     def _sample(user_id: str, recorded_at: datetime, series_type: SeriesType) -> TimeSeriesSampleCreate:
         return TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user_id,
             source="oura",
             provider="oura",
@@ -1080,7 +1118,6 @@ class TestHasSamplesInRange:
     def _sample(self, db: Session, source: DataSource, series_type: SeriesType, at: datetime) -> None:
         db.add(
             SeriesSample(
-                id=uuid4(),
                 data_source_id=source.id,
                 series_type_definition_id=get_series_type_id(series_type),
                 recorded_at=at,
@@ -1240,3 +1277,136 @@ class TestStoredInWindows:
             Coverage(1, 1, Decimal("2"), Decimal("2")),
         ]
         assert series_repo.stored_in_windows(db, source.user_id, []) == []
+
+
+class TestRankedLatestValues:
+    @pytest.fixture
+    def series_repo(self) -> DataPointSeriesRepository:
+        return DataPointSeriesRepository(SeriesSample)
+
+    @staticmethod
+    def _reading(
+        source: DataSource,
+        series_type: SeriesTypeDefinition,
+        at: datetime,
+        value: str,
+        zone_offset: str = "+00:00",
+    ) -> None:
+        DataPointSeriesFactory(
+            data_source=source,
+            series_type=series_type,
+            recorded_at=at,
+            value=Decimal(value),
+            zone_offset=zone_offset,
+        )
+
+    def test_empty_series_types_still_returns_empty(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
+        assert (
+            series_repo.get_ranked_latest_values(
+                db,
+                UserFactory().id,
+                datetime(2026, 3, 11, 12, 0, tzinfo=timezone.utc),
+                [],
+                SourceRanking({}, {}),
+            )
+            == {}
+        )
+
+    def test_matches_the_legacy_grouped_max_selection(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        user = UserFactory()
+        apple_watch = DataSourceFactory(
+            user=user,
+            provider=ProviderName.APPLE,
+            source="apple_watch",
+            device_model="Watch Ultra",
+            device_type="watch",
+        )
+        apple_phone = DataSourceFactory(
+            user=user,
+            provider=ProviderName.APPLE,
+            source="apple_phone",
+            device_model="iPhone 17",
+            device_type="phone",
+        )
+        garmin_watch = DataSourceFactory(
+            user=user,
+            provider=ProviderName.GARMIN,
+            source="garmin_connect",
+            device_model="Fenix 8",
+            device_type="watch",
+        )
+        height = SeriesTypeDefinitionFactory.get_or_create_height()
+        weight = SeriesTypeDefinitionFactory.get_or_create_weight()
+        body_fat = SeriesTypeDefinitionFactory.get_or_create_body_fat_percentage()
+        bmi = SeriesTypeDefinitionFactory.get_or_create_body_mass_index()
+        SeriesTypeDefinitionFactory.get_or_create_lean_body_mass()
+        before = datetime(2026, 3, 11, 12, 0, tzinfo=timezone.utc)
+
+        # Long histories behind every populated type make the newest-day selection visible.
+        for days_before in (35, 21, 14):
+            at = before - timedelta(days=days_before)
+            self._reading(apple_watch, weight, at, "80")
+            self._reading(apple_watch, height, at, "175")
+            self._reading(apple_phone, body_fat, at, "21")
+            self._reading(garmin_watch, bmi, at, "25")
+
+        weight_at = datetime(2026, 3, 10, 10, 30, tzinfo=timezone.utc)
+        self._reading(garmin_watch, weight, weight_at + timedelta(minutes=30), "71.5")
+        self._reading(apple_phone, weight, weight_at, "72.5")
+        self._reading(apple_watch, weight, before, "999")  # exactly at the exclusive bound
+
+        # Garmin owns the newest height instant, but both Apple rows share its local day;
+        # the preferred watch beats the phone despite the differing zone offsets.
+        self._reading(apple_watch, height, datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc), "179")
+        self._reading(garmin_watch, height, datetime(2026, 3, 10, 10, 0, tzinfo=timezone.utc), "178", "-02:00")
+        self._reading(apple_phone, height, datetime(2026, 3, 10, 8, 30, tzinfo=timezone.utc), "181")
+        height_at = datetime(2026, 3, 10, 9, 0, tzinfo=timezone.utc)
+        self._reading(apple_watch, height, height_at, "180", "+02:00")
+
+        body_fat_at = datetime(2026, 3, 10, 6, 0, tzinfo=timezone.utc)
+        self._reading(garmin_watch, body_fat, body_fat_at, "18.5")
+
+        bmi_at = datetime(2026, 3, 9, 23, 0, tzinfo=timezone.utc)
+        self._reading(garmin_watch, bmi, bmi_at - timedelta(hours=1), "24.9")
+        self._reading(apple_phone, bmi, bmi_at, "23.8")
+
+        other_source = DataSourceFactory(user=UserFactory(), provider=ProviderName.APPLE, device_type="watch")
+        self._reading(other_source, weight, datetime(2026, 3, 10, 11, 30, tzinfo=timezone.utc), "200")
+
+        series_types = [
+            SeriesType.height,
+            SeriesType.weight,
+            SeriesType.body_fat_percentage,
+            SeriesType.body_mass_index,
+            SeriesType.lean_body_mass,
+        ]
+        ranking = SourceRanking(
+            {ProviderName.APPLE: 1, ProviderName.GARMIN: 2},
+            {DeviceType.WATCH: 1, DeviceType.PHONE: 2},
+        )
+
+        expected = _legacy_ranked_latest_values(db, user.id, before, series_types, ranking)
+        actual = series_repo.get_ranked_latest_values(db, user.id, before, series_types, ranking)
+
+        assert actual == expected
+        assert SeriesType.lean_body_mass not in actual
+        assert set(actual) == {
+            SeriesType.height,
+            SeriesType.weight,
+            SeriesType.body_fat_percentage,
+            SeriesType.body_mass_index,
+        }
+        assert actual[SeriesType.weight] == LatestValue(
+            72.5, weight_at, ProviderName.APPLE, "apple_phone", "iPhone 17", "phone"
+        )
+        assert actual[SeriesType.height] == LatestValue(
+            180.0, height_at, ProviderName.APPLE, "apple_watch", "Watch Ultra", "watch"
+        )
+        assert actual[SeriesType.body_fat_percentage] == LatestValue(
+            18.5, body_fat_at, ProviderName.GARMIN, "garmin_connect", "Fenix 8", "watch"
+        )
+        assert actual[SeriesType.body_mass_index] == LatestValue(
+            23.8, bmi_at, ProviderName.APPLE, "apple_phone", "iPhone 17", "phone"
+        )
