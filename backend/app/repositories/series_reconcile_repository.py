@@ -20,6 +20,7 @@ from app.schemas.enums import (
     get_series_type_id,
 )
 from app.schemas.model_crud.activities import CalendarPeriod
+from app.utils.dates import local_date
 
 # The user's own source the day values merged across their devices sit on (source_selection=reconcile): no device
 # stands behind such a value. Every other read leaves it out.
@@ -139,6 +140,11 @@ _DELETE_DAYS = text("""
     WHERE a.data_source_id = :source_id AND a.period_kind = :period_kind
         AND a.period_start >= :lo AND a.period_start < :hi
         AND ((a.period_start AT TIME ZONE 'UTC') + a.zone_offset::interval)::date = ANY(:days)
+        AND NOT EXISTS (
+            SELECT 1 FROM unnest(CAST(:starts AS timestamptz[]), CAST(:type_ids AS integer[])) AS keep(start, type_id)
+            WHERE keep.start = a.period_start AND keep.type_id = a.series_type_definition_id
+        )
+    RETURNING a.period_start, a.zone_offset
 """)
 
 
@@ -169,25 +175,19 @@ class SeriesReconcileRepository:
         days: Iterable[date],
         ranking: SourceRanking,
         keep_existing: bool = False,
-    ) -> int:
-        """Recompute the reconciled rows of ``days`` from the samples stored now; returns the rows written.
+    ) -> set[date]:
+        """Recompute the reconciled rows of ``days`` from the samples stored now; return the days changed.
 
         ``keep_existing`` only adds missing rows: retention deletes a day's samples a source at a time, and once one
         source's are gone the day can no longer be merged, only kept.
         """
         days = sorted(set(days))
         if not days:
-            return 0
+            return set()
         reconciled = self.reconciled_source(db_session, user_id)
-        if reconciled is not None and not keep_existing:
-            lo, hi = _bounds(days)
-            db_session.execute(
-                _DELETE_DAYS,
-                {"source_id": reconciled.id, "period_kind": PeriodKind.DAY, "lo": lo, "hi": hi, "days": days},
-            )
         merged = self.merge(db_session, user_id, days, ranking)
-        if not merged:
-            return 0
+        if not merged and reconciled is None:
+            return set()
         reconciled = reconciled or self._create_reconciled_source(db_session, user_id)
         rows = []
         for day in merged:
@@ -205,10 +205,30 @@ class SeriesReconcileRepository:
                     "count": day.count,
                 }
             )
+        changed: set[date] = set()
         if keep_existing:
             # Later sources of a retention pass merge without the ones already deleted: never over a full merge.
-            return self.series_aggregate_repo.insert_missing(db_session, rows)
-        return self.series_aggregate_repo.upsert(db_session, rows)
+            keys = self.series_aggregate_repo.insert_missing_keys(db_session, rows)
+        else:
+            lo, hi = _bounds(days)
+            deleted = db_session.execute(
+                _DELETE_DAYS,
+                {
+                    "source_id": reconciled.id,
+                    "period_kind": PeriodKind.DAY,
+                    "lo": lo,
+                    "hi": hi,
+                    "days": days,
+                    "starts": [row["period_start"] for row in rows],
+                    "type_ids": [row["series_type_definition_id"] for row in rows],
+                },
+            )
+            changed.update(local_date(row.period_start, row.zone_offset) for row in deleted)
+            keys = self.series_aggregate_repo.replace(db_session, rows)
+        index = self.series_aggregate_repo.key_columns.index("period_start")
+        days_by_start = {row["period_start"]: day.day for row, day in zip(rows, merged, strict=True)}
+        changed.update(days_by_start[key[index]] for key in keys)
+        return changed
 
     def merge(
         self,

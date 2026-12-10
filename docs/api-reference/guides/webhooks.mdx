@@ -195,6 +195,15 @@ Webhooks are delivered via [Svix](https://svix.com/), which handles retries, sig
 
 All events follow the `resource.action` naming convention. Use `GET /api/v1/webhooks/event-types` to retrieve this list programmatically.
 
+### Sync completion
+
+The fork also sends `sync.completed` after a background task changes user-visible data. These deliveries
+use the same payload fields as provider syncs: `status` is `success`, `provider` is `internal`, and
+`items_processed` is positive. For `source: "rollup"`, the count is the number of distinct local days with
+changed aggregates. For `source: "maintenance"`, it counts saved sleep sessions or health scores, and
+`metadata.operation` identifies the writer. Each task run sends at most one of its notifications per user;
+unchanged data sends none. These notifications do not create provider sync run history.
+
 ### Session Events
 
 Fired once when a complete session is saved or merged.

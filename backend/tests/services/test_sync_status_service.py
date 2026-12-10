@@ -17,8 +17,52 @@ import time_machine
 
 import app.services.sync_status_service as sync_status_service
 from app.constants.celery_tasks import CeleryTask
+from app.extensions import events as extension_events
 from app.integrations.redis_client import get_redis_client
 from app.schemas.sync_status import SyncScope, SyncSource, SyncStage, SyncStatus, SyncStatusEvent
+
+
+def test_data_change_uses_the_existing_webhook_shape_and_extension_window(user_id: str) -> None:
+    key = extension_events.pending_key(extension_events.SYNC_COMPLETED)
+    client = get_redis_client()
+    client.delete(key)
+    try:
+        with (
+            patch.object(extension_events, "subscribed", return_value=True),
+            patch("app.services.outgoing_webhooks.events._dispatch", autospec=True) as dispatch,
+        ):
+            sync_status_service.emit_data_changed(user_id, 0, source="rollup", operation="roll_up_queued_days")
+            dispatch.assert_not_called()
+            assert client.zscore(key, user_id) is None
+
+            sync_status_service.emit_data_changed(user_id, 2, source="rollup", operation="roll_up_queued_days")
+            event_type, payload = dispatch.call_args.args
+            run_id = payload["data"]["run_id"]
+            assert event_type == "sync.completed"
+            assert payload == {
+                "type": "sync.completed",
+                "data": {
+                    "user_id": user_id,
+                    "provider": "internal",
+                    "source": "rollup",
+                    "run_id": run_id,
+                    "status": "success",
+                    "message": None,
+                    "items_processed": 2,
+                    "metadata": {"operation": "roll_up_queued_days"},
+                },
+            }
+            assert dispatch.call_args.kwargs == {
+                "idempotency_key": f"sync.completed.{run_id}",
+                "channels": [f"user.{user_id}"],
+            }
+            first_seen = client.zscore(key, user_id)
+            assert first_seen is not None
+            sync_status_service.emit_data_changed(user_id, 1, source="maintenance", operation="save_sdk_sleep")
+            assert client.zscore(key, user_id) == first_seen
+            assert not sync_status_service.get_recent_events(user_id)
+    finally:
+        client.delete(key)
 
 
 @pytest.fixture

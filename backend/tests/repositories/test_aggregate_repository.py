@@ -1190,10 +1190,76 @@ class TestDailyActivity:
 
 
 class TestRollupTask:
+    def test_notifies_each_user_once_for_changed_days_only(self, db: Session) -> None:
+        setting = db.get(ArchivalSetting, 1) or ArchivalSetting(id=1)
+        setting.rollup_enabled = True
+        db.add(setting)
+        db.commit()
+        user = UserFactory()
+        first = DataSourceFactory(user=user)
+        second = DataSourceFactory(user=user)
+        third = DataSourceFactory()
+        pairs = [(first, DAY), (second, DAY), (second, DAY + timedelta(days=1)), (third, DAY)]
+        for source, day in pairs:
+            DataPointSeriesFactory(
+                mapping=source, recorded_at=datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
+            )
+        queued = [(source.id, day) for source, day in pairs]
+        requeue_dirty_days(queued)
+
+        with (
+            patch(
+                "app.integrations.celery.tasks.archival_task.SessionLocal", autospec=True, return_value=nullcontext(db)
+            ),
+            patch.object(_ARCHIVAL_SERVICE, "ROLLUP_BATCH_SIZE", 1),
+            patch("app.services.outgoing_webhooks.events.on_sync_completed", autospec=True) as completed,
+        ):
+            assert roll_up_queued_days() == {"rolled_up_days": 4}
+            assert {c.kwargs["user_id"]: c.kwargs["items_processed"] for c in completed.call_args_list} == {
+                first.user_id: 2,
+                third.user_id: 1,
+            }
+            assert completed.call_count == 2
+            assert {c.kwargs["source"] for c in completed.call_args_list} == {"rollup"}
+
+            completed.reset_mock()
+            requeue_dirty_days(queued)
+            assert roll_up_queued_days() == {"rolled_up_days": 4}
+            completed.assert_not_called()
+
     def test_a_run_waits_out_one_already_in_progress(self, db: Session) -> None:
         get_redis_client().set("series_rollup:lock", "1")
 
         assert roll_up_queued_days() == {"skipped": "previous_run_in_progress"}
+
+    def test_session_stats_can_change_without_a_day_row_changing(self, db: Session) -> None:
+        setting = db.get(ArchivalSetting, 1) or ArchivalSetting(id=1)
+        setting.rollup_enabled = True
+        db.add(setting)
+        db.commit()
+        source = DataSourceFactory()
+        start = datetime.combine(DAY, datetime.min.time(), tzinfo=timezone.utc)
+        DataPointSeriesFactory(mapping=source, recorded_at=start + timedelta(minutes=5), value=Decimal(80))
+        SeriesRollupRepository().roll_up(db, source.id, [DAY])
+        db.commit()
+        workout = EventRecordFactory(
+            data_source=source, category="workout", start_datetime=start, duration_seconds=1200
+        )
+        repo = EventRecordRepository(EventRecord)
+        before = repo.get_workout_statistics(db, [workout.id])
+        requeue_dirty_days([(source.id, DAY)])
+
+        with (
+            patch(
+                "app.integrations.celery.tasks.archival_task.SessionLocal", autospec=True, return_value=nullcontext(db)
+            ),
+            patch("app.services.outgoing_webhooks.events.on_sync_completed", autospec=True) as completed,
+        ):
+            roll_up_queued_days()
+
+        assert repo.get_workout_statistics(db, [workout.id]) != before
+        completed.assert_called_once()
+        assert completed.call_args.kwargs["items_processed"] == 1
 
     def test_a_run_rolls_up_and_lets_the_next_one_in(self, db: Session) -> None:
         setting = db.get(ArchivalSetting, 1) or ArchivalSetting(id=1)

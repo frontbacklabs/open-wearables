@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
+from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 from starlette.testclient import TestClient
 
@@ -469,14 +470,23 @@ class TestReconcileInTheRollup:
 
         assert pop_reconcile_days(10) == [(watch.user_id, DAY)]
 
-    def test_a_read_queued_old_day_is_stored(self, db: Session, devices: tuple) -> None:
+    def test_a_read_queued_old_day_is_stored(self, db: Session, devices: tuple, mocker: MockerFixture) -> None:
         watch, phone = devices
         _walk(watch, phone, DAY)
         queue_reconcile_days([(watch.user_id, DAY)])
+        completed = mocker.patch("app.services.outgoing_webhooks.events.on_sync_completed", autospec=True)
 
         archival_service.roll_up_queued_days(db)
 
         assert self._stored(db, watch.user_id, DAY) == [180]
+        completed.assert_called_once()
+        assert completed.call_args.kwargs["items_processed"] == 1
+        completed.reset_mock()
+
+        queue_reconcile_days([(watch.user_id, DAY)])
+        archival_service.roll_up_queued_days(db)
+
+        completed.assert_not_called()
 
 
 class TestReconcileRoute:

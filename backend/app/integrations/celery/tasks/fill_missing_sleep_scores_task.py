@@ -11,6 +11,7 @@ from app.database import SessionLocal
 from app.schemas.enums import EventCategory, HealthScoreCategory
 from app.services.health_score_service import health_score_service
 from app.services.scores.sleep_service import sleep_score_service
+from app.services.sync_status_service import emit_data_changed
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -86,11 +87,11 @@ def fill_missing_sleep_scores() -> dict:
             try:
                 scores_to_save = sleep_score_service.build_internal_sleep_scores(db, uid, sessions)
             except Exception as e:
+                db.rollback()
                 total_skipped += len(sessions)
                 logger.error(
                     "Failed to fetch sleep data",
                     exc_info=e,
-                    user_id=str(uid),
                     task="fill_missing_sleep_scores",
                 )
                 continue
@@ -100,19 +101,20 @@ def fill_missing_sleep_scores() -> dict:
                 continue
 
             try:
-                health_score_service.bulk_create(db, scores_to_save)
+                saved = health_score_service.bulk_create(db, scores_to_save)
                 db.commit()
-                total_saved += len(scores_to_save)
-                total_skipped += len(sessions) - len(scores_to_save)
             except Exception as e:
                 db.rollback()
                 total_skipped += len(sessions)
                 logger.error(
                     "Failed to save sleep scores",
                     exc_info=e,
-                    user_id=str(uid),
                     task="fill_missing_sleep_scores",
                 )
+            else:
+                total_saved += saved
+                total_skipped += len(sessions) - saved
+                emit_data_changed(uid, saved, source="maintenance", operation="fill_missing_sleep_scores")
 
         logger.info(
             "Sleep score fill complete",
