@@ -131,7 +131,7 @@ env:
     # It gets its own resource profile: backfills (provider historical syncs)
     # buffer large time-series payloads in memory, so it runs with the
     # maximum Fargate memory a 1024-CPU task can take (8192 MiB) rather than
-    # the shared ECS_TASK_CPU/ECS_TASK_MEMORY profile.
+    # the shared ECS_TASK_CPU/ECS_TASK_MEMORY profile used only by the backend API.
     WORKER_SERVICE: open-wearables-worker
     WORKER_TASK_FAMILY: open-wearables-worker
     WORKER_TASK_CPU: "1024"
@@ -144,6 +144,8 @@ env:
     # (old task stops before the new one starts — no duplicate window).
     BEAT_SERVICE: open-wearables-beat
     BEAT_TASK_FAMILY: open-wearables-beat
+    BEAT_TASK_CPU: "256"
+    BEAT_TASK_MEMORY: "512"
     BEAT_DESIRED_COUNT: "1"
     BEAT_LOG_GROUP: /ecs/open-wearables/beat
 
@@ -153,6 +155,8 @@ env:
     # adapter-node assumes https when ORIGIN is unset, so login would 403.
     FRONTEND_SERVICE: open-wearables-frontend
     FRONTEND_TASK_FAMILY: open-wearables-frontend
+    FRONTEND_TASK_CPU: "256"
+    FRONTEND_TASK_MEMORY: "512"
     FRONTEND_TASK_ROLE_ARN: "arn:aws:iam::948806324983:role/open-wearables-task"
     FRONTEND_SECURITY_GROUP_ID: sg-020d06900bcccea65
     FRONTEND_DESIRED_COUNT: "1"
@@ -186,6 +190,8 @@ env:
     OUTGOING_WEBHOOKS_ENABLED: "true"
     SVIX_SERVICE: open-wearables-svix
     SVIX_TASK_FAMILY: open-wearables-svix
+    SVIX_TASK_CPU: "512"
+    SVIX_TASK_MEMORY: "1024"
     SVIX_DESIRED_COUNT: "1"
     SVIX_CONTAINER_PORT: "8071"
     SVIX_LOG_GROUP: /ecs/open-wearables/svix
@@ -460,7 +466,7 @@ phases:
           # service-only port mapping and health check (worker/beat serve no HTTP).
           local command="${10:-[]}"
           # Optional per-service resource profile; defaults to the shared
-          # ECS_TASK_CPU/ECS_TASK_MEMORY (the worker passes its own).
+          # ECS_TASK_CPU/ECS_TASK_MEMORY used only by the backend API.
           local cpu="${11:-$ECS_TASK_CPU}"
           local memory="${12:-$ECS_TASK_MEMORY}"
           local current definition_file
@@ -946,7 +952,8 @@ phases:
             "$SVIX_TASK_FAMILY" "$SVIX_SERVICE" "$ECR_REGISTRY/$SVIX_ECR_REPOSITORY:$SVIX_VERSION" \
             "$BACKEND_TASK_ROLE_ARN" "$SVIX_LOG_GROUP" "$SVIX_CONTAINER_PORT" \
             "svix-server healthcheck http://localhost:$SVIX_CONTAINER_PORT" \
-            "$SVIX_ENVIRONMENT" "$SVIX_SECRETS")"
+            "$SVIX_ENVIRONMENT" "$SVIX_SECRETS" "" \
+            "$SVIX_TASK_CPU" "$SVIX_TASK_MEMORY")"
           deploy_service "$SVIX_SERVICE" "$SVIX_TASK_DEFINITION" "$SVIX_DESIRED_COUNT" \
             "$BACKEND_SECURITY_GROUP_ID" "$SVIX_REGISTRY_ARN" "$deployment_config"
         fi
@@ -1020,7 +1027,8 @@ phases:
         BEAT_TASK_DEFINITION="$(register_task_definition \
           "$BEAT_TASK_FAMILY" "$BEAT_SERVICE" "$(image_uri "$BEAT_ECR_REPOSITORY")" \
           "$BACKEND_TASK_ROLE_ARN" "$BEAT_LOG_GROUP" "$BACKEND_CONTAINER_PORT" \
-          "" "$BEAT_ENVIRONMENT" "$WORKER_BEAT_SECRETS" "$BEAT_COMMAND")"
+          "" "$BEAT_ENVIRONMENT" "$WORKER_BEAT_SECRETS" "$BEAT_COMMAND" \
+          "$BEAT_TASK_CPU" "$BEAT_TASK_MEMORY")"
         deploy_service "$BEAT_SERVICE" "$BEAT_TASK_DEFINITION" "$BEAT_DESIRED_COUNT" \
           "$BACKEND_SECURITY_GROUP_ID" "" "$beat_deployment_config"
 
@@ -1047,7 +1055,8 @@ phases:
         FRONTEND_TASK_DEFINITION="$(register_task_definition \
           "$FRONTEND_TASK_FAMILY" "$FRONTEND_SERVICE" "$(image_uri "$FRONTEND_ECR_REPOSITORY")" \
           "$FRONTEND_TASK_ROLE_ARN" "$FRONTEND_LOG_GROUP" "$FRONTEND_CONTAINER_PORT" \
-          "$FRONTEND_HEALTH_COMMAND" "$FRONTEND_ENVIRONMENT" '[]')"
+          "$FRONTEND_HEALTH_COMMAND" "$FRONTEND_ENVIRONMENT" '[]' "" \
+          "$FRONTEND_TASK_CPU" "$FRONTEND_TASK_MEMORY")"
         deploy_service "$FRONTEND_SERVICE" "$FRONTEND_TASK_DEFINITION" "$FRONTEND_DESIRED_COUNT" \
           "$FRONTEND_SECURITY_GROUP_ID" "$FRONTEND_REGISTRY_ARN" "$deployment_config" \
           "" "$FRONTEND_CONTAINER_PORT"
