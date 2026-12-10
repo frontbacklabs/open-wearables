@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from unittest.mock import patch
 
 import pytest
@@ -51,6 +52,29 @@ def test_the_sleep_is_saved_once_the_lock_frees_up() -> None:
 def test_a_busy_lock_is_retried() -> None:
     with pytest.raises(Retry):
         _run(1, LockError("busy"))
+
+
+@pytest.mark.parametrize("writes", [0, 2])
+def test_retry_notifies_only_for_committed_sleeps(writes: int) -> None:
+    with (
+        patch.object(task, "SessionLocal", autospec=True),
+        patch.object(task, "handle_sleep_data", autospec=True) as handle,
+        patch("app.services.outgoing_webhooks.events.on_sync_completed", autospec=True) as completed,
+    ):
+
+        def save(*args: object, on_saved: Callable[[], None]) -> None:
+            for _ in range(writes):
+                on_saved()
+
+        handle.side_effect = save
+        task.save_sdk_sleep.run(REQUEST, "user-1")
+
+    if writes:
+        completed.assert_called_once()
+        assert completed.call_args.kwargs["items_processed"] == writes
+        assert completed.call_args.kwargs["user_id"] == "user-1"
+    else:
+        completed.assert_not_called()
 
 
 def test_after_the_last_attempt_the_loss_is_reported() -> None:

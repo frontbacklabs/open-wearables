@@ -13,6 +13,7 @@ from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType, get
 from app.schemas.model_crud.activities.health_score import HealthScoreCreate, ScoreComponent
 from app.services.health_score_service import health_score_service
 from app.services.scores.resilience_service import resilience_score_service
+from app.services.sync_status_service import emit_data_changed
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -107,11 +108,11 @@ def fill_missing_resilience_scores() -> dict[str, int]:
             try:
                 scores_by_date = resilience_score_service.get_hrv_cv_scores_for_date_range(db, uid, reference_dates)
             except Exception as e:
+                db.rollback()
                 total_skipped += len(reference_dates)
                 logger.error(
                     "Failed to fetch HRV data",
                     exc_info=e,
-                    user_id=str(uid),
                     task="fill_missing_resilience_scores",
                 )
                 continue
@@ -142,18 +143,20 @@ def fill_missing_resilience_scores() -> dict[str, int]:
                 continue
 
             try:
-                health_score_service.bulk_create(db, scores_to_save)
+                saved = health_score_service.bulk_create(db, scores_to_save)
                 db.commit()
-                total_saved += len(scores_to_save)
             except Exception as e:
                 db.rollback()
                 total_skipped += len(scores_to_save)
                 logger.error(
                     "Failed to save resilience scores",
                     exc_info=e,
-                    user_id=str(uid),
                     task="fill_missing_resilience_scores",
                 )
+            else:
+                total_saved += saved
+                total_skipped += len(scores_to_save) - saved
+                emit_data_changed(uid, saved, source="maintenance", operation="fill_missing_resilience_scores")
 
         logger.info(
             "Resilience score fill complete",

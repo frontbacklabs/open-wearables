@@ -2,7 +2,7 @@ from decimal import Decimal
 from typing import Any, cast
 from uuid import uuid4
 
-from sqlalchemy import Table, UniqueConstraint, func
+from sqlalchemy import Table, UniqueConstraint, func, or_
 from sqlalchemy.dialects.postgresql import insert
 
 from app.database import DbSession
@@ -85,11 +85,33 @@ class AggregateRepository:
 
     def insert_missing(self, db_session: DbSession, rows: list[dict[str, Any]]) -> int:
         """Insert the rows whose key is not stored yet; a stored row is left exactly as it is."""
+        return len(self.insert_missing_keys(db_session, rows))
+
+    def insert_missing_keys(self, db_session: DbSession, rows: list[dict[str, Any]]) -> list[tuple]:
         unique = self._one_per_key(rows, self.extremes_accumulate)
         if not unique:
-            return 0
-        stmt = insert(self.model).on_conflict_do_nothing(constraint=self.upsert_key).returning(self.model.id)
-        return len(self._execute_many(db_session, stmt, unique).all())
+            return []
+        columns = self.model.__table__.c
+        stmt = (
+            insert(self.model)
+            .on_conflict_do_nothing(constraint=self.upsert_key)
+            .returning(*(columns[key] for key in self.key_columns))
+        )
+        return [tuple(row) for row in self._execute_many(db_session, stmt, unique)]
+
+    def replace(self, db_session: DbSession, rows: list[dict[str, Any]]) -> list[tuple]:
+        """Write complete aggregates, returning keys whose values actually changed."""
+        unique = self._one_per_key(rows, accumulate=False)
+        if not unique:
+            return []
+        columns = self.model.__table__.c
+        stmt = insert(self.model)
+        stmt = stmt.on_conflict_do_update(
+            constraint=self.upsert_key,
+            set_={column: stmt.excluded[column] for column in self.refreshed},
+            where=or_(*(columns[column].is_distinct_from(stmt.excluded[column]) for column in self.refreshed)),
+        ).returning(*(columns[key] for key in self.key_columns))
+        return [tuple(row) for row in self._execute_many(db_session, stmt, unique)]
 
     def _one_per_key(self, rows: list[dict[str, Any]], accumulate: bool) -> dict[tuple, dict[str, Any]]:
         unique: dict[tuple, dict[str, Any]] = {}

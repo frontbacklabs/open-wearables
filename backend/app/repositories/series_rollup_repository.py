@@ -17,6 +17,7 @@ from app.schemas.enums import (
     get_series_type_id,
 )
 from app.schemas.model_crud.activities import CalendarPeriod
+from app.utils.dates import local_date
 
 # Days further apart than this are rolled up by separate range scans, and no scan covers more than a month:
 # a month of 1 Hz data is a few million rows, and a run that overruns its time limit rolls back whole.
@@ -49,18 +50,21 @@ _DAY_STATS = text(f"""
     FROM g
 """)
 
-# Only the rows about to be recomputed: a series whose samples are gone keeps the row it has.
+# Retire the old key if a recomputed day's offset changed. A day with no samples keeps its row.
 _DELETE_DAYS = text("""
     DELETE FROM series_aggregate a
-    USING unnest(CAST(:days AS date[]), CAST(:type_ids AS integer[])) AS recomputed(day, type_id)
+    USING unnest(CAST(:days AS date[]), CAST(:type_ids AS integer[]), CAST(:starts AS timestamptz[]))
+        AS recomputed(day, type_id, period_start)
     WHERE a.data_source_id = :source_id AND a.computed_by = :computed_by AND a.period_kind = :period_kind
         AND a.period_start >= :lo AND a.period_start < :hi AND a.series_type_definition_id = recomputed.type_id
         AND ((a.period_start AT TIME ZONE 'UTC') + a.zone_offset::interval)::date = recomputed.day
+        AND a.period_start != recomputed.period_start
+    RETURNING a.period_start, a.zone_offset
 """)
 
 # Locked before their rows are touched: a session deleted meanwhile would otherwise deadlock with the rollup.
 _SESSIONS = text("""
-    SELECT id,
+    SELECT id, start_datetime, zone_offset,
         coalesce(((start_datetime AT TIME ZONE 'UTC') + coalesce(zone_offset, '+00:00')::interval)::date
             < CAST(:frozen_before AS date), false) AS frozen
     FROM event_record
@@ -83,13 +87,6 @@ _SESSION_STATS = text(f"""
         GROUP BY 1
     ) stats
     WHERE er.id = ANY(:record_ids)
-""")
-
-_DELETE_SESSIONS = text("""
-    DELETE FROM event_record_aggregate a
-    USING unnest(CAST(:record_ids AS uuid[]), CAST(:type_ids AS integer[])) AS recomputed(record_id, type_id)
-    WHERE a.computed_by = :computed_by AND a.record_id = recomputed.record_id
-        AND a.series_type_definition_id = recomputed.type_id
 """)
 
 _DAYS_BEFORE = text(f"""
@@ -121,19 +118,19 @@ class SeriesRollupRepository:
 
     def roll_up(
         self, db_session: DbSession, source_id: UUID, days: Iterable[date], frozen_before: date | None = None
-    ) -> int:
-        """Recompute the source's day rows for ``days`` and its sessions on them; returns the day rows written.
+    ) -> set[date]:
+        """Recompute the source's day and session rows; return the local days with changed aggregates.
 
         Days before ``frozen_before`` and sessions started before it have lost their samples to retention,
         so they are never recomputed: they only gain rows they lack, from whatever samples came late.
         """
-        written = 0
+        changed: set[date] = set()
         for run in _runs(sorted(set(days))):
             lo = utc_midnight(run[0]) - OFFSET_REACH
             hi = utc_midnight(run[-1]) + timedelta(days=1) + OFFSET_REACH
-            written += self._roll_up_days(db_session, source_id, run, lo, hi, frozen_before)
-            self._roll_up_sessions(db_session, source_id, lo, hi, frozen_before)
-        return written
+            changed.update(self._roll_up_days(db_session, source_id, run, lo, hi, frozen_before))
+            changed.update(self._roll_up_sessions(db_session, source_id, lo, hi, frozen_before))
+        return changed
 
     def sources(self, db_session: DbSession, after: UUID, limit: int) -> list[UUID]:
         """Data sources in id order, ``limit`` at a time after ``after``."""
@@ -158,15 +155,17 @@ class SeriesRollupRepository:
         lo: datetime,
         hi: datetime,
         frozen_before: date | None,
-    ) -> int:
+    ) -> set[date]:
         fresh = [day for day in days if frozen_before is None or day >= frozen_before]
         params = {"source_id": source_id, "lo": lo, "hi": hi, "days": days}
         rows: dict[bool, list[dict]] = {True: [], False: []}
-        recomputed: list[tuple[date, int]] = []
+        recomputed: list[tuple[date, int, datetime]] = []
+        days_by_start: dict[datetime, date] = {}
         for row in db_session.execute(_DAY_STATS, params):
             period = CalendarPeriod.of_date(row.day, row.zone_offset)
             if row.day in fresh:
-                recomputed.append((row.day, row.series_type_definition_id))
+                recomputed.append((row.day, row.series_type_definition_id, period.start))
+            days_by_start[period.start] = row.day
             rows[row.day in fresh].append(
                 {
                     "data_source_id": source_id,
@@ -179,22 +178,27 @@ class SeriesRollupRepository:
                     **_stats(row),
                 }
             )
+        changed: set[date] = set()
         if recomputed:
-            db_session.execute(
+            deleted = db_session.execute(
                 _DELETE_DAYS,
                 {
                     **params,
-                    "days": [day for day, _ in recomputed],
-                    "type_ids": [type_id for _, type_id in recomputed],
+                    "days": [day for day, _, _ in recomputed],
+                    "type_ids": [type_id for _, type_id, _ in recomputed],
+                    "starts": [start for _, _, start in recomputed],
                     "computed_by": ComputedBy.OPEN_WEARABLES,
                     "period_kind": PeriodKind.DAY,
                 },
             )
-        return self._write(self.series_aggregate_repo, db_session, rows)
+            changed.update(local_date(row.period_start, row.zone_offset) for row in deleted)
+        index = self.series_aggregate_repo.key_columns.index("period_start")
+        changed.update(days_by_start[key[index]] for key in self._write(self.series_aggregate_repo, db_session, rows))
+        return changed
 
     def _roll_up_sessions(
         self, db_session: DbSession, source_id: UUID, lo: datetime, hi: datetime, frozen_before: date | None
-    ) -> None:
+    ) -> set[date]:
         params = {
             "source_id": source_id,
             "lo": lo,
@@ -202,18 +206,15 @@ class SeriesRollupRepository:
             "categories": _SESSION_CATEGORIES,
             "frozen_before": frozen_before,
         }
-        frozen_by_id = {row.id: row.frozen for row in db_session.execute(_SESSIONS, params)}
-        if not frozen_by_id:
-            return
+        sessions = {row.id: row for row in db_session.execute(_SESSIONS, params)}
+        if not sessions:
+            return set()
         rows: dict[bool, list[dict]] = {True: [], False: []}
-        recomputed: list[tuple[UUID, int]] = []
         # The planner prices a batch of sessions high enough to JIT-compile it; compilation costs
         # far more than the short index ranges the query actually reads.
         db_session.execute(text("SET LOCAL jit = off"))
-        for row in db_session.execute(_SESSION_STATS, {"record_ids": list(frozen_by_id)}):
-            if not frozen_by_id[row.record_id]:
-                recomputed.append((row.record_id, row.series_type_definition_id))
-            rows[not frozen_by_id[row.record_id]].append(
+        for row in db_session.execute(_SESSION_STATS, {"record_ids": list(sessions)}):
+            rows[not sessions[row.record_id].frozen].append(
                 {
                     "record_id": row.record_id,
                     "series_type_definition_id": row.series_type_definition_id,
@@ -221,24 +222,15 @@ class SeriesRollupRepository:
                     **_stats(row),
                 }
             )
-        if recomputed:
-            db_session.execute(
-                _DELETE_SESSIONS,
-                {
-                    "computed_by": ComputedBy.OPEN_WEARABLES,
-                    "record_ids": [record_id for record_id, _ in recomputed],
-                    "type_ids": [type_id for _, type_id in recomputed],
-                },
-            )
-        self._write(self.event_aggregate_repo, db_session, rows)
+        index = self.event_aggregate_repo.key_columns.index("record_id")
+        return {
+            local_date(sessions[key[index]].start_datetime, sessions[key[index]].zone_offset)
+            for key in self._write(self.event_aggregate_repo, db_session, rows)
+        }
 
     @staticmethod
-    def _write(repo: AggregateRepository, db_session: DbSession, rows: dict[bool, list[dict]]) -> int:
-        """Fresh rows (True) replace what the delete cleared; frozen rows (False) fill gaps only."""
-        written = repo.upsert(db_session, rows[True]) if rows[True] else 0
-        if rows[False]:
-            written += repo.insert_missing(db_session, rows[False])
-        return written
+    def _write(repo: AggregateRepository, db_session: DbSession, rows: dict[bool, list[dict]]) -> list[tuple]:
+        return repo.replace(db_session, rows[True]) + repo.insert_missing_keys(db_session, rows[False])
 
 
 def _stats(row: Row) -> dict:

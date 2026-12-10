@@ -13,6 +13,7 @@ from app.services.sdk.sleep_service import (
     is_ready_to_finish,
     load_sleep_states,
 )
+from app.services.sync_status_service import emit_data_changed
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -25,6 +26,7 @@ def finalize_stale_sleeps() -> None:
 
     with SessionLocal() as db:
         for user_id in cast(set[str], redis_client.smembers(active_users_key())):
+            saved = 0
             try:
                 # Skip users whose upload is currently in progress.
                 lock = redis_client.lock(f"sleep:lock:{user_id}", timeout=30, blocking_timeout=0)
@@ -36,11 +38,14 @@ def finalize_stale_sleeps() -> None:
                     if not states:
                         redis_client.srem(active_users_key(), user_id)
                     for state in states.values():
-                        if is_ready_to_finish(state, now):
-                            finish_sleep(db, user_id, state)
+                        if is_ready_to_finish(state, now) and finish_sleep(db, user_id, state):
+                            saved += 1
                 finally:
                     with contextlib.suppress(Exception):
                         lock.release()
 
             except Exception as e:
-                logger.error("Error finalizing stale sleep", exc_info=e, user_id=user_id)
+                db.rollback()
+                logger.error("Error finalizing stale sleep", exc_info=e)
+            if saved:
+                emit_data_changed(user_id, saved, source="maintenance", operation="finalize_stale_sleeps")

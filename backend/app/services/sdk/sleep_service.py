@@ -1,5 +1,6 @@
 import contextlib
 import json
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, cast
@@ -233,6 +234,8 @@ def _apply_transition(
     device_id: str | None = None,
     source_app_id: str | None = None,
     device_manufacturer: str | None = None,
+    *,
+    on_saved: Callable[[], None] | None = None,
 ) -> SleepState:
     """Apply a transition to the sleep state."""
 
@@ -252,7 +255,8 @@ def _apply_transition(
         delta_seconds = (start_time - state.end_time).total_seconds()
 
     if delta_seconds > settings.sleep_end_gap_minutes * 60:
-        finish_sleep(db_session, user_id, state)
+        if finish_sleep(db_session, user_id, state) and on_saved is not None:
+            on_saved()
         state = _create_new_sleep_state(
             start_time,
             end_time,
@@ -326,6 +330,8 @@ def handle_sleep_data(
     db_session: DbSession,
     request: SDKSyncRequest,
     user_id: str,
+    *,
+    on_saved: Callable[[], None] | None = None,
 ) -> None:
     """
     Process SDK sleep data and track sleep sessions using Redis state.
@@ -347,6 +353,7 @@ def handle_sleep_data(
         db_session: Database session for persisting finalized sleep records
         request: Parsed SDKSyncRequest containing sleep records
         user_id: User identifier for associating sleep data
+        on_saved: Optional callback for each session that changes stored data
 
     Flow:
         - Acquire a per-user Redis lock to prevent concurrent state corruption
@@ -444,6 +451,7 @@ def handle_sleep_data(
                 device_id,
                 source_app_id,
                 device_manufacturer,
+                on_saved=on_saved,
             )
 
             states[field] = current_state
@@ -466,8 +474,12 @@ def handle_sleep_data(
         # the DB — so each payload extends the growing record rather than
         # creating a separate session.
         for current_state in states.values():
-            if is_ready_to_finish(current_state, now):
-                finish_sleep(db_session, user_id, current_state)
+            if (
+                is_ready_to_finish(current_state, now)
+                and finish_sleep(db_session, user_id, current_state)
+                and on_saved is not None
+            ):
+                on_saved()
 
     finally:
         with contextlib.suppress(Exception):
@@ -598,8 +610,8 @@ def _calculate_final_metrics(stages: list[SleepStateStage]) -> tuple[dict, list[
     return metrics, cleaned_stages
 
 
-def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None:
-    """Finish a sleep session and save the record to the database.
+def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> bool:
+    """Finish a sleep session, returning whether the stored data changed.
 
     Before creating a new record the function checks whether an existing adjacent
     sleep session is already in the database (gap ≤ ``sleep_end_gap_minutes``).
@@ -614,7 +626,7 @@ def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None
         # Awake alone waits for the writer's next upload; once the writer goes quiet it is dropped.
         if _writer_quiet(state):
             delete_sleep_state(user_id, state)
-        return
+        return False
 
     # The lookup spans the upload's own stages without its leading awake, so that awake
     # cannot bridge the night to an unrelated session (a nap, for example).
@@ -661,13 +673,14 @@ def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None
         end_time = state.end_time
         start_time = state.start_time
 
+    changed = False
     if adjacent is not None:
         # Expand the session window to cover both records.
         start_time = min(adjacent.start_datetime, start_time)
         end_time = max(adjacent.end_datetime, end_time)
 
         # Remove the old record before creating the merged one (cascade deletes detail).
-        event_record_service.delete(db_session, adjacent.id)
+        changed = event_record_service.delete(db_session, adjacent.id) is not None
 
     # ---
 
@@ -716,23 +729,26 @@ def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None
 
     try:
         created_or_existing_record = event_record_service.create(db_session, sleep_record)
+        changed |= created_or_existing_record.id == sleep_record.id
         # Always use the returned record's ID (whether newly created or existing)
         detail_for_record = detail.model_copy(update={"record_id": created_or_existing_record.id})
         event_record_service.create_detail(db_session, detail_for_record, detail_type=EventCategory.SLEEP)
+        changed = True
         _save_provider_sleep_score(db_session, user_id, state, created_or_existing_record, start_time)
         # Delete from Redis only after a successful DB write so a transient error
         # keeps the session available for the next periodic finalization attempt.
         delete_sleep_state(user_id, state)
         event_record_service.reclassify_sleep_naps_after_write(db_session, user_id, created_or_existing_record)
     except Exception as e:
+        db_session.rollback()
         logger.error(
             "Error saving sleep record",
             provider=state.provider or "unknown",
             action="sleep_record_save_error",
-            user_id=user_id,
-            event_record_id=sleep_record.id,
-            error=str(e),
+            error_type=type(e).__name__,
+            alert=True,
         )
+    return changed
 
 
 def _save_provider_sleep_score(

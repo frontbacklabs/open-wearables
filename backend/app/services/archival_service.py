@@ -37,6 +37,7 @@ from app.schemas.utils import (
 )
 from app.services.aggregate_backfill_service import aggregate_backfill_service
 from app.services.priority_service import priority_service
+from app.services.sync_status_service import emit_data_changed
 from app.utils.exceptions import InvalidInputError
 from app.utils.structured_logging import get_logger
 
@@ -115,7 +116,14 @@ class ArchivalService:
         if not setting.rollup_enabled:
             rollup_queue.clear_dirty_days()
             return 0
-        return self._roll_up_queued_days(db, self._cutoff(setting), setting.deleted_before, budget_seconds, reconcile)
+        changed: dict[str, set[date]] = defaultdict(set)
+        try:
+            return self._roll_up_queued_days(
+                db, self._cutoff(setting), setting.deleted_before, budget_seconds, reconcile, changed
+            )
+        finally:
+            for user_id, days in changed.items():
+                emit_data_changed(user_id, len(days), source="rollup", operation="roll_up_queued_days")
 
     def run_daily_archival(self, db: DbSession) -> dict:
         """Roll up what is still queued, then apply retention.
@@ -175,7 +183,13 @@ class ArchivalService:
         return date.today() - timedelta(days=setting.delete_after_days) if setting.delete_after_days else None
 
     def _roll_up_queued_days(
-        self, db: DbSession, cutoff: date | None, frozen_before: date | None, budget_seconds: float, reconcile: bool
+        self,
+        db: DbSession,
+        cutoff: date | None,
+        frozen_before: date | None,
+        budget_seconds: float,
+        reconcile: bool,
+        changed: dict[str, set[date]],
     ) -> int:
         """Roll up queued days in batches until the queue is empty or the budget is spent."""
         rolled_up = 0
@@ -190,11 +204,11 @@ class ArchivalService:
             batch = rollup_queue.pop_dirty_days(ROLLUP_BATCH_SIZE)
             if not batch:
                 break
-            rolled_up += self._roll_up_batch(db, batch, cutoff, frozen_before, out_of_time)
+            rolled_up += self._roll_up_batch(db, batch, cutoff, frozen_before, out_of_time, changed)
         logger.info("Rollup finished", rolled_up_days=rolled_up)
         if reconcile and settings.reconcile_enabled:
             # Its own budget after the rollup's, not what the rollup left: neither can starve the other.
-            merged = self._reconcile_queued_days(db, frozen_before, settings.reconcile_seconds_per_run)
+            merged = self._reconcile_queued_days(db, frozen_before, settings.reconcile_seconds_per_run, changed)
             logger.info("Reconcile finished", reconciled_days=merged)
         return rolled_up
 
@@ -205,6 +219,7 @@ class ArchivalService:
         cutoff: date | None,
         frozen_before: date | None,
         out_of_time: Callable[[], bool],
+        changed: dict[str, set[date]],
     ) -> int:
         """A source at a time, a month of its days per commit; the days the run has no time left for go back.
         With reconcile on, the recent days rolled up are queued to be merged across the user's sources.
@@ -232,8 +247,10 @@ class ArchivalService:
                         for chunk in batched(sorted(days), ROLLUP_DAYS_PER_COMMIT):
                             if out_of_time():
                                 break
-                            self.rollup_repo.roll_up(db, source_id, list(chunk), frozen_before)
+                            changed_days = self.rollup_repo.roll_up(db, source_id, chunk, frozen_before)
                             db.commit()
+                            if changed_days:
+                                changed[user_id].update(changed_days)
                             done += len(chunk)
                             done_days.update(chunk)
                     except SoftTimeLimitExceeded:
@@ -258,8 +275,7 @@ class ArchivalService:
             logger.error(
                 "Rollup: skipped the days of a data source",
                 exc_info=exc,
-                data_source_id=str(source_id),
-                days=[day.isoformat() for day in days],
+                day_count=len(days),
             )
         rollup_queue.requeue_dirty_days(left)
         rollup_queue.finish_dirty_days(batch)
@@ -289,7 +305,9 @@ class ArchivalService:
                 return dropped, True
         return dropped, False
 
-    def _reconcile_queued_days(self, db: DbSession, frozen_before: date | None, budget_seconds: float) -> int:
+    def _reconcile_queued_days(
+        self, db: DbSession, frozen_before: date | None, budget_seconds: float, changed: dict[str, set[date]]
+    ) -> int:
         """Merge and store the queued (user, day) pairs, newest days first, a month of a user's days per commit,
         within ``budget_seconds``; what is left stays queued for the next run. Returns the user days merged.
 
@@ -319,8 +337,10 @@ class ArchivalService:
                             left.extend((user_id, day) for day in chunk)
                             continue
                         try:
-                            self.reconcile_repo.reconcile(db, user_id, chunk, ranking)
+                            changed_days = self.reconcile_repo.reconcile(db, user_id, chunk, ranking)
                             db.commit()
+                            if changed_days:
+                                changed[user_id].update(changed_days)
                             merged += len(chunk)
                         except SoftTimeLimitExceeded:
                             raise
@@ -330,8 +350,7 @@ class ArchivalService:
                             logger.error(
                                 "Reconcile failed merging a user's sources, queued for the next run",
                                 exc_info=exc,
-                                user_id=str(user_id),
-                                days=[day.isoformat() for day in chunk],
+                                day_count=len(chunk),
                             )
             except SoftTimeLimitExceeded:
                 # Killed next; merging again what is already committed is harmless.

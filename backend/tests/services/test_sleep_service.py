@@ -1495,12 +1495,46 @@ class TestMergedNightBoundaries:
         handle_sleep_data(
             db, _sleep_request(("M4", "awake", "2026-03-23T07:00:00Z", "2026-03-23T08:30:00Z")), str(user.id)
         )
+        completed = mocker.patch("app.services.outgoing_webhooks.events.on_sync_completed", autospec=True)
         with time_machine.travel(datetime.now(timezone.utc) + timedelta(hours=3), tick=False):
             finalize_stale_sleeps()
 
+        completed.assert_not_called()
         assert load_sleep_states(str(user.id)) == {}
         assert str(user.id) not in get_redis_client().smembers(active_users_key())
         assert len(_sleep_sessions(db, user)) == 1
+
+    def test_finalizing_two_writers_notifies_once_after_both_sessions_are_saved(
+        self, mocker: MockerFixture, db: Session
+    ) -> None:
+        mocker.patch("app.services.sdk.sleep_service.celery_app", autospec=True)
+        session_local = mocker.patch(
+            "app.integrations.celery.tasks.finalize_stale_sleep_task.SessionLocal", autospec=True
+        )
+        session_local.return_value.__enter__.return_value = db
+        user = UserFactory()
+        first = _sleep_request(
+            ("n1", "light", "2026-03-22T22:00:00Z", "2026-03-23T01:00:00Z"),
+            source={"name": "Watch", "bundle_identifier": "com.example.watch"},
+        )
+        second = _sleep_request(
+            ("n2", "light", "2026-03-22T22:10:00Z", "2026-03-23T01:15:00Z"),
+            source={"name": "Ring", "bundle_identifier": "com.example.ring"},
+        )
+        with time_machine.travel(_dt("2026-03-23T01:16:00Z"), tick=False):
+            handle_sleep_data(db, first, str(user.id))
+            handle_sleep_data(db, second, str(user.id))
+        assert len(load_sleep_states(str(user.id))) == 2
+        assert not _sleep_sessions(db, user)
+        completed = mocker.patch("app.services.outgoing_webhooks.events.on_sync_completed", autospec=True)
+        with time_machine.travel(_dt("2026-03-23T11:00:00Z"), tick=False):
+            finalize_stale_sleeps()
+            finalize_stale_sleeps()
+
+        assert len(_sleep_sessions(db, user)) == 2
+        completed.assert_called_once()
+        assert completed.call_args.kwargs["items_processed"] == 2
+        assert completed.call_args.kwargs["user_id"] == user.id
 
     def test_merge_keeps_the_awake_the_stored_night_already_counted(self, mocker: MockerFixture, db: Session) -> None:
         """A split night keeps the awake a single upload would keep."""

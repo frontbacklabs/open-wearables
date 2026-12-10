@@ -454,6 +454,28 @@ def _brings_new_data(event: SyncStatusEvent) -> bool:
     return event.stage == SyncStage.COMPLETED and event.status in (SyncStatus.SUCCESS, SyncStatus.PARTIAL)
 
 
+def emit_data_changed(user_id: str, items_processed: int, *, source: str, operation: str) -> None:
+    """Notify reread consumers after a committed, user-visible write outside a provider sync run."""
+    if items_processed <= 0:
+        return
+    if extension_events.subscribed(extension_events.SYNC_COMPLETED):
+        try:
+            pipe = get_redis_client().pipeline(transaction=False)
+            extension_events.record(pipe, extension_events.SYNC_COMPLETED, user_id)
+            pipe.execute()
+        except Exception as exc:
+            logger.warning("Could not queue an extension data change event", error_type=type(exc).__name__)
+    outgoing.on_sync_completed(
+        user_id=user_id,
+        provider="internal",
+        source=source,
+        run_id=new_run_id(source),
+        status=SyncStatus.SUCCESS,
+        items_processed=items_processed,
+        metadata={"operation": operation},
+    )
+
+
 def emit(event: SyncStatusEvent) -> None:
     """Persist and broadcast a sync status event.
 
