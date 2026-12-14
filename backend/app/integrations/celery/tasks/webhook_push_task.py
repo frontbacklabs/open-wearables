@@ -343,6 +343,8 @@ def _google_retry_countdown(error: ProviderRateLimitError, attempt: int) -> int:
 @shared_task(
     name=CeleryTask.PROCESS_GOOGLE_COALESCED_WEBHOOK,
     bind=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
     max_retries=3,
     default_retry_delay=30,
 )
@@ -351,7 +353,7 @@ def process_google_coalesced_webhook(
 ) -> dict[str, Any]:
     store = GoogleWebhookWindowStore(user_id, data_type)
     try:
-        window = store.take(generation)
+        window = store.take(generation, self.request.id)
     except (RedisError, OSError) as exc:
         raise self.retry(exc=exc)
     if window is None:
@@ -378,12 +380,14 @@ def process_google_coalesced_webhook(
         elif error.retry_after is not None:
             countdown = max(countdown, ceil(error.retry_after))
     try:
+        if isinstance(error, ProviderRateLimitError) and error.retry_after is not None:
+            store.cool_down(error.retry_after)
         next_generation = store.finish(generation, countdown, retry_window)
         if next_generation is not None:
             try:
                 store.schedule(next_generation, countdown, attempt + 1 if retry_window is not None else 0)
             except (OperationalError, RedisError, OSError):
-                store.cancel(next_generation)
+                store.unscheduled(next_generation)
                 raise
             if retry_window is not None:
                 return {"status": "rescheduled", "data_type": data_type}

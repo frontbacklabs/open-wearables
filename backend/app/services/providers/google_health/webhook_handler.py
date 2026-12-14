@@ -257,8 +257,9 @@ class GoogleWebhookHandler(BaseWebhookHandler):
         store = GoogleWebhookWindowStore(user_id, data_type)
         countdown = settings.google_health_webhook_coalesce_seconds
         try:
-            generation = store.merge(window, countdown)
-            if generation is not None:
+            pending = store.merge(window, countdown)
+            if pending is not None:
+                generation, countdown = pending
                 try:
                     store.schedule(generation, countdown)
                 except (OperationalError, RedisError, OSError):

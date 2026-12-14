@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, Mock
 import httpx
 import pytest
 import respx
+from kombu.exceptions import OperationalError
 from pytest_mock import MockerFixture
 from redis import ConnectionError as RedisConnectionError
 from sqlalchemy.orm import Session
@@ -184,6 +185,83 @@ def test_give_up_reports_one_failure_and_leaves_the_cursor_unchanged(
     )
     log.assert_called_once()
     assert log.call_args.args == ("Google webhook notification failed",)
+
+
+def test_lost_claim_is_adopted_by_the_next_notification(
+    setup: tuple[GoogleHealthStrategy, MagicMock, Mock, Mock], respx_mock: respx.MockRouter, mocker: MockerFixture
+) -> None:
+    _, _, schedule, emit = setup
+    route = respx_mock.get(_url()).respond(200, json={})
+    task.process_webhook_push("google_health", _notification(0, 10), "trace")
+    user_id, data_type, generation, _ = schedule.call_args.kwargs["args"]
+    store = webhook_window.GoogleWebhookWindowStore(user_id, data_type)
+    # The worker claims the window and dies before finishing.
+    assert store.take(generation, "task-1") is not None
+    assert store.take(generation, "task-2") is None
+    redelivered = store.take(generation, "task-1")
+    assert redelivered is not None
+    assert redelivered.start == BEGIN
+
+    task.process_webhook_push("google_health", _notification(20, 30), "while-claim-live")
+    assert schedule.call_count == 1
+
+    mocker.patch.object(webhook_window, "_STALE_AFTER", timedelta(seconds=-1))
+    assert store.take(generation, "task-1") is not None
+    task.process_webhook_push("google_health", _notification(40, 50), "after-lease")
+    assert schedule.call_count == 2
+    adopted_args = schedule.call_args.kwargs["args"]
+    assert adopted_args[2] != generation
+    assert task.process_google_coalesced_webhook(*adopted_args)["status"] == "processed"
+    assert route.call_count == 1
+    assert route.calls.last.request.url.params["filter"] == (
+        'blood_glucose.sample_time.physical_time >= "2026-11-12T08:00:00Z" AND '
+        'blood_glucose.sample_time.physical_time < "2026-11-12T08:00:50Z"'
+    )
+    emit.assert_called_once()
+
+
+def test_failed_publish_keeps_the_window_for_the_next_notification(
+    setup: tuple[GoogleHealthStrategy, MagicMock, Mock, Mock], respx_mock: respx.MockRouter, mocker: MockerFixture
+) -> None:
+    _, _, schedule, _ = setup
+    log = mocker.patch.object(task.logger, "error")
+    task.process_webhook_push("google_health", _notification(0, 10), "trace")
+    first_args = schedule.call_args.kwargs["args"]
+    route = respx_mock.get(_url()).respond(429, headers={"Retry-After": "120"})
+    schedule.side_effect = OperationalError("broker down")
+    task.process_google_coalesced_webhook(*first_args)
+    assert schedule.call_count == 2
+    log.assert_any_call(
+        "Could not schedule the pending Google webhook window", exc_info=mocker.ANY, provider="google_health"
+    )
+
+    schedule.side_effect = None
+    task.process_webhook_push("google_health", _notification(20, 30), "after-outage")
+    assert schedule.call_count == 3
+    assert schedule.call_args.kwargs["countdown"] >= 119
+    route.respond(200, json={})
+    assert task.process_google_coalesced_webhook(*schedule.call_args.kwargs["args"])["status"] == "processed"
+    assert route.calls.last.request.url.params["filter"] == (
+        'blood_glucose.sample_time.physical_time >= "2026-11-12T08:00:00Z" AND '
+        'blood_glucose.sample_time.physical_time < "2026-11-12T08:00:30Z"'
+    )
+
+
+def test_final_throttle_cooldown_delays_the_next_notification(
+    setup: tuple[GoogleHealthStrategy, MagicMock, Mock, Mock], respx_mock: respx.MockRouter, mocker: MockerFixture
+) -> None:
+    _, _, schedule, _ = setup
+    mocker.patch.object(settings, "google_health_webhook_max_rate_limit_retries", 0)
+    respx_mock.get(_url()).respond(429, headers={"Retry-After": "300"})
+    task.process_webhook_push("google_health", _notification(), "trace")
+    assert task.process_google_coalesced_webhook(*schedule.call_args.kwargs["args"])["status"] == "error"
+    assert schedule.call_count == 1
+
+    task.process_webhook_push("google_health", _notification(20, 30), "after-give-up")
+    assert schedule.call_count == 2
+    assert 299 <= schedule.call_args.kwargs["countdown"] <= 300
+    task.process_webhook_push("google_health", _notification(20, 30, "distance"), "other-type")
+    assert schedule.call_args.kwargs["countdown"] == 60
 
 
 def test_exponential_backoff_is_capped_without_retry_after() -> None:
