@@ -38,11 +38,7 @@ def _entries(allowlist: str) -> tuple[set[str], set[str]]:
         else:
             # Same normalization as redirect_allowlist._without_query: drop
             # query and fragment, lowercase scheme and netloc.
-            callbacks.add(
-                urlunsplit(
-                    (parts.scheme.lower(), parts.netloc.lower(), parts.path, "", "")
-                )
-            )
+            callbacks.add(urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, "", "")))
     return origins, callbacks
 
 

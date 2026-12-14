@@ -925,7 +925,6 @@ class TestGetSleepSummaries:
 
         assert self._sleep_summary(db, service, user).interruptions_count is None
 
-
     def test_main_sleep_and_nap_share_one_wake_date_total(self, db: Session, service: SummariesService) -> None:
         """A nap and the main sleep ending the same local day aggregate into one
         summary: duration_minutes is main-sleep time asleep only, nap_duration is

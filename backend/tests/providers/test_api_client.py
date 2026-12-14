@@ -5,6 +5,7 @@ as a bad API key), and a failed call keeps the provider's status and body out of
 """
 
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from typing import Any
 from unittest.mock import MagicMock, create_autospec
 from uuid import uuid4
@@ -122,6 +123,27 @@ class TestMakeAuthenticatedRequest:
         assert (exc_info.value.status_code, exc_info.value.upstream_status) == (503, 429)
         assert route.call_count == 4
 
+    def test_unscoped_callers_keep_their_original_backoff(
+        self, mocker: MockerFixture, respx_mock: respx.MockRouter
+    ) -> None:
+        sleep = mocker.patch.object(api_client.time, "sleep")
+        route = respx_mock.get(URL).respond(429, headers={"Retry-After": "120"})
+        with pytest.raises(ProviderRateLimitError):
+            api_client.make_authenticated_request(**_request_args())
+        assert route.call_count == 4
+        assert [call.args[0] for call in sleep.call_args_list] == [15, 30, 60]
+
+    def test_scoped_callers_do_not_sleep_for_a_long_retry_after(
+        self, mocker: MockerFixture, respx_mock: respx.MockRouter
+    ) -> None:
+        sleep = mocker.patch.object(api_client.time, "sleep")
+        route = respx_mock.get(URL).respond(429, headers={"Retry-After": "120"})
+        with api_client.rate_limit_retries(1), pytest.raises(ProviderRateLimitError) as exc_info:
+            api_client.make_authenticated_request(**_request_args())
+        assert exc_info.value.retry_after == 120
+        assert route.call_count == 1
+        sleep.assert_not_called()
+
     def test_no_response(self, respx_mock: respx.MockRouter) -> None:
         respx_mock.get(URL).mock(side_effect=httpx.ConnectTimeout("timed out"))
 
@@ -166,6 +188,21 @@ class TestMakeAuthenticatedRequest:
             api_client.make_authenticated_request(**_request_args())
 
         assert exc_info.value.upstream_status == 503
+
+
+class TestRetryAfter:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [(None, None), ("", None), ("junk", None), ("-5", None), ("0", 0), ("120", 120)],
+    )
+    def test_delta_or_malformed_header(self, value: str | None, expected: float | None) -> None:
+        assert api_client._parse_retry_after(value) == expected
+
+    def test_http_date(self, mocker: MockerFixture) -> None:
+        now = datetime(2026, 11, 12, tzinfo=timezone.utc)
+        mocker.patch.object(api_client, "datetime").now.return_value = now
+        assert api_client._parse_retry_after(format_datetime(now + timedelta(seconds=120), usegmt=True)) == 120
+        assert api_client._parse_retry_after(format_datetime(now - timedelta(seconds=120), usegmt=True)) == 0
 
 
 @pytest.mark.usefixtures("valid_token")

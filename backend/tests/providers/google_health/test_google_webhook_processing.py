@@ -4,6 +4,9 @@ from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
+from pytest_mock import MockerFixture
+from redis import ConnectionError as RedisConnectionError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -14,6 +17,13 @@ from app.services.providers.google_health.helpers import physical_interval
 from app.services.providers.google_health.webhook_handler import GoogleWebhookHandler
 
 USER_ID = "xY2kLm9PvQrStUvWzAbC3dEf4gH5"
+
+
+@pytest.fixture(autouse=True)
+def unavailable_coalescing_redis(mocker: MockerFixture) -> None:
+    mocker.patch(
+        "app.services.providers.google_health.webhook_window.get_redis_client", side_effect=RedisConnectionError
+    )
 
 
 def _notification(health_user_id: str, data_type: str = "exercise") -> dict[str, Any]:

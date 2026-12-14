@@ -1,10 +1,16 @@
 """Simple API client for making authenticated requests to provider APIs."""
 
+import math
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
+from redis import RedisError
 
 from app.config import settings
 from app.database import DbSession
@@ -26,6 +32,33 @@ logger = get_logger(__name__)
 # Rate limiting configuration (Garmin: 100 req / 60s window)
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 15.0  # Base delay for exponential backoff (seconds): 15s, 30s, 60s
+_rate_limit_retries: ContextVar[int | None] = ContextVar("provider_rate_limit_retries", default=None)
+
+
+@contextmanager
+def rate_limit_retries(max_retries: int) -> Generator[None]:
+    token = _rate_limit_retries.set(max_retries)
+    try:
+        yield
+    finally:
+        _rate_limit_retries.reset(token)
+
+
+def _parse_retry_after(header_value: str | None) -> float | None:
+    if not header_value:
+        return None
+    value = header_value.strip()
+    if value.isascii() and value.isdecimal():
+        delay = float(value)
+        return delay if math.isfinite(delay) else None
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (ValueError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+
 
 # Tokens are refreshed this long before they expire.
 TOKEN_REFRESH_BUFFER = timedelta(minutes=5)
@@ -43,6 +76,16 @@ DEAD_GRANT_AFTER = timedelta(days=1)
 
 # Session.info key of the grants this session has already seen succeed.
 _AUTH_OK_KEY = "provider_auth_ok"
+_allow_missing_auth_tracking: ContextVar[bool] = ContextVar("allow_missing_provider_auth_tracking", default=False)
+
+
+@contextmanager
+def allow_missing_auth_tracking() -> Generator[None]:
+    token = _allow_missing_auth_tracking.set(True)
+    try:
+        yield
+    finally:
+        _allow_missing_auth_tracking.reset(token)
 
 
 def _token_cache(db: DbSession) -> dict[tuple[str, str], tuple[str, datetime | None, float]]:
@@ -155,7 +198,11 @@ def _failing_since_key(provider_name: str, user_id: str) -> str:
 def _note_auth_success(db: DbSession, user_id: str, provider_name: str) -> None:
     seen = db.info.setdefault(_AUTH_OK_KEY, set())
     if (user_id, provider_name) not in seen:
-        get_redis_client().delete(_failing_since_key(provider_name, user_id))
+        try:
+            get_redis_client().delete(_failing_since_key(provider_name, user_id))
+        except (RedisError, OSError):
+            if not _allow_missing_auth_tracking.get():
+                raise
         seen.add((user_id, provider_name))
 
 
@@ -295,6 +342,8 @@ def make_authenticated_request(
     # Make request with retry logic for rate limiting
     url = f"{api_base_url}{endpoint}"
     token_reloaded = False
+    retry_override = _rate_limit_retries.get()
+    rate_limit_budget = MAX_RETRIES if retry_override is None else retry_override
 
     for attempt in range(MAX_RETRIES + 1):
         try:
@@ -311,18 +360,26 @@ def make_authenticated_request(
 
             # Handle 429 rate limiting with retry
             if response.status_code == 429:
-                if attempt < MAX_RETRIES:
-                    backoff_delay = RETRY_BASE_DELAY * (2**attempt)  # 1s, 2s, 4s
+                retry_after = (
+                    _parse_retry_after(response.headers.get("Retry-After")) if retry_override is not None else None
+                )
+                if attempt < rate_limit_budget and (retry_after is None or retry_after <= RETRY_BASE_DELAY):
+                    backoff_delay = (
+                        retry_after if retry_after is not None else RETRY_BASE_DELAY * (2**attempt)  # 15s, 30s, 60s
+                    )
                     logger.warning(
                         "Rate limited (429), retrying",
                         provider_name=provider_name,
                         attempt=attempt + 1,
-                        max_retries=MAX_RETRIES,
+                        max_retries=rate_limit_budget,
                         backoff_delay=backoff_delay,
                     )
                     time.sleep(backoff_delay)
                     continue
-                # Max retries exceeded
+                if retry_override is not None:
+                    raise provider_error_from_response(
+                        provider_name, response.status_code, response.text, retry_after=retry_after
+                    )
                 logger.error(
                     "Rate limited (429), max retries exceeded",
                     provider_name=provider_name,
@@ -371,19 +428,6 @@ def make_authenticated_request(
             return result
 
         except httpx.HTTPStatusError as e:
-            # Handle 429 from raise_for_status (shouldn't happen due to early check, but just in case)
-            if e.response.status_code == 429 and attempt < MAX_RETRIES:
-                backoff_delay = RETRY_BASE_DELAY * (2**attempt)
-                logger.warning(
-                    "Rate limited (429), retrying",
-                    provider_name=provider_name,
-                    attempt=attempt + 1,
-                    max_retries=MAX_RETRIES,
-                    backoff_delay=backoff_delay,
-                )
-                time.sleep(backoff_delay)
-                continue
-
             if e.response.status_code == 401 and not token_reloaded and attempt < MAX_RETRIES:
                 token_reloaded = True
                 if new_token := _reload_token_after_401(

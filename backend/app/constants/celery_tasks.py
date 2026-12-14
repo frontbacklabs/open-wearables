@@ -39,6 +39,7 @@ class CeleryTask(StrEnum):
     SYNC_VENDOR_DATA = f"{_PREFIX}.sync_vendor_data_task.sync_vendor_data"
     SEND_TELEMETRY_PING = f"{_PREFIX}.telemetry_task.send_telemetry_ping"
     PROCESS_WEBHOOK_PUSH = f"{_PREFIX}.webhook_push_task.process_webhook_push"
+    PROCESS_GOOGLE_COALESCED_WEBHOOK = f"{_PREFIX}.webhook_push_task.process_google_coalesced_webhook"
     WITHINGS_SYNC_USER_SUBSCRIPTIONS = f"{_PREFIX}.withings.notify_sync_task.sync_user_subscriptions"
 
 

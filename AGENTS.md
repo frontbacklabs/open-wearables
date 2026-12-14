@@ -448,3 +448,10 @@ fork divergence.
     a recompute that leaves served values unchanged should not notify. An ingest completion
     can precede these writes, leaving Ren's webhook-triggered read stale without these
     follow-up events. Candidate for upstreaming.
+30. **Google Health webhook coalescing.** Keep `GoogleWebhookHandler._queue_window`
+    and `GoogleWebhookWindowStore` in `backend/app/services/providers/google_health/`,
+    and `process_google_coalesced_webhook` in `webhook_push_task.py`. They collapse
+    bursts into one fetch and sync status per user and data type, and reschedule 429s
+    using the `Retry-After` carried by `api_client`, without sleeping in the worker.
+    Upstream's per-notification fetch exhausts the quota for frequent data such as CGM
+    readings. Candidate for upstreaming.
