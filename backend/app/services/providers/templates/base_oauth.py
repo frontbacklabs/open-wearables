@@ -157,17 +157,22 @@ class BaseOAuthTemplate(ABC):
         """
         connection = self.connection_repo.get_by_user_and_provider(db, user_id, self.provider_name)
         spent_at = connection.updated_at if connection else None
+        # The grant belongs to the account the connection is linked to now: a concurrent
+        # re-authorization may move the connection to another account before this refresh returns.
+        provider_user_id = connection.provider_user_id if connection else None
         requested_at = datetime.now(timezone.utc)
         try:
             token_response = self._request_refresh(user_id, refresh_token)
         except ProviderAuthRejectedError as e:
-            if healed := self._adopt_linked_grant(db, user_id, connection, refresh_token, spent_at):
+            if healed := self._adopt_linked_grant(db, user_id, connection, provider_user_id, refresh_token, spent_at):
                 return healed
             if revoke_on_failure:
                 self.revoke_connection(db, user_id, reason="refresh_failed")
             raise ReauthRequiredError(self.provider_name, user_id, "Refresh token rejected") from e
 
-        self._store_refreshed_grant(db, user_id, connection, token_response, refresh_token, requested_at)
+        self._store_refreshed_grant(
+            db, user_id, connection, provider_user_id, token_response, refresh_token, requested_at
+        )
         logger.info(
             "OAuth token refreshed successfully",
             provider=self.provider_name,
@@ -218,6 +223,7 @@ class BaseOAuthTemplate(ABC):
         db: DbSession,
         user_id: str,
         connection: UserConnection | None,
+        provider_user_id: str | None,
         token_response: OAuthTokenResponse,
         spent_refresh_token: str,
         requested_at: datetime,
@@ -230,11 +236,11 @@ class BaseOAuthTemplate(ABC):
         self.connection_repo.update_tokens(
             db, connection, token_response.access_token, refresh_token, token_response.expires_in
         )
-        if connection.provider_user_id:
+        if provider_user_id:
             self._share_grant_with_linked(
                 db,
                 user_id,
-                connection.provider_user_id,
+                provider_user_id,
                 token_response.access_token,
                 refresh_token,
                 token_response.expires_in,
@@ -284,6 +290,7 @@ class BaseOAuthTemplate(ABC):
         db: DbSession,
         user_id: str,
         connection: UserConnection | None,
+        provider_user_id: str | None,
         spent_refresh_token: str,
         spent_at: datetime | None,
     ) -> OAuthTokenResponse | None:
@@ -296,11 +303,11 @@ class BaseOAuthTemplate(ABC):
         linked connection holds a newer grant. Takes no linked profile's refresh lock while the
         caller holds this one's, so two linked refreshes can't deadlock.
         """
-        if not self.shares_grant_across_linked_connections or not connection or not connection.provider_user_id:
+        if not self.shares_grant_across_linked_connections or not connection or not provider_user_id:
             return None
         for retried in (False, True):
             grant = self.connection_repo.get_newest_linked_grant(
-                db, self.provider_name, connection.provider_user_id, spent_refresh_token, spent_at
+                db, self.provider_name, provider_user_id, spent_refresh_token, spent_at
             )
             if grant is None:
                 return None
@@ -331,7 +338,9 @@ class BaseOAuthTemplate(ABC):
                 # A linked profile may have rotated this grant meanwhile: look once more for its newer one.
                 spent_refresh_token, spent_at = refresh_token, written_at
                 continue
-            self._store_refreshed_grant(db, user_id, connection, token_response, refresh_token, requested_at)
+            self._store_refreshed_grant(
+                db, user_id, connection, provider_user_id, token_response, refresh_token, requested_at
+            )
             logger.info(
                 "Adopted linked connection's grant",
                 provider=self.provider_name,

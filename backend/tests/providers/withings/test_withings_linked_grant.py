@@ -11,6 +11,7 @@ import httpx
 import pytest
 import respx
 from pytest_mock import MockerFixture
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.integrations.celery.tasks.sync_vendor_data_task import sync_vendor_data
@@ -140,6 +141,36 @@ def test_switching_to_another_withings_account_unlinks_the_profile(db: Session, 
     assert get_valid_token(db, a.user_id, "withings", oauth.connection_repo, oauth) == "x2-at"
     db.refresh(old_sibling)
     assert (old_sibling.access_token, old_sibling.refresh_token) == ("a-at", "a-rt")
+
+
+def test_a_refresh_racing_an_account_switch_shares_only_with_the_old_account(
+    db: Session, respx_mock: respx.MockRouter
+) -> None:
+    a = _linked(access_token="a-at", refresh_token="a-rt", token_expires_at=_ago(minutes=1))
+    old_sibling = _linked(access_token="a-at", refresh_token="a-rt", updated_at=_ago(hours=3))
+    new_account = UserConnectionFactory(
+        provider="withings",
+        provider_user_id="7777",
+        access_token="x-at",
+        refresh_token="x-rt",
+        updated_at=_ago(hours=3),
+    )
+
+    def switch_account_mid_refresh(request: httpx.Request) -> httpx.Response:
+        # A's profile re-authorizes with account 7777 while its refresh is in flight.
+        db.execute(update(UserConnection).where(UserConnection.id == a.id).values(provider_user_id="7777"))
+        db.commit()
+        return httpx.Response(200, json=_token_body("new-at", "new-rt"))
+
+    respx_mock.post(TOKEN_URL).mock(side_effect=switch_account_mid_refresh)
+    oauth = _oauth()
+
+    get_valid_token(db, a.user_id, "withings", oauth.connection_repo, oauth)
+
+    db.refresh(old_sibling)
+    db.refresh(new_account)
+    assert (old_sibling.access_token, old_sibling.refresh_token) == ("new-at", "new-rt")
+    assert (new_account.access_token, new_account.refresh_token) == ("x-at", "x-rt")
 
 
 def test_a_refresh_writes_the_rotated_grant_to_linked_profiles(db: Session, respx_mock: respx.MockRouter) -> None:
