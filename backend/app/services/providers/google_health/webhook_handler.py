@@ -20,7 +20,7 @@ passes ``verify_signature`` and ``dispatch`` returns 200; an unauthenticated one
 ``verify_signature`` and the router returns 401.
 
 Fast ack: ``dispatch()`` enqueues a Celery task and returns immediately;
-``process_payload()`` does the REST fetch + DB write.
+``process_payload()`` buffers notifications for a coalesced REST fetch and DB write.
 
 See: https://developers.google.com/health/notifications
 """
@@ -32,17 +32,22 @@ from uuid import uuid4
 
 from celery import current_app as celery_app
 from fastapi import Request
+from kombu.exceptions import OperationalError
 from pydantic import ValidationError
+from redis import RedisError
 
 from app.config import settings
 from app.constants.celery_tasks import CeleryQueue, CeleryTask
 from app.database import DbSession
+from app.models import UserConnection
 from app.repositories import UserConnectionRepository
 from app.schemas.providers.google import GoogleWebhookNotification
+from app.services.providers.api_client import allow_missing_auth_tracking
 from app.services.providers.google_health.data_247 import (
     GoogleHealth247Data,
     UnsupportedGranularityError,
 )
+from app.services.providers.google_health.webhook_window import GoogleWebhookWindow, GoogleWebhookWindowStore
 from app.services.providers.google_health.workouts import GoogleHealthApiWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
@@ -184,7 +189,7 @@ class GoogleWebhookHandler(BaseWebhookHandler):
         return {"status": "processed", "notifications": len(items), "records_saved": records, "results": results}
 
     def _process_one(self, db: DbSession, item: Any, trace_id: str) -> dict[str, Any]:
-        """Resolve the user, fetch the changed data over its intervals, and persist it."""
+        """Resolve the user and buffer the changed interval, or fetch it inline without Redis."""
         try:
             notification = GoogleWebhookNotification.model_validate(item)
         except (ValidationError, TypeError) as exc:
@@ -222,8 +227,8 @@ class GoogleWebhookHandler(BaseWebhookHandler):
 
         user_id: str = connection.user_id
 
-        window = self._window(data.intervals)
-        if window is None:
+        interval = self._window(data.intervals)
+        if interval is None:
             logger.warning(
                 "Google notification carried no usable interval; skipping",
                 provider="google_health",
@@ -233,49 +238,88 @@ class GoogleWebhookHandler(BaseWebhookHandler):
             )
             return {"status": "ignored", "reason": "no_interval", "user_id": str(user_id)}
 
-        start, end = window
+        start, end = interval
+        window = GoogleWebhookWindow(start=start, end=end, provider_user_id=data.health_user_id, trace_id=trace_id)
+        pending = self._queue_window(user_id, data.data_type, window)
+        if pending is None:
+            return {"status": "coalesced", "data_type": data.data_type}
+
+        try:
+            with allow_missing_auth_tracking():
+                return self._fetch_window(db, connection, data.data_type, pending)
+        except Exception as exc:
+            # Roll back even when is_active is still true: a failed SQL statement can abort the transaction.
+            db.rollback()
+            return self.failed_fetch(user_id, data.data_type, pending.trace_id, exc)
+
+    @staticmethod
+    def _queue_window(user_id: str, data_type: str, window: GoogleWebhookWindow) -> GoogleWebhookWindow | None:
+        store = GoogleWebhookWindowStore(user_id, data_type)
+        countdown = settings.google_health_webhook_coalesce_seconds
+        try:
+            pending = store.merge(window, countdown)
+            if pending is not None:
+                generation, countdown = pending
+                try:
+                    store.schedule(generation, countdown)
+                except (OperationalError, RedisError, OSError):
+                    logger.warning("Google webhook scheduling failed; recovering the pending window")
+                    return store.cancel(generation)
+        except (RedisError, OSError):
+            logger.warning("Google webhook coalescing unavailable; fetching inline")
+            return window
+        return None
+
+    def execute_coalesced_window(
+        self, db: DbSession, user_id: str, data_type: str, window: GoogleWebhookWindow
+    ) -> dict[str, Any]:
+        connection = self.connection_repo.get_by_provider_user_id(db, "google_health", window.provider_user_id)
+        if connection is None or connection.user_id != user_id:
+            return {"status": "skipped", "reason": "connection_changed", "user_id": user_id, "data_type": data_type}
+        return self._fetch_window(db, connection, data_type, window)
+
+    def _fetch_window(
+        self, db: DbSession, connection: UserConnection, data_type: str, window: GoogleWebhookWindow
+    ) -> dict[str, Any]:
+        user_id = connection.user_id
         # Bound the cursor to the fetch's start, not its end: data that lands
         # at the provider mid-fetch isn't in the response, so stamping wall-clock
         # now would claim coverage the fetch never read. Without pull lookback
         # the next live pull would then start past that data and miss it.
         fetch_started_at = datetime.now(timezone.utc)
-        try:
-            count = self._fetch_and_save(db, user_id, data.data_type, start, end)
-            # Stamp only after the fetch lands: last_synced_at is the pull-sync
-            # cursor, so a failed fetch must not advance it past data we never
-            # ingested. The GREATEST update keeps a newer concurrent stamp.
-            self.connection_repo.advance_last_synced_at(db, connection, fetch_started_at)
-            db.commit()
-        except Exception as e:
-            # The user is resolved, so attribute the failure to them (process_payload's catch-all can't).
-            # Roll back unconditionally: a failed query can leave the transaction
-            # aborted while is_active stays true, and earlier items already committed.
-            db.rollback()
-            logger.error(
-                "Google webhook notification failed",
-                exc_info=e,
-                provider="google_health",
-                trace_id=trace_id,
-                user_id=str(user_id),
-            )
-            return {"status": "error", "error": str(e), "data_type": data.data_type, "user_id": str(user_id)}
+        count = self._fetch_and_save(db, user_id, data_type, window.start, window.end)
+        # GREATEST keeps a newer stamp from another sync.
+        self.connection_repo.advance_last_synced_at(db, connection, fetch_started_at)
+        db.commit()
 
         logger.info(
             "Google webhook notification processed",
             provider="google_health",
             action="google_webhook_complete",
-            trace_id=trace_id,
+            trace_id=window.trace_id,
             user_id=str(user_id),
-            provider_user_id=data.health_user_id,
-            data_type=data.data_type,
+            provider_user_id=window.provider_user_id,
+            data_type=data_type,
             records_saved=int(count),
+            coalesced=window.count,
         )
         return {
             "status": "processed",
-            "data_type": data.data_type,
+            "data_type": data_type,
             "records_saved": int(count),
             "user_id": str(user_id),
         }
+
+    @staticmethod
+    def failed_fetch(user_id: str, data_type: str, trace_id: str, exc: Exception) -> dict[str, Any]:
+        logger.error(
+            "Google webhook notification failed",
+            exc_info=exc,
+            provider="google_health",
+            trace_id=trace_id,
+            user_id=user_id,
+        )
+        return {"status": "error", "error": str(exc), "data_type": data_type, "user_id": user_id}
 
     # ------------------------------------------------------------------
     # Routing

@@ -7,16 +7,24 @@ this task is a thin async wrapper providing acks_late and retry guarantees.
 Queue and retry policy are configured per-provider at the call site (send_task with queue= kwarg).
 """
 
+from math import ceil
+from random import randint
 from typing import Any
 
 from celery import Task, shared_task
+from kombu.exceptions import OperationalError
 from psycopg.errors import ForeignKeyViolation
+from redis import RedisError
 
+from app.config import settings
 from app.constants.celery_tasks import CeleryTask
 from app.database import SessionLocal
 from app.schemas.sync_status import SyncStatus
 from app.services import sync_status_service
+from app.services.providers.api_client import rate_limit_retries
 from app.services.providers.factory import ProviderFactory
+from app.services.providers.google_health.webhook_handler import GoogleWebhookHandler
+from app.services.providers.google_health.webhook_window import GoogleWebhookWindowStore
 from app.services.providers.sync_247_result import error_code_of
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.utils.exceptions import (
@@ -24,6 +32,7 @@ from app.utils.exceptions import (
     REAUTH_REQUIRED,
     AppError,
     ProviderError,
+    ProviderRateLimitError,
     ReauthRequiredError,
     describe_integrity_error,
     integrity_violation,
@@ -107,8 +116,8 @@ def _emit_webhook_sync_status(provider_name: str, result: Any) -> None:
     are skipped entirely — there is no user to attribute the run to.
 
     Providers that batch several notifications into one payload (Google Health)
-    return per-item ``results``; each carries its own ``user_id``, so every item
-    becomes its own run — a batch can span users.
+    return per-item ``results``; buffered items are reported by the coalesced
+    fetch instead, and other items may belong to different users.
     """
     try:
         if provider_name not in _SYNC_LOG_PROVIDERS or not isinstance(result, dict):
@@ -125,6 +134,8 @@ def _emit_webhook_sync_status(provider_name: str, result: Any) -> None:
         user_id = str(raw_user_id)
 
         status_str = str(result.get("status") or "").lower()
+        if status_str == "coalesced":
+            return
         count = _extract_item_count(result)
         descriptor = result.get("data_type") or result.get("event_type") or ""
 
@@ -319,3 +330,71 @@ def process_webhook_push(
         if self.request.retries >= self.max_retries:
             _emit_final_failure(provider_name, handler, provider_user_id, exc)
         raise self.retry(exc=exc)
+
+
+def _google_retry_countdown(error: ProviderRateLimitError, attempt: int) -> int:
+    if error.retry_after is not None:
+        return ceil(error.retry_after)
+    cap = settings.google_health_webhook_max_backoff_seconds
+    upper = min(cap, max(1, settings.google_health_webhook_coalesce_seconds) * 2 ** min(attempt, cap.bit_length()))
+    return randint(ceil(upper / 2), upper)
+
+
+@shared_task(
+    name=CeleryTask.PROCESS_GOOGLE_COALESCED_WEBHOOK,
+    bind=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
+    max_retries=3,
+    default_retry_delay=30,
+)
+def process_google_coalesced_webhook(
+    self: Task, user_id: str, data_type: str, generation: str, attempt: int = 0
+) -> dict[str, Any]:
+    store = GoogleWebhookWindowStore(user_id, data_type)
+    try:
+        window = store.take(generation, self.request.id)
+    except (RedisError, OSError) as exc:
+        raise self.retry(exc=exc)
+    if window is None:
+        return {"status": "skipped", "reason": "empty_window"}
+
+    error: Exception | None = None
+    result: dict[str, Any] = {}
+    try:
+        strategy = ProviderFactory().get_provider("google_health")
+        handler = strategy.webhooks
+        if not isinstance(handler, GoogleWebhookHandler):
+            raise ValueError("Google Health webhook handler not configured")
+        with SessionLocal() as db, rate_limit_retries(0):
+            result = handler.execute_coalesced_window(db, user_id, data_type, window)
+    except Exception as exc:
+        error = exc
+
+    retry_window = None
+    countdown = settings.google_health_webhook_coalesce_seconds
+    if isinstance(error, ProviderRateLimitError):
+        if attempt < settings.google_health_webhook_max_rate_limit_retries:
+            retry_window = window
+            countdown = _google_retry_countdown(error, attempt)
+        elif error.retry_after is not None:
+            countdown = max(countdown, ceil(error.retry_after))
+    try:
+        if isinstance(error, ProviderRateLimitError) and error.retry_after is not None:
+            store.cool_down(error.retry_after)
+        next_generation = store.finish(generation, countdown, retry_window)
+        if next_generation is not None:
+            try:
+                store.schedule(next_generation, countdown, attempt + 1 if retry_window is not None else 0)
+            except (OperationalError, RedisError, OSError):
+                store.unscheduled(next_generation)
+                raise
+            if retry_window is not None:
+                return {"status": "rescheduled", "data_type": data_type}
+    except (OperationalError, RedisError, OSError) as exc:
+        logger.error("Could not schedule the pending Google webhook window", exc_info=exc, provider="google_health")
+
+    if error is not None:
+        result = GoogleWebhookHandler.failed_fetch(user_id, data_type, window.trace_id, error)
+    _emit_webhook_sync_status("google_health", result)
+    return result

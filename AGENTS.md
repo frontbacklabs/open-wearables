@@ -461,3 +461,13 @@ fork divergence.
     again. Taking upstream's versions brings back the dead linked profile that fails every hourly
     pull and the per-run refresh storm that trips Withings' 601 rate limit (FRO-6458). Candidate for
     upstreaming.
+31. **Google Health webhook coalescing.** Keep `GoogleWebhookHandler._queue_window`
+    and `GoogleWebhookWindowStore` in `backend/app/services/providers/google_health/`,
+    and `process_google_coalesced_webhook` in `webhook_push_task.py`. They collapse
+    bursts into one fetch and sync status per user and data type, and reschedule 429s
+    using the `Retry-After` carried by `api_client`, without sleeping in the worker.
+    A claim keeps its window as `inflight` until `finish`, and a window whose task was
+    lost (dead worker, failed publish) goes stale after `_STALE_AFTER`, so the next
+    notification adopts it; the cooldown key holds Google's `Retry-After` past the last retry.
+    Upstream's per-notification fetch exhausts the quota for frequent data such as CGM
+    readings. Candidate for upstreaming.
