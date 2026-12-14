@@ -1,5 +1,7 @@
 """Handle Withings OAuth token RPC envelopes and provider user identity."""
 
+from datetime import datetime
+
 import httpx
 from celery import current_app as celery_app
 
@@ -130,6 +132,8 @@ class WithingsOAuth(BaseOAuthTemplate):
         token_response: OAuthTokenResponse,
         user_info: dict[str, str | None],
         oauth_state: OAuthState,
+        *,
+        exchange_started_at: datetime | None = None,
     ) -> None:
         """Persist the connection, then subscribe this user to notifications.
 
@@ -137,7 +141,9 @@ class WithingsOAuth(BaseOAuthTemplate):
         it is enqueued rather than awaited because it is a list plus one call per
         appli, which the OAuth callback cannot wait on.
         """
-        super()._save_connection(db, user_id, token_response, user_info, oauth_state)
+        super()._save_connection(
+            db, user_id, token_response, user_info, oauth_state, exchange_started_at=exchange_started_at
+        )
         # Withings defaults to pull, so an unset override means no subscriptions.
         if ProviderSettingsRepository().get_live_sync_mode(db, self.provider_name) != LiveSyncMode.WEBHOOK:
             return

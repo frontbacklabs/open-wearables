@@ -94,6 +94,26 @@ def test_authorizing_the_account_from_another_profile_gives_linked_profiles_the_
     assert other_account.access_token == "o-at"
 
 
+def test_a_callback_does_not_overwrite_a_grant_issued_after_its_exchange_started(db: Session) -> None:
+    exchange_started_at = _ago(seconds=5)
+    a = _linked(access_token="a-at", refresh_token="a-rt", updated_at=_ago(hours=3))
+    # B's newer authorization was saved while A's exchange was still in flight.
+    b = _linked(access_token="b-at", refresh_token="b-rt", updated_at=_ago(seconds=1))
+    token = OAuthTokenResponse(access_token="old-at", token_type="Bearer", refresh_token="old-rt", expires_in=10800)
+
+    _oauth()._save_connection(
+        db,
+        a.user_id,
+        token,
+        {"user_id": WITHINGS_USER_ID, "username": None},
+        OAuthState(user_id=a.user_id, provider="withings"),
+        exchange_started_at=exchange_started_at,
+    )
+
+    db.refresh(b)
+    assert (b.access_token, b.refresh_token) == ("b-at", "b-rt")
+
+
 def test_switching_to_another_withings_account_unlinks_the_profile(db: Session, respx_mock: respx.MockRouter) -> None:
     a = _linked(access_token="a-at", refresh_token="a-rt", updated_at=_ago(hours=3))
     old_sibling = _linked(access_token="a-at", refresh_token="a-rt", updated_at=_ago(hours=3))

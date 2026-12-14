@@ -129,11 +129,14 @@ class BaseOAuthTemplate(ABC):
             )
             raise InvalidInputError("Provider mismatch in state")
 
+        exchange_started_at = datetime.now(timezone.utc)
         token_response = self._exchange_token(code, code_verifier)
 
         user_info = self._get_provider_user_info(token_response, str(oauth_state.user_id))
 
-        self._save_connection(db, oauth_state.user_id, token_response, user_info, oauth_state)
+        self._save_connection(
+            db, oauth_state.user_id, token_response, user_info, oauth_state, exchange_started_at=exchange_started_at
+        )
 
         logger.info(
             "OAuth callback handled successfully",
@@ -534,8 +537,14 @@ class BaseOAuthTemplate(ABC):
         token_response: OAuthTokenResponse,
         user_info: dict[str, str | None],
         oauth_state: OAuthState,
+        *,
+        exchange_started_at: datetime | None = None,
     ) -> None:
-        """Saves or updates the user connection."""
+        """Saves or updates the user connection.
+
+        ``exchange_started_at`` is when the code exchange was sent: a linked connection written
+        after it holds a grant at least as new as this one, so it is not overwritten.
+        """
         provider_user_id = user_info.get("user_id")
         provider_username = user_info.get("username")
 
@@ -549,7 +558,7 @@ class BaseOAuthTemplate(ABC):
             self.provider_name,
         )
 
-        authorized_at = datetime.now(timezone.utc)
+        authorized_at = exchange_started_at or datetime.now(timezone.utc)
         if existing_connection:
             was_inactive = existing_connection.status != ConnectionStatus.ACTIVE
             if (
