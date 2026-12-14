@@ -1,5 +1,7 @@
 """Handle Withings OAuth token RPC envelopes and provider user identity."""
 
+from datetime import datetime
+
 import httpx
 from celery import current_app as celery_app
 
@@ -18,7 +20,7 @@ from app.schemas.model_crud.credentials import (
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.withings.handlers.errors import withings_token_error
 from app.services.providers.withings.webhook_service import WithingsWebhookService
-from app.utils.exceptions import ProviderAuthRejectedError, ProviderError, ReauthRequiredError
+from app.utils.exceptions import ProviderError
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -29,6 +31,9 @@ class WithingsOAuth(BaseOAuthTemplate):
 
     use_pkce: bool = False
     auth_method: AuthenticationMethod = AuthenticationMethod.BODY
+    # Withings keeps only the newest grant per (app, Withings account) and rotates the refresh
+    # token on every refresh.
+    shares_grant_across_linked_connections: bool = True
 
     @property
     def endpoints(self) -> ProviderEndpoints:
@@ -59,9 +64,7 @@ class WithingsOAuth(BaseOAuthTemplate):
         }
         return self._request_token(payload, task="exchange_token")
 
-    def refresh_access_token(
-        self, db: DbSession, user_id: str, refresh_token: str, *, revoke_on_failure: bool = True
-    ) -> OAuthTokenResponse:
+    def _request_refresh(self, user_id: str, refresh_token: str) -> OAuthTokenResponse:
         payload = {
             "action": "requesttoken",
             "grant_type": "refresh_token",
@@ -69,31 +72,7 @@ class WithingsOAuth(BaseOAuthTemplate):
             "client_secret": self.credentials.client_secret,
             "refresh_token": refresh_token,
         }
-        try:
-            token_response = self._request_token(payload, task="refresh_access_token")
-        except ProviderAuthRejectedError as e:
-            if not revoke_on_failure:
-                raise
-            self.revoke_connection(db, user_id, reason="refresh_failed")
-            raise ReauthRequiredError(self.provider_name, user_id, "Refresh token rejected") from e
-
-        connection = self.connection_repo.get_by_user_and_provider(db, user_id, self.provider_name)
-        if connection:
-            # Withings rotates the refresh token on refresh; keep the old one if omitted.
-            self.connection_repo.update_tokens(
-                db,
-                connection,
-                token_response.access_token,
-                token_response.refresh_token or refresh_token,
-                token_response.expires_in,
-            )
-        logger.info(
-            "Withings token refreshed",
-            provider=self.provider_name,
-            task="refresh_access_token",
-            user_id=str(user_id),
-        )
-        return token_response
+        return self._request_token(payload, task="refresh_access_token")
 
     def _request_token(self, payload: dict[str, str], *, task: str) -> OAuthTokenResponse:
         """POST a token request and unwrap the Withings ``{status, body}`` envelope."""
@@ -153,6 +132,8 @@ class WithingsOAuth(BaseOAuthTemplate):
         token_response: OAuthTokenResponse,
         user_info: dict[str, str | None],
         oauth_state: OAuthState,
+        *,
+        exchange_started_at: datetime | None = None,
     ) -> None:
         """Persist the connection, then subscribe this user to notifications.
 
@@ -160,7 +141,9 @@ class WithingsOAuth(BaseOAuthTemplate):
         it is enqueued rather than awaited because it is a list plus one call per
         appli, which the OAuth callback cannot wait on.
         """
-        super()._save_connection(db, user_id, token_response, user_info, oauth_state)
+        super()._save_connection(
+            db, user_id, token_response, user_info, oauth_state, exchange_started_at=exchange_started_at
+        )
         # Withings defaults to pull, so an unset override means no subscriptions.
         if ProviderSettingsRepository().get_live_sync_mode(db, self.provider_name) != LiveSyncMode.WEBHOOK:
             return
