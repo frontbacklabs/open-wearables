@@ -347,6 +347,7 @@ class TestEventRecordRepository:
         assert legacy.external_id == "0"
         assert db.query(EventRecord).filter(EventRecord.category == "workout").count() == 2
 
+
     def test_bulk_create_matches_sleep_on_external_id(self, db: Session, event_repo: EventRecordRepository) -> None:
         """A Garmin night re-pushed with moved times refreshes the stored one; a workout id never matches it."""
         user = UserFactory()

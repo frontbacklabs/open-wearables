@@ -61,7 +61,9 @@ class TestCreateMultipart:
         assert response.status_code == 404
         mock_s3.create_multipart_upload.assert_not_called()
 
-    def test_create_unknown_string_user_id(self, client: TestClient, db: Session, mock_s3: MagicMock) -> None:
+    def test_create_unknown_string_user_id(
+        self, client: TestClient, db: Session, mock_s3: MagicMock
+    ) -> None:
         headers = api_key_headers(ApiKeyFactory().plain_key)
         response = client.post(
             BASE.format(user_id="not-a-uuid") + "/create",
@@ -241,7 +243,9 @@ class TestUserIdPath:
         assert response.status_code == 403
         assert mock_s3.method_calls == []
 
-    def test_user_ids_are_case_sensitive(self, client: TestClient, db: Session, mock_s3: MagicMock) -> None:
+    def test_user_ids_are_case_sensitive(
+        self, client: TestClient, db: Session, mock_s3: MagicMock
+    ) -> None:
         """Firebase UIDs are case-sensitive strings: a recased id is a different, unknown user."""
         user = UserFactory()
         headers = api_key_headers(ApiKeyFactory().plain_key)

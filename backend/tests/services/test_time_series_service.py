@@ -1046,7 +1046,9 @@ class TestTimeSeriesServiceGetTimeseries:
 
         types = [SeriesType.heart_rate, SeriesType.steps]
         page1 = self._fetch_page(db, user.id, sort_order=sort_order, types=types)
-        page2 = self._fetch_page(db, user.id, cursor=page1.pagination.next_cursor, sort_order=sort_order, types=types)
+        page2 = self._fetch_page(
+            db, user.id, cursor=page1.pagination.next_cursor, sort_order=sort_order, types=types
+        )
 
         values = [sample.value for sample in [*page1.data, *page2.data]]
         assert sorted(values) == [1, 2, 3, 4]

@@ -49,7 +49,9 @@ def test_continuous_hr_webhook_saves_the_single_day_response(db: Session) -> Non
     assert isinstance(data_247, Polar247Data)
 
     with patch.object(Polar247Data, "_make_api_request", autospec=True, return_value=DAY_RESPONSE):
-        saved = data_247.fetch_and_save_from_webhook(db, user.id, PolarWebhookEventType.CONTINUOUS_HEART_RATE, ENDPOINT)
+        saved = data_247.fetch_and_save_from_webhook(
+            db, user.id, PolarWebhookEventType.CONTINUOUS_HEART_RATE, ENDPOINT
+        )
 
     assert saved == {"continuous_hr": 2}
     assert len(_polar_samples(db, user.id)) == 2

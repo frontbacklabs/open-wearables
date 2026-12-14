@@ -1,5 +1,6 @@
 """Tests for Application service."""
 
+
 import pytest
 from sqlalchemy.orm import Session
 
