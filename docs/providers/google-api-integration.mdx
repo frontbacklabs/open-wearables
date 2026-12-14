@@ -339,7 +339,7 @@ Verification attaches to the **Google Cloud project** — its consent screen and
 
 ## Webhooks
 
-Google Health webhooks are **notify-only**: each notification names the changed `dataType`, `operation` (`UPSERT`/`DELETE`), and the physical-time `intervals` that changed — but carries no data. Open Wearables verifies the request, then fetches the changed data over REST for those intervals.
+Google Health webhooks are **notify-only**: each notification names the changed `dataType`, `operation` (`UPSERT`/`DELETE`), and the physical-time `intervals` that changed — but carries no data. Open Wearables verifies the request, then groups updates for the same user and data type for 60 seconds by default before fetching over REST. If Google throttles the fetch, Open Wearables reschedules it using Google's `Retry-After` header or a randomized exponential delay. If retries are exhausted, the periodic pull can pick up the data.
 
 Two distinct secrets are involved:
 
@@ -409,6 +409,9 @@ Subscribers live at the **project** level (`POST /v4/projects/{project}/subscrib
 | `GOOGLE_PROJECT_ID` | GCP project **number** (not ID) that owns the subscriber. Get it with `gcloud projects describe YOUR_PROJECT_ID --format='value(projectNumber)'`. | — |
 | `GOOGLE_SERVICE_ACCOUNT_FILE` | Path to the SA JSON key; unset uses ADC | — |
 | `GOOGLE_WEBHOOK_SECRET` | Bearer secret Google echoes on notifications | `SECRET_KEY` |
+| `GOOGLE_HEALTH_WEBHOOK_COALESCE_SECONDS` | Delay before fetching a pending batch of webhook updates | `60` |
+| `GOOGLE_HEALTH_WEBHOOK_MAX_RATE_LIMIT_RETRIES` | Number of deferred retries after a throttled webhook fetch | `5` |
+| `GOOGLE_HEALTH_WEBHOOK_MAX_BACKOFF_SECONDS` | Maximum fallback retry delay in seconds when Google does not send a valid `Retry-After` | `900` |
 
 ### Managing subscribers without app credentials (gcloud / console)
 

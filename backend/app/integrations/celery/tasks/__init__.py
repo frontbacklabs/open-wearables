@@ -42,7 +42,7 @@ from .send_email_task import send_invitation_email_task
 from .strava_stream_retry_task import retry_strava_stream_ingest
 from .sync_vendor_data_task import sync_vendor_data
 from .telemetry_task import send_telemetry_ping
-from .webhook_push_task import process_webhook_push
+from .webhook_push_task import process_google_coalesced_webhook, process_webhook_push
 from .withings.notify_sync_task import sync_user_subscriptions as sync_withings_user_subscriptions
 
 __all__ = [
@@ -78,6 +78,7 @@ __all__ = [
     "generate_seed_data",
     "send_invitation_email_task",
     "process_webhook_push",
+    "process_google_coalesced_webhook",
     "reconcile_provider_webhooks",
     "sync_withings_user_subscriptions",
     "renew_oura_webhooks",

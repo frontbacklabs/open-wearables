@@ -235,10 +235,29 @@ class ProviderError(UpstreamError):
 
 
 class ProviderRateLimitError(ProviderError):
-    """The provider kept throttling us after the client's own backoff."""
+    """The provider throttled us and the client could not wait it out."""
 
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     code = "PROVIDER_RATE_LIMITED"
+
+    def __init__(
+        self,
+        provider: str,
+        detail: str | None = None,
+        *,
+        upstream_status: int | None = None,
+        upstream_body: str | None = None,
+        request_rejected: bool | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(
+            provider,
+            detail,
+            upstream_status=upstream_status,
+            upstream_body=upstream_body,
+            request_rejected=request_rejected,
+        )
+        self.retry_after = retry_after
 
 
 class ProviderAuthRejectedError(ProviderError):
@@ -378,11 +397,13 @@ def app_error_from_integrity_error(exc: IntegrityError | PsycopgIntegrityError) 
 
 
 def provider_error_from_response(
-    provider: str, upstream_status: int | None, upstream_body: str | None = None
+    provider: str, upstream_status: int | None, upstream_body: str | None = None, *, retry_after: float | None = None
 ) -> ProviderError:
     """The error for a failed provider response: a throttle we couldn't wait out is a 503, anything else a 502."""
     if upstream_status == 401:
         return ProviderAuthRejectedError(provider, upstream_body=upstream_body)
     if upstream_status == 429:
-        return ProviderRateLimitError(provider, upstream_status=upstream_status, upstream_body=upstream_body)
+        return ProviderRateLimitError(
+            provider, upstream_status=upstream_status, upstream_body=upstream_body, retry_after=retry_after
+        )
     return ProviderError(provider, upstream_status=upstream_status, upstream_body=upstream_body)

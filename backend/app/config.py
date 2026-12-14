@@ -299,6 +299,9 @@ class Settings(BaseSettings):
     # Bearer secret Google echoes in the Authorization header of every webhook
     # notification. Defaults to secret_key (see derive_google_webhook_secret).
     google_webhook_secret: SecretStr | None = None
+    google_health_webhook_coalesce_seconds: int = Field(60, ge=0)
+    google_health_webhook_max_rate_limit_retries: int = Field(5, ge=0)
+    google_health_webhook_max_backoff_seconds: int = Field(900, ge=1)
     # GCP project NUMBER (not ID) for Health API subscriber registration.
     google_project_id: str | None = None
     # Path to the service-account JSON key used to authenticate project-level
