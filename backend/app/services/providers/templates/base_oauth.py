@@ -552,6 +552,14 @@ class BaseOAuthTemplate(ABC):
         authorized_at = datetime.now(timezone.utc)
         if existing_connection:
             was_inactive = existing_connection.status != ConnectionStatus.ACTIVE
+            if (
+                self.shares_grant_across_linked_connections
+                and provider_user_id
+                and existing_connection.provider_user_id != provider_user_id
+            ):
+                # Re-authorized with another provider account: link the connection to that account so
+                # its grant is never shared with the profiles linked to the old one.
+                existing_connection.provider_user_id = provider_user_id
             # Update tokens, user info, and scope
             self.connection_repo.update_connection_info(
                 db,

@@ -94,6 +94,34 @@ def test_authorizing_the_account_from_another_profile_gives_linked_profiles_the_
     assert other_account.access_token == "o-at"
 
 
+def test_switching_to_another_withings_account_unlinks_the_profile(db: Session, respx_mock: respx.MockRouter) -> None:
+    a = _linked(access_token="a-at", refresh_token="a-rt", updated_at=_ago(hours=3))
+    old_sibling = _linked(access_token="a-at", refresh_token="a-rt", updated_at=_ago(hours=3))
+    token = OAuthTokenResponse(access_token="x-at", token_type="Bearer", refresh_token="x-rt", expires_in=10800)
+
+    _oauth()._save_connection(
+        db,
+        a.user_id,
+        token,
+        {"user_id": "7777", "username": None},
+        OAuthState(user_id=a.user_id, provider="withings"),
+    )
+
+    db.refresh(a)
+    db.refresh(old_sibling)
+    assert (a.provider_user_id, a.access_token) == ("7777", "x-at")
+    assert (old_sibling.access_token, old_sibling.refresh_token) == ("a-at", "a-rt")
+
+    # A's later refreshes stay on its new account too.
+    a.token_expires_at = _ago(minutes=1)
+    db.commit()
+    respx_mock.post(TOKEN_URL).respond(200, json=_token_body("x2-at", "x2-rt"))
+    oauth = _oauth()
+    assert get_valid_token(db, a.user_id, "withings", oauth.connection_repo, oauth) == "x2-at"
+    db.refresh(old_sibling)
+    assert (old_sibling.access_token, old_sibling.refresh_token) == ("a-at", "a-rt")
+
+
 def test_a_refresh_writes_the_rotated_grant_to_linked_profiles(db: Session, respx_mock: respx.MockRouter) -> None:
     a = _linked(access_token="a-at", refresh_token="a-rt", token_expires_at=_ago(minutes=1))
     b = _linked(access_token="a-at", refresh_token="a-rt", token_expires_at=_ago(minutes=1))
