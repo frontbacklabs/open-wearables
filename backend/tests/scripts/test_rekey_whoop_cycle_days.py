@@ -8,11 +8,12 @@ from types import ModuleType
 from sqlalchemy.orm import Session
 
 from app.models import SeriesSample
-from app.schemas.enums import ProviderName
+from app.schemas.enums import HealthScoreCategory, ProviderName
 from tests.factories import (
     DataPointSeriesFactory,
     DataSourceFactory,
     EventRecordFactory,
+    HealthScoreFactory,
     SeriesTypeDefinitionFactory,
     SleepDetailsFactory,
     UserFactory,
@@ -33,8 +34,7 @@ def _load_module() -> ModuleType:
 rekey_whoop_cycle_days = _load_module().rekey_whoop_cycle_days
 
 
-def test_series_sample_rows_rekey_without_a_surrogate_id(db: Session) -> None:
-    """series_sample rows are matched by their composite key after the id column is dropped."""
+def test_rekeys_cycle_strain_without_moving_raw_samples(db: Session) -> None:
     user = UserFactory()
     source = DataSourceFactory(user=user, provider=ProviderName.WHOOP, source="whoop")
     steps = SeriesTypeDefinitionFactory.get_or_create_steps()
@@ -52,12 +52,33 @@ def test_series_sample_rows_rekey_without_a_surrogate_id(db: Session) -> None:
         series_type=steps,
         recorded_at=cycle_start,
         value=8000,
-        is_daily_total=True,
     )
+    cycle_strain = HealthScoreFactory(
+        data_source=source,
+        category=HealthScoreCategory.STRAIN,
+        provider=ProviderName.WHOOP,
+        recorded_at=cycle_start,
+        components={},
+    )
+    workout_strain = HealthScoreFactory(
+        data_source=source,
+        category=HealthScoreCategory.STRAIN,
+        provider=ProviderName.WHOOP,
+        recorded_at=cycle_start + timedelta(minutes=1),
+        components={"percent_recorded": 100},
+    )
+    target = datetime(2026, 10, 2, tzinfo=timezone.utc)
+
+    assert rekey_whoop_cycle_days(db, dry_run=True) == 0
+    db.refresh(cycle_strain)
+    assert cycle_strain.recorded_at == cycle_start
 
     moved = rekey_whoop_cycle_days(db, dry_run=False)
     db.expire_all()
 
     assert moved == 1
-    assert db.get(SeriesSample, (source.id, steps.id, datetime(2026, 10, 2, tzinfo=timezone.utc))) is not None
-    assert db.query(SeriesSample).filter(SeriesSample.recorded_at == cycle_start).count() == 0
+    assert cycle_strain.recorded_at == target
+    assert workout_strain.recorded_at == cycle_start + timedelta(minutes=1)
+    assert db.get(SeriesSample, (source.id, steps.id, cycle_start)) is not None
+    assert db.get(SeriesSample, (source.id, steps.id, target)) is None
+    assert rekey_whoop_cycle_days(db, dry_run=False) == 0

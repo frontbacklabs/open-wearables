@@ -35,4 +35,4 @@ class SeriesSample(BaseDbModel):
     window_seconds: Mapped[int | None]
     value: Mapped[numeric_unbounded]
     series_type_definition_id: Mapped[FKSeriesTypeDefinition]
-    is_daily_total: Mapped[bool | None] # True = pre-aggregated daily total; False = granular intraday samples
+    created_at = None  # ty: ignore[invalid-assignment]

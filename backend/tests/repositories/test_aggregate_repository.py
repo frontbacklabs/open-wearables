@@ -80,7 +80,7 @@ _LEGACY_SAMPLE_DAYS = text(f"""
             min(s.zone_offset) AS zone_offset
         FROM series_sample s
         WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
-            AND s.recorded_at >= :lo AND s.recorded_at < :hi AND s.is_daily_total IS NOT TRUE
+            AND s.recorded_at >= :lo AND s.recorded_at < :hi
             AND {sample_day_sql("s")} BETWEEN :first_day AND :last_day
         GROUP BY 1
     ) d
@@ -95,7 +95,7 @@ _LEGACY_SAMPLE_DAYS_OF = text(f"""
             min(s.zone_offset) AS zone_offset
         FROM series_sample s
         WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
-            AND s.recorded_at >= :lo AND s.recorded_at < :hi AND s.is_daily_total IS NOT TRUE
+            AND s.recorded_at >= :lo AND s.recorded_at < :hi
             AND {sample_day_sql("s")} BETWEEN :first_day AND :last_day
             AND {sample_day_sql("s")} = ANY(:days)
         GROUP BY 1
@@ -571,7 +571,6 @@ class TestSampleDayQueries:
         at: datetime,
         value: str,
         zone_offset: str | None = None,
-        **fields: object,
     ) -> None:
         DataPointSeriesFactory(
             data_source=source,
@@ -579,7 +578,6 @@ class TestSampleDayQueries:
             recorded_at=at,
             value=Decimal(value),
             zone_offset=zone_offset,
-            **fields,
         )
 
     def _seed_days(self) -> tuple[list[tuple[int, UUID]], date, date]:
@@ -589,27 +587,27 @@ class TestSampleDayQueries:
         steps = SeriesTypeDefinitionFactory.get_or_create_steps()
         utc = timezone.utc
 
-        # These rows cross local-day boundaries in both directions, include a null offset and a provider total,
+        # These rows cross local-day boundaries in both directions, include a null offset,
         # and leave boundary days inside the broad UTC scan but outside the requested days.
         rows = [
-            (source, heart_rate, datetime(2098, 12, 31, 23, 30, tzinfo=utc), "50", "+02:00", {}),
-            (source, heart_rate, datetime(2099, 1, 1, 12, tzinfo=utc), "90", "+02:00", {}),
-            (source, heart_rate, datetime(2099, 1, 1, 10, 1, tzinfo=utc), "999", "+02:00", {"is_daily_total": True}),
-            (source, heart_rate, datetime(2099, 1, 2, 2, tzinfo=utc), "65", "-05:00", {}),
-            (source, heart_rate, datetime(2099, 1, 1, 22, 30, tzinfo=utc), "60", "+02:00", {}),
-            (source, heart_rate, datetime(2099, 1, 2, 12, tzinfo=utc), "75", "-05:00", {}),
-            (source, heart_rate, datetime(2099, 1, 2, 23, 30, tzinfo=utc), "70", "+02:00", {}),
-            (source, heart_rate, datetime(2099, 1, 3, 12, tzinfo=utc), "85", None, {}),
-            (source, heart_rate, datetime(2099, 1, 3, 23, 30, tzinfo=utc), "95", "+02:00", {}),
-            (source, steps, datetime(2099, 1, 1, 10, tzinfo=utc), "100", None, {}),
-            (source, steps, datetime(2099, 1, 1, 11, tzinfo=utc), "200", None, {}),
-            (source, steps, datetime(2099, 1, 3, 10, tzinfo=utc), "300", None, {}),
-            (other, heart_rate, datetime(2099, 1, 1, 8, tzinfo=utc), "55", None, {}),
-            (other, heart_rate, datetime(2099, 1, 2, 8, tzinfo=utc), "65", None, {}),
-            (other, heart_rate, datetime(2099, 1, 4, 8, tzinfo=utc), "75", None, {}),
+            (source, heart_rate, datetime(2098, 12, 31, 23, 30, tzinfo=utc), "50", "+02:00"),
+            (source, heart_rate, datetime(2099, 1, 1, 12, tzinfo=utc), "90", "+02:00"),
+            (source, heart_rate, datetime(2099, 1, 1, 10, 1, tzinfo=utc), "999", "+02:00"),
+            (source, heart_rate, datetime(2099, 1, 2, 2, tzinfo=utc), "65", "-05:00"),
+            (source, heart_rate, datetime(2099, 1, 1, 22, 30, tzinfo=utc), "60", "+02:00"),
+            (source, heart_rate, datetime(2099, 1, 2, 12, tzinfo=utc), "75", "-05:00"),
+            (source, heart_rate, datetime(2099, 1, 2, 23, 30, tzinfo=utc), "70", "+02:00"),
+            (source, heart_rate, datetime(2099, 1, 3, 12, tzinfo=utc), "85", None),
+            (source, heart_rate, datetime(2099, 1, 3, 23, 30, tzinfo=utc), "95", "+02:00"),
+            (source, steps, datetime(2099, 1, 1, 10, tzinfo=utc), "100", None),
+            (source, steps, datetime(2099, 1, 1, 11, tzinfo=utc), "200", None),
+            (source, steps, datetime(2099, 1, 3, 10, tzinfo=utc), "300", None),
+            (other, heart_rate, datetime(2099, 1, 1, 8, tzinfo=utc), "55", None),
+            (other, heart_rate, datetime(2099, 1, 2, 8, tzinfo=utc), "65", None),
+            (other, heart_rate, datetime(2099, 1, 4, 8, tzinfo=utc), "75", None),
         ]
-        for row_source, row_type, at, value, offset, fields in rows:
-            self._sample(row_source, row_type, at, value, offset, **fields)
+        for row_source, row_type, at, value, offset in rows:
+            self._sample(row_source, row_type, at, value, offset)
         pairs = [(heart_rate.id, source.id), (steps.id, source.id), (heart_rate.id, other.id)]
         return pairs, DAY, DAY + timedelta(days=2)
 
@@ -669,14 +667,6 @@ class TestSeriesRollup:
         self._sample(source, heart_rate, datetime(2099, 1, 1, 22, 30, tzinfo=timezone.utc), "60", zone_offset="+02:00")
         self._sample(source, steps, datetime(2099, 1, 1, 10, tzinfo=timezone.utc), "300", zone_offset="+02:00")
         self._sample(source, steps, datetime(2099, 1, 1, 11, tzinfo=timezone.utc), "500", zone_offset="+02:00")
-        self._sample(
-            source,
-            steps,
-            datetime(2099, 1, 1, 0, tzinfo=timezone.utc),
-            "9000",
-            zone_offset="+02:00",
-            is_daily_total=True,
-        )
 
         SeriesRollupRepository().roll_up(db, source.id, [DAY])
 
@@ -685,7 +675,6 @@ class TestSeriesRollup:
         # 23:30 UTC on Dec 31 is 01:30 on Jan 1 at +02:00; 22:30 UTC on Jan 1 is already Jan 2.
         assert (hr.min, hr.max, hr.last, hr.count, hr.sum) == (Decimal("50"), Decimal("90"), Decimal("90"), 2, None)
         assert (hr.period_start, hr.zone_offset) == (CalendarPeriod.of_date(DAY, "+02:00").start, "+02:00")
-        # The provider's daily total is not one of the samples.
         assert (step.sum, step.count) == (Decimal("800"), 2)
 
     def test_a_day_rolled_up_again_recomputes_the_series_with_samples_and_keeps_the_rest(self, db: Session) -> None:
