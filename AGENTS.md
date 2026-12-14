@@ -374,8 +374,8 @@ fork divergence.
     stage sum only when the provider omits it. Upstream derives the value purely
     from the stage sum; when Oura epochs are unclassified into a stage the sum
     under-reports real sleep (observed ~222 min short on one production night,
-    frontbacklabs/ren-backend FRO-199). Sleep scores and nap inference consume
-    this field as net-asleep minutes, so the provider figure is authoritative.
+    frontbacklabs/ren-backend FRO-199). Nap inference consumes this field as
+    net-asleep minutes, so the provider figure is authoritative.
     Candidate for upstreaming.
 23. **Raw timeseries `total_count` is opt-in.** `include_total` on
     `TimeSeriesQueryParams` (`backend/app/schemas/model_crud/activities/data_point_series.py`),
@@ -420,16 +420,6 @@ fork divergence.
     and taking its service cursor block dead-ends backward pagination at the first
     page. Raw cursors issued before the id-drop deploy are invalid and clients must
     restart from page 1. Candidate for upstreaming.
-26. **The Whoop cycle re-key migration uses the composite series key.** In
-    `backend/scripts/data_migrations/rekey_whoop_cycle_days.py`, `series_sample`
-    rows are matched by `(data_source_id, series_type_definition_id, recorded_at)`
-    in both the contested-row check and the `UPDATE`; upstream's version still
-    compares and updates `id`, which no longer exists after #2155 while `app.sh`
-    still runs the migration on every start. Keep the composite-key predicates
-    until upstream fixes or removes the script; taking upstream's version makes the
-    migration fail with `column ... id does not exist` on production data. Candidate
-    for upstreaming.
-
 27. **Workout JSONB payload columns stay unindexed.** `WorkoutDetails` deliberately has no
     `ix_workout_details_segments_gin`, `ix_workout_details_hr_zones_gin`, or
     `ix_workout_details_power_zones_gin`: the fork reads `segments`, `hr_zones`, and
@@ -443,7 +433,7 @@ fork divergence.
 29. **Notify after background data changes.** Keep `emit_data_changed` in
     `backend/app/services/sync_status_service.py`, its coalesced post-commit calls in
     `ArchivalService.roll_up_queued_days` (including reconciliation), and the calls in
-    `finalize_stale_sleep_task.py`, `save_sdk_sleep_task.py` and both score-fill tasks.
+    `finalize_stale_sleep_task.py` and `save_sdk_sleep_task.py`.
     Keep change detection in `SeriesRollupRepository` and `SeriesReconcileRepository`:
     a recompute that leaves served values unchanged should not notify. An ingest completion
     can precede these writes, leaving Ren's webhook-triggered read stale without these

@@ -65,7 +65,7 @@ _EDGE_ROWS = {
 _SAMPLES_OF_PAIR = """
     FROM series_sample s
     WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
-        AND s.recorded_at >= :lo AND s.recorded_at < :hi AND s.is_daily_total IS NOT TRUE
+        AND s.recorded_at >= :lo AND s.recorded_at < :hi
 """
 
 # Days are disjoint groups, so filtering them after the aggregate returns the same rows while the scan keeps only
