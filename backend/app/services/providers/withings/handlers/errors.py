@@ -13,6 +13,10 @@ _TOKEN_CLIENT_ERROR_STATUSES = {247, 250, 283, 286, 293, 303, 304, 342}
 # is spent; on exchange they usually mean an expired authorization code.
 _AUTHENTICATION_FAILED_STATUSES = {100, 101, 102, 200, 401}
 _RATE_LIMIT_STATUS = 601
+# "Invalid params" (https://developer.withings.com/api-reference, Response status: 501..511). The only
+# per-user param of a refresh is the refresh token, so on refresh it means the token is spent: replaced
+# by a newer grant to the same Withings account, which keeps one grant per (app, account).
+_INVALID_PARAMS_STATUS = 503
 
 
 def withings_token_error(
@@ -37,9 +41,13 @@ def withings_token_error(
             upstream_body=upstream_body,
         )
     authentication_failed = withings_status in _AUTHENTICATION_FAILED_STATUSES or http_status in {400, 401}
-    if task == "refresh_access_token" and authentication_failed:
+    if task == "refresh_access_token" and (authentication_failed or withings_status == _INVALID_PARAMS_STATUS):
         return ProviderAuthRejectedError("withings", detail, upstream_body=upstream_body)
-    client_error = withings_status in _TOKEN_CLIENT_ERROR_STATUSES or (http_status is not None and http_status < 500)
+    client_error = (
+        withings_status in _TOKEN_CLIENT_ERROR_STATUSES
+        or withings_status == _INVALID_PARAMS_STATUS
+        or (http_status is not None and http_status < 500)
+    )
     if task == "exchange_token" and (authentication_failed or client_error):
         return InvalidInputError("Failed to exchange authorization code")
     # The token endpoint has no per-user resource, so any refresh Withings refuses (a client status

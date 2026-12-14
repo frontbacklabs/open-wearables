@@ -28,9 +28,13 @@ TOKEN_URL = "https://wbsapi.withings.net/v2/oauth2"
 
 
 def _oauth() -> WithingsOAuth:
+    connection_repo = create_autospec(UserConnectionRepository, instance=True)
+    # No linked profile holds a newer grant to adopt.
+    connection_repo.get_newest_linked_grant.return_value = None
+    connection_repo.share_tokens_with_linked.return_value = 0
     return WithingsOAuth(
         user_repo=create_autospec(UserRepository, instance=True),
-        connection_repo=create_autospec(UserConnectionRepository, instance=True),
+        connection_repo=connection_repo,
         provider_name="withings",
         api_base_url="https://wbsapi.withings.net",
     )
@@ -62,6 +66,8 @@ def test_exchange_token_unwraps_the_envelope_body(respx_mock: respx.MockRouter) 
     ("withings_status", "error_class", "http_status", "invalid_grant"),
     [
         (100, ReauthRequiredError, 409, True),
+        # "Invalid params": the refresh token was spent by a newer grant to the same Withings account
+        (503, ReauthRequiredError, 409, True),
         (601, ProviderRateLimitError, 503, False),
         (247, ProviderError, 502, False),
     ],
@@ -107,7 +113,7 @@ def test_refresh_http_4xx_is_a_refused_request(
     mock_revoke.assert_not_called()
 
 
-@pytest.mark.parametrize("withings_status", [100, 247])
+@pytest.mark.parametrize("withings_status", [100, 247, 503])
 def test_rejected_authorization_code_is_a_client_error(respx_mock: respx.MockRouter, withings_status: int) -> None:
     respx_mock.post(TOKEN_URL).respond(200, json=_envelope(withings_status))
 

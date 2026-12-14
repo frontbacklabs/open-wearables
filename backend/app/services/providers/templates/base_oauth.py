@@ -13,6 +13,7 @@ from starlette.status import HTTP_400_BAD_REQUEST, HTTP_401_UNAUTHORIZED, HTTP_4
 
 from app.database import DbSession
 from app.integrations.redis_client import get_redis_client
+from app.models import UserConnection
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import AuthenticationMethod, ConnectionStatus
@@ -26,6 +27,7 @@ from app.schemas.model_crud.user_management import UserConnectionCreate
 from app.services.outgoing_webhooks.events import on_connection_created, on_connection_revoked
 from app.utils.exceptions import (
     InvalidInputError,
+    ProviderAuthRejectedError,
     ProviderError,
     ReauthRequiredError,
     provider_error_from_response,
@@ -34,6 +36,12 @@ from app.utils.exceptions import (
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
+
+# A linked connection's access token is adopted as is only while it stays valid this long
+# (api_client.TOKEN_REFRESH_BUFFER); a shorter-lived one is refreshed instead.
+_ADOPT_MIN_VALIDITY = timedelta(minutes=5)
+# expires_in reported for an adopted token that has no expiry.
+_NO_EXPIRY_SECONDS = 10 * 365 * 24 * 3600
 
 
 class BaseOAuthTemplate(ABC):
@@ -71,6 +79,10 @@ class BaseOAuthTemplate(ABC):
 
     use_pkce: bool = False
     auth_method: AuthenticationMethod = AuthenticationMethod.BASIC_AUTH
+    # The provider keeps one live grant per (app, provider account): authorizing or refreshing it from
+    # one profile voids the tokens every other profile linked to that account holds, so new grants are
+    # written onto all of them and a rejected one is replaced by a linked profile's newer grant.
+    shares_grant_across_linked_connections: bool = False
 
     def get_authorization_url(self, user_id: str, redirect_uri: str | None = None) -> tuple[str, str]:
         """Generates the provider's authorization URL.
@@ -140,6 +152,29 @@ class BaseOAuthTemplate(ABC):
         Pass ``revoke_on_failure=False`` when the caller revokes the connection itself with a
         more specific reason than ``refresh_failed``.
         """
+        connection = self.connection_repo.get_by_user_and_provider(db, user_id, self.provider_name)
+        spent_at = connection.updated_at if connection else None
+        requested_at = datetime.now(timezone.utc)
+        try:
+            token_response = self._request_refresh(user_id, refresh_token)
+        except ProviderAuthRejectedError as e:
+            if healed := self._adopt_linked_grant(db, user_id, connection, refresh_token, spent_at):
+                return healed
+            if revoke_on_failure:
+                self.revoke_connection(db, user_id, reason="refresh_failed")
+            raise ReauthRequiredError(self.provider_name, user_id, "Refresh token rejected") from e
+
+        self._store_refreshed_grant(db, user_id, connection, token_response, refresh_token, requested_at)
+        logger.info(
+            "OAuth token refreshed successfully",
+            provider=self.provider_name,
+            task="refresh_access_token",
+            user_id=str(user_id),
+        )
+        return token_response
+
+    def _request_refresh(self, user_id: str, refresh_token: str) -> OAuthTokenResponse:
+        """POST a refresh request. Raises ProviderAuthRejectedError when the refresh token is dead."""
         data, headers = self._prepare_refresh_request(refresh_token)
 
         try:
@@ -150,27 +185,7 @@ class BaseOAuthTemplate(ABC):
                 timeout=30.0,
             )
             response.raise_for_status()
-            token_response = OAuthTokenResponse.model_validate(response.json())
-
-            connection = self.connection_repo.get_by_user_and_provider(db, user_id, self.provider_name)
-            if connection:
-                self.connection_repo.update_tokens(
-                    db,
-                    connection,
-                    token_response.access_token,
-                    token_response.refresh_token or refresh_token,  # Use old refresh token if new one not provided
-                    token_response.expires_in,
-                )
-
-            logger.info(
-                "OAuth token refreshed successfully",
-                provider=self.provider_name,
-                task="refresh_access_token",
-                user_id=str(user_id),
-            )
-
-            return token_response
-
+            return OAuthTokenResponse.model_validate(response.json())
         except httpx.HTTPStatusError as e:
             logger.error(
                 "Failed to refresh OAuth token",
@@ -180,11 +195,9 @@ class BaseOAuthTemplate(ABC):
                 status_code=e.response.status_code,
                 response_body=e.response.text,
             )
-            # 400/401 = refresh token is dead so revoke + notify
+            # 400/401 = refresh token is dead
             if e.response.status_code in (HTTP_400_BAD_REQUEST, HTTP_401_UNAUTHORIZED):
-                if revoke_on_failure:
-                    self.revoke_connection(db, user_id, reason="refresh_failed")
-                raise ReauthRequiredError(self.provider_name, user_id, "Refresh token rejected") from e
+                raise ProviderAuthRejectedError(self.provider_name, upstream_body=e.response.text) from e
             raise provider_error_from_response(self.provider_name, e.response.status_code, e.response.text) from e
         except (httpx.RequestError, ValueError) as e:
             # no response, or one that isn't a token (ValueError covers bad JSON and validation)
@@ -196,6 +209,135 @@ class BaseOAuthTemplate(ABC):
                 error=str(e),
             )
             raise ProviderError(self.provider_name, f"{provider_label(self.provider_name)} token refresh failed") from e
+
+    def _store_refreshed_grant(
+        self,
+        db: DbSession,
+        user_id: str,
+        connection: UserConnection | None,
+        token_response: OAuthTokenResponse,
+        spent_refresh_token: str,
+        requested_at: datetime,
+    ) -> None:
+        """Store a refreshed grant on the connection and, if the grant is shared, on its linked connections."""
+        if not connection:
+            return
+        # Keep the old refresh token if the provider didn't rotate it.
+        refresh_token = token_response.refresh_token or spent_refresh_token
+        self.connection_repo.update_tokens(
+            db, connection, token_response.access_token, refresh_token, token_response.expires_in
+        )
+        if connection.provider_user_id:
+            self._share_grant_with_linked(
+                db,
+                user_id,
+                connection.provider_user_id,
+                token_response.access_token,
+                refresh_token,
+                token_response.expires_in,
+                written_before=requested_at,
+            )
+
+    def _share_grant_with_linked(
+        self,
+        db: DbSession,
+        user_id: str,
+        provider_user_id: str,
+        access_token: str,
+        refresh_token: str | None,
+        expires_in: int,
+        *,
+        written_before: datetime,
+    ) -> None:
+        """Write a new grant onto the other active connections to the same provider account.
+
+        Only for providers that keep one live grant per (app, provider account)
+        (``shares_grant_across_linked_connections``): there, the grant one profile just got
+        has voided the tokens every linked profile holds.
+        """
+        if not self.shares_grant_across_linked_connections:
+            return
+        shared = self.connection_repo.share_tokens_with_linked(
+            db,
+            self.provider_name,
+            provider_user_id,
+            user_id,
+            access_token,
+            refresh_token,
+            datetime.now(timezone.utc) + timedelta(seconds=expires_in),
+            written_before,
+        )
+        if shared:
+            logger.info(
+                "Shared grant with linked connections",
+                provider=self.provider_name,
+                action="share_linked_grant",
+                user_id=str(user_id),
+                linked_count=shared,
+            )
+
+    def _adopt_linked_grant(
+        self,
+        db: DbSession,
+        user_id: str,
+        connection: UserConnection | None,
+        spent_refresh_token: str,
+        spent_at: datetime | None,
+    ) -> OAuthTokenResponse | None:
+        """After the provider rejected a refresh token, take over a newer grant a linked connection holds.
+
+        A linked profile that authorized or refreshed the shared provider account voided this
+        connection's grant; its own grant is the live one. A still-valid access token is adopted
+        as is; an expired one is refreshed once. If a linked profile rotated that grant in the
+        meantime (rejecting the retry), its newer token is adopted instead. Returns None when no
+        linked connection holds a newer grant. Takes no linked profile's refresh lock while the
+        caller holds this one's, so two linked refreshes can't deadlock.
+        """
+        if not self.shares_grant_across_linked_connections or not connection or not connection.provider_user_id:
+            return None
+        for retried in (False, True):
+            grant = self.connection_repo.get_newest_linked_grant(
+                db, self.provider_name, connection.provider_user_id, spent_refresh_token, spent_at
+            )
+            if grant is None:
+                return None
+            access_token, refresh_token, token_expires_at, written_at = grant
+            now = datetime.now(timezone.utc)
+            if token_expires_at is None or token_expires_at > now + _ADOPT_MIN_VALIDITY:
+                expires_in = int((token_expires_at - now).total_seconds()) if token_expires_at else _NO_EXPIRY_SECONDS
+                self.connection_repo.update_tokens(db, connection, access_token, refresh_token, expires_in)
+                logger.info(
+                    "Adopted linked connection's grant",
+                    provider=self.provider_name,
+                    action="adopt_linked_grant",
+                    user_id=str(user_id),
+                    refreshed=False,
+                )
+                return OAuthTokenResponse(
+                    access_token=access_token,
+                    token_type="Bearer",
+                    refresh_token=refresh_token,
+                    expires_in=expires_in,
+                )
+            if retried:
+                return None
+            requested_at = datetime.now(timezone.utc)
+            try:
+                token_response = self._request_refresh(user_id, refresh_token)
+            except ProviderAuthRejectedError:
+                # A linked profile may have rotated this grant meanwhile: look once more for its newer one.
+                spent_refresh_token, spent_at = refresh_token, written_at
+                continue
+            self._store_refreshed_grant(db, user_id, connection, token_response, refresh_token, requested_at)
+            logger.info(
+                "Adopted linked connection's grant",
+                provider=self.provider_name,
+                action="adopt_linked_grant",
+                user_id=str(user_id),
+                refreshed=True,
+            )
+            return token_response
+        return None
 
     def revoke_connection(self, db: DbSession, user_id: str, *, reason: str) -> None:
         """Mark the connection revoked and emit a connection.revoked webhook."""
@@ -407,6 +549,7 @@ class BaseOAuthTemplate(ABC):
             self.provider_name,
         )
 
+        authorized_at = datetime.now(timezone.utc)
         if existing_connection:
             was_inactive = existing_connection.status != ConnectionStatus.ACTIVE
             # Update tokens, user info, and scope
@@ -444,4 +587,15 @@ class BaseOAuthTemplate(ABC):
                 provider=self.provider_name,
                 connection_id=new_connection.id,  # ty:ignore[missing-union-attribute]
                 connected_at=new_connection.created_at.isoformat(),  # ty:ignore[missing-union-attribute]
+            )
+
+        if provider_user_id:
+            self._share_grant_with_linked(
+                db,
+                user_id,
+                provider_user_id,
+                token_response.access_token,
+                token_response.refresh_token,
+                token_response.expires_in,
+                written_before=authorized_at,
             )

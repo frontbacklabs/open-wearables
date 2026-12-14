@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.integrations.redis_client import get_redis_client
 from app.repositories import UserConnectionRepository
+from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource
 from app.services.providers.api_client import (
     DEAD_GRANT_AFTER,
     _failing_since_key,
@@ -18,7 +19,8 @@ from app.services.providers.api_client import (
     make_authenticated_request,
 )
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
-from app.utils.exceptions import ReauthRequiredError
+from app.utils.context import sync_run_context
+from app.utils.exceptions import ProviderError, ReauthRequiredError
 from tests.factories import UserConnectionFactory
 
 API_BASE_URL = "https://api.example.com"
@@ -123,3 +125,28 @@ def test_grant_failing_for_a_day_raises_reauth_required(
         oauth.revoke_connection.assert_called_once_with(db, connection.user_id, reason="auth_failing")
     else:
         oauth.revoke_connection.assert_not_called()
+
+
+def test_a_failed_refresh_fails_fast_for_the_rest_of_the_sync_run(db: Session) -> None:
+    connection = UserConnectionFactory(
+        provider="whoop", token_expires_at=datetime.now(timezone.utc) - timedelta(minutes=1)
+    )
+    oauth = create_autospec(BaseOAuthTemplate, instance=True)
+    failure = ProviderError("whoop", upstream_status=503)
+    oauth.refresh_access_token.side_effect = failure
+    repo = UserConnectionRepository()
+    run = SyncRunContext(run_id="pull_1", source=SyncSource.PULL, scope=SyncScope.LIVE)
+
+    with sync_run_context(run):
+        for _ in range(3):
+            with pytest.raises(ProviderError) as exc_info:
+                get_valid_token(db, connection.user_id, "whoop", repo, oauth)
+            assert exc_info.value is failure
+    assert oauth.refresh_access_token.call_count == 1
+
+    # The next run, and calls outside of one, try the token endpoint again.
+    with sync_run_context(run), pytest.raises(ProviderError):
+        get_valid_token(db, connection.user_id, "whoop", repo, oauth)
+    with pytest.raises(ProviderError):
+        get_valid_token(db, connection.user_id, "whoop", repo, oauth)
+    assert oauth.refresh_access_token.call_count == 3

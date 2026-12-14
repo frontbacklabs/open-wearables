@@ -17,6 +17,9 @@ trace_id_var: ContextVar[str | None] = ContextVar("trace_id", default=None)
 
 sync_run_var: ContextVar[SyncRunContext | None] = ContextVar("sync_run", default=None)
 
+# Token refreshes that failed in the current sync run, by (provider, user_id); None outside of one.
+failed_refreshes_var: ContextVar[dict[tuple[str, str], Exception] | None] = ContextVar("failed_refreshes", default=None)
+
 
 def current_sync_payload() -> dict[str, str] | None:
     """The run being ingested, as data events carry it; None outside of one."""
@@ -29,9 +32,12 @@ def sync_run_context(run: SyncRunContext) -> Generator[SyncRunContext]:
     """Mark everything ingested in this block as belonging to one sync run.
 
     Resets on exit, so a worker reusing the thread for the next task does not inherit it.
+    Also scopes ``failed_refreshes_var`` to the run.
     """
     token = sync_run_var.set(run)
+    failures_token = failed_refreshes_var.set({})
     try:
         yield run
     finally:
+        failed_refreshes_var.reset(failures_token)
         sync_run_var.reset(token)

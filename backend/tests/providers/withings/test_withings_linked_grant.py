@@ -1,0 +1,230 @@
+"""Profiles linked to one Withings account share its single grant.
+
+Withings keeps only the newest grant per (app, Withings account): authorizing or refreshing it
+from one profile voids the tokens every other profile linked to that account holds.
+"""
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import httpx
+import pytest
+import respx
+from pytest_mock import MockerFixture
+from sqlalchemy.orm import Session
+
+from app.integrations.celery.tasks.sync_vendor_data_task import sync_vendor_data
+from app.models import UserConnection
+from app.schemas.auth import ConnectionStatus
+from app.schemas.model_crud.credentials import OAuthState, OAuthTokenResponse
+from app.services.providers.api_client import get_valid_token, invalidate_cached_token
+from app.services.providers.oura.strategy import OuraStrategy
+from app.services.providers.withings.handlers.rpc_client import withings_request
+from app.services.providers.withings.oauth import WithingsOAuth
+from app.services.providers.withings.strategy import WithingsStrategy
+from app.utils.exceptions import ReauthRequiredError
+from tests.factories import UserConnectionFactory, UserFactory
+
+TOKEN_URL = "https://wbsapi.withings.net/v2/oauth2"
+SLEEP_URL = "https://wbsapi.withings.net/v2/sleep"
+WITHINGS_USER_ID = "4242"
+
+
+def _oauth() -> WithingsOAuth:
+    oauth = WithingsStrategy().oauth
+    assert isinstance(oauth, WithingsOAuth)
+    return oauth
+
+
+def _ago(**delta: float) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(**delta)
+
+
+def _from_now(**delta: float) -> datetime:
+    return datetime.now(timezone.utc) + timedelta(**delta)
+
+
+def _linked(**overrides: Any) -> UserConnection:
+    return UserConnectionFactory(provider="withings", provider_user_id=WITHINGS_USER_ID, **overrides)
+
+
+def _token_body(access_token: str, refresh_token: str) -> dict[str, Any]:
+    return {
+        "status": 0,
+        "body": {
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "refresh_token": refresh_token,
+            "expires_in": 10800,
+            "userid": int(WITHINGS_USER_ID),
+        },
+    }
+
+
+def _sent_refresh_token(call: Any) -> str:
+    return httpx.QueryParams(call.request.content.decode())["refresh_token"]
+
+
+def test_authorizing_the_account_from_another_profile_gives_linked_profiles_the_new_grant(db: Session) -> None:
+    # Production shape: A refreshed hours ago, then the same Withings account is authorized under B.
+    a = _linked(access_token="a-at", refresh_token="a-rt", updated_at=_ago(hours=3))
+    revoked = _linked(
+        status=ConnectionStatus.REVOKED, access_token="r-at", refresh_token="r-rt", updated_at=_ago(hours=3)
+    )
+    other_account = UserConnectionFactory(provider="withings", provider_user_id="9999", access_token="o-at")
+    b_user = UserFactory()
+    token = OAuthTokenResponse(access_token="b-at", token_type="Bearer", refresh_token="b-rt", expires_in=10800)
+
+    _oauth()._save_connection(
+        db,
+        b_user.id,
+        token,
+        {"user_id": WITHINGS_USER_ID, "username": None},
+        OAuthState(user_id=b_user.id, provider="withings"),
+    )
+
+    for connection in (a, revoked, other_account):
+        db.refresh(connection)
+    assert (a.access_token, a.refresh_token) == ("b-at", "b-rt")
+    assert a.token_expires_at is not None
+    assert a.token_expires_at > _from_now(hours=2)
+    assert a.status == ConnectionStatus.ACTIVE
+    # Only active connections to this Withings account get the grant.
+    assert (revoked.access_token, revoked.refresh_token) == ("r-at", "r-rt")
+    assert other_account.access_token == "o-at"
+
+
+def test_a_refresh_writes_the_rotated_grant_to_linked_profiles(db: Session, respx_mock: respx.MockRouter) -> None:
+    a = _linked(access_token="a-at", refresh_token="a-rt", token_expires_at=_ago(minutes=1))
+    b = _linked(access_token="a-at", refresh_token="a-rt", token_expires_at=_ago(minutes=1))
+    route = respx_mock.post(TOKEN_URL).respond(200, json=_token_body("new-at", "new-rt"))
+    oauth = _oauth()
+
+    token = get_valid_token(db, a.user_id, "withings", oauth.connection_repo, oauth)
+
+    assert token == "new-at"
+    assert route.call_count == 1
+    assert _sent_refresh_token(route.calls.last) == "a-rt"
+    db.refresh(b)
+    assert (b.access_token, b.refresh_token) == ("new-at", "new-rt")
+    assert b.token_expires_at is not None
+    assert b.token_expires_at > _from_now(hours=2)
+
+
+def test_a_spent_refresh_token_adopts_the_linked_profiles_newer_grant(
+    db: Session, respx_mock: respx.MockRouter
+) -> None:
+    a = _linked(access_token="a-at", refresh_token="a-rt", token_expires_at=_ago(minutes=1), updated_at=_ago(hours=3))
+    b = _linked(
+        access_token="b-at", refresh_token="b-rt", token_expires_at=_from_now(hours=2), updated_at=_ago(minutes=10)
+    )
+    token_route = respx_mock.post(TOKEN_URL).respond(200, json={"status": 503, "body": {}})
+    sleep_route = respx_mock.post(SLEEP_URL).respond(200, json={"status": 0, "body": {"series": []}})
+    oauth = _oauth()
+
+    body = withings_request(
+        db=db,
+        user_id=a.user_id,
+        connection_repo=oauth.connection_repo,
+        oauth=oauth,
+        service_path="/v2/sleep",
+        action="getsummary",
+        params={},
+    )
+
+    assert body == {"series": []}
+    assert token_route.call_count == 1
+    assert _sent_refresh_token(token_route.calls.last) == "a-rt"
+    # The request went out once, with the adopted grant.
+    assert sleep_route.call_count == 1
+    assert sleep_route.calls.last.request.headers["Authorization"] == "Bearer b-at"
+    db.refresh(a)
+    db.refresh(b)
+    assert a.status == ConnectionStatus.ACTIVE
+    assert (a.access_token, a.refresh_token) == ("b-at", "b-rt")
+    assert (b.access_token, b.refresh_token) == ("b-at", "b-rt")
+
+
+def test_an_expiring_linked_grant_is_refreshed_once_and_shared(db: Session, respx_mock: respx.MockRouter) -> None:
+    a = _linked(access_token="a-at", refresh_token="a-rt", token_expires_at=_ago(minutes=1), updated_at=_ago(hours=3))
+    b = _linked(
+        access_token="b-at", refresh_token="b-rt", token_expires_at=_from_now(minutes=1), updated_at=_ago(hours=1)
+    )
+    route = respx_mock.post(TOKEN_URL)
+    route.side_effect = [
+        httpx.Response(200, json={"status": 503, "body": {}}),
+        httpx.Response(200, json=_token_body("new-at", "new-rt")),
+    ]
+    oauth = _oauth()
+
+    token = get_valid_token(db, a.user_id, "withings", oauth.connection_repo, oauth)
+
+    assert token == "new-at"
+    assert [_sent_refresh_token(call) for call in route.calls] == ["a-rt", "b-rt"]
+    db.refresh(a)
+    db.refresh(b)
+    assert a.status == ConnectionStatus.ACTIVE
+    assert (a.refresh_token, b.refresh_token) == ("new-rt", "new-rt")
+
+
+def test_a_spent_grant_without_a_linked_profile_revokes_once_per_sync_run(
+    db: Session, respx_mock: respx.MockRouter, mocker: MockerFixture
+) -> None:
+    session_local = mocker.patch("app.integrations.celery.tasks.sync_vendor_data_task.SessionLocal", autospec=True)
+    session_local.return_value.__enter__.return_value = db
+    session_local.return_value.__exit__.return_value = None
+    a = _linked(
+        access_token="a-at",
+        refresh_token="a-rt",
+        token_expires_at=_ago(minutes=1),
+        last_synced_at=_ago(hours=1),
+    )
+    token_route = respx_mock.post(TOKEN_URL).respond(200, json={"status": 503, "body": {}})
+
+    result = sync_vendor_data(str(a.user_id), providers=["withings"])
+
+    # Workouts plus the four 24/7 data types ask for a token; only the first reaches Withings.
+    assert token_route.call_count == 1
+    db.refresh(a)
+    assert a.status == ConnectionStatus.REVOKED
+    params = result["providers_synced"]["withings"]["params"]
+    assert params["workouts"] == {"success": False, "error_code": "reauth_required"}
+    tasks = params["data_247"]["tasks"]
+    assert set(tasks) == {"measures", "activity", "sleep", "intraday_activity"}
+    assert {task["error_code"] for task in tasks.values()} == {"reauth_required"}
+
+
+def test_providers_without_a_shared_grant_leave_linked_profiles_alone(
+    db: Session, respx_mock: respx.MockRouter
+) -> None:
+    oauth = OuraStrategy().oauth
+    assert oauth is not None
+    assert oauth.shares_grant_across_linked_connections is False
+    a = UserConnectionFactory(
+        provider="oura", provider_user_id="oura-1", refresh_token="a-rt", token_expires_at=_ago(minutes=1)
+    )
+    b = UserConnectionFactory(
+        provider="oura", provider_user_id="oura-1", access_token="b-at", refresh_token="b-rt", updated_at=_from_now()
+    )
+    route = respx_mock.post("https://api.ouraring.com/oauth/token")
+    route.side_effect = [
+        httpx.Response(200, json={"access_token": "new-at", "token_type": "Bearer", "expires_in": 3600}),
+        httpx.Response(400, json={"error": "invalid_grant"}),
+    ]
+
+    # A refresh is not shared ...
+    assert get_valid_token(db, a.user_id, "oura", oauth.connection_repo, oauth) == "new-at"
+    db.refresh(b)
+    assert (b.access_token, b.refresh_token) == ("b-at", "b-rt")
+
+    # ... and a rejected one revokes even though a linked profile holds a newer grant.
+    a.token_expires_at = _ago(minutes=1)
+    db.commit()
+    invalidate_cached_token(db, a.user_id, "oura")
+    with pytest.raises(ReauthRequiredError):
+        get_valid_token(db, a.user_id, "oura", oauth.connection_repo, oauth)
+    db.refresh(a)
+    db.refresh(b)
+    assert a.status == ConnectionStatus.REVOKED
+    assert a.access_token == "new-at"
+    assert b.status == ConnectionStatus.ACTIVE
