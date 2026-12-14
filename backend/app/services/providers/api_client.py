@@ -10,7 +10,9 @@ from app.config import settings
 from app.database import DbSession
 from app.integrations.redis_client import get_redis_client
 from app.repositories import UserConnectionRepository
+from app.schemas.model_crud.credentials import OAuthTokenResponse
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
+from app.utils.context import failed_refreshes_var
 from app.utils.exceptions import (
     ProviderError,
     ProviderNotConnectedError,
@@ -139,13 +141,42 @@ def get_valid_token(
                     oauth.revoke_connection(db, user_id, reason="no_refresh_token")
                 raise ReauthRequiredError(provider_name, user_id, "Token expired and no refresh token available")
 
-            token_response = oauth.refresh_access_token(
-                db, user_id, connection.refresh_token, revoke_on_failure=revoke_on_failure
+            token_response = _refresh_once_per_run(
+                db, user_id, provider_name, oauth, connection.refresh_token, revoke_on_failure=revoke_on_failure
             )
             # The refresh stored the new expiry on this session's connection
             return _cache_token(db, cache_key, token_response.access_token, connection.token_expires_at)
 
     return _cache_token(db, cache_key, connection.access_token, connection.token_expires_at)
+
+
+def _refresh_once_per_run(
+    db: DbSession,
+    user_id: str,
+    provider_name: str,
+    oauth: BaseOAuthTemplate,
+    refresh_token: str,
+    *,
+    revoke_on_failure: bool,
+) -> OAuthTokenResponse:
+    """Refresh the token, unless a refresh for this user and provider already failed in this sync run.
+
+    A sync run fetches several data types one after another, each asking for a token. Once the
+    token endpoint refused this grant, asking again only repeats the refusal (or trips the
+    provider's rate limit, as Withings' 601 does), so the run's later fetches fail fast with
+    the first error instead of calling the endpoint again. Kept in the run's context rather than
+    Redis: the next run, an hour later or started by the user, must try again.
+    """
+    failures = failed_refreshes_var.get()
+    key = (provider_name, user_id)
+    if failures is not None and (failure := failures.get(key)) is not None:
+        raise failure.with_traceback(None)
+    try:
+        return oauth.refresh_access_token(db, user_id, refresh_token, revoke_on_failure=revoke_on_failure)
+    except Exception as e:
+        if failures is not None:
+            failures[key] = e
+        raise
 
 
 def _failing_since_key(provider_name: str, user_id: str) -> str:
@@ -214,8 +245,8 @@ def _reload_token_after_401(
         # Without a refresh token the grant can't be told apart from an endpoint the user didn't consent to
         if not connection.refresh_token:
             return None
-        token_response = oauth.refresh_access_token(
-            db, user_id, connection.refresh_token, revoke_on_failure=revoke_on_failure
+        token_response = _refresh_once_per_run(
+            db, user_id, provider_name, oauth, connection.refresh_token, revoke_on_failure=revoke_on_failure
         )
         return _cache_token(db, cache_key, token_response.access_token, connection.token_expires_at)
 

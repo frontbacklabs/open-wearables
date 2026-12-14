@@ -448,3 +448,16 @@ fork divergence.
     a recompute that leaves served values unchanged should not notify. An ingest completion
     can precede these writes, leaving Ren's webhook-triggered read stale without these
     follow-up events. Candidate for upstreaming.
+30. **Linked profiles share one Withings grant.** `BaseOAuthTemplate.shares_grant_across_linked_connections`
+    (on for `WithingsOAuth` only), `_share_grant_with_linked` (called from `_save_connection` and
+    after every successful refresh), `_adopt_linked_grant` (a rejected refresh adopts a newer grant
+    a linked active connection holds before revoking), and
+    `UserConnectionRepository.share_tokens_with_linked` / `get_newest_linked_grant` exist because
+    Withings keeps one live grant per (app, Withings account): authorizing or refreshing it from one
+    profile voids every linked profile's tokens. `withings_token_error` treats envelope status 503
+    ("Invalid params") on `refresh_access_token` as a spent grant. `_refresh_once_per_run` in
+    `api_client.py`, with `failed_refreshes_var` scoped by `sync_run_context`, makes a sync run's
+    later token requests re-raise its first refresh failure instead of calling the token endpoint
+    again. Taking upstream's versions brings back the dead linked profile that fails every hourly
+    pull and the per-run refresh storm that trips Withings' 601 rate limit (FRO-6458). Candidate for
+    upstreaming.

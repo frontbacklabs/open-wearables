@@ -412,6 +412,86 @@ class UserConnectionRepository(
         db_session.refresh(connection)
         return connection
 
+    def share_tokens_with_linked(
+        self,
+        db_session: DbSession,
+        provider: str,
+        provider_user_id: str,
+        exclude_user_id: str,
+        access_token: str,
+        refresh_token: str | None,
+        token_expires_at: datetime,
+        written_before: datetime,
+    ) -> int:
+        """Write one grant onto every other active connection to the same provider account.
+
+        Rows written at or after ``written_before`` are left alone: they may already hold a newer
+        grant than this one (an authorization or refresh that finished meanwhile). One UPDATE, so
+        no sibling's refresh lock is taken; a sibling refreshing concurrently with the grant this
+        replaces is rejected by the provider and adopts this grant (``get_newest_linked_grant``).
+        """
+        values: dict[str, object] = {
+            "access_token": access_token,
+            "token_expires_at": token_expires_at,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        if refresh_token:
+            values["refresh_token"] = refresh_token
+        result = cast(
+            CursorResult,
+            db_session.execute(
+                update(self.model)
+                .where(
+                    self.model.provider == provider,
+                    self.model.provider_user_id == provider_user_id,
+                    self.model.status == ConnectionStatus.ACTIVE,
+                    self.model.user_id != exclude_user_id,
+                    self.model.updated_at < written_before,
+                )
+                .values(**values)
+                .execution_options(synchronize_session="fetch")
+            ),
+        )
+        db_session.commit()
+        return result.rowcount
+
+    def get_newest_linked_grant(
+        self,
+        db_session: DbSession,
+        provider: str,
+        provider_user_id: str,
+        spent_refresh_token: str,
+        written_after: datetime | None,
+    ) -> tuple[str, str, datetime | None, datetime] | None:
+        """The newest grant an active connection to this provider account holds other than the spent one.
+
+        Returns ``(access_token, refresh_token, token_expires_at, updated_at)``, or None. Includes the
+        caller's own row, which a linked profile may have rewritten since it was read. Reads the columns
+        rather than the entities, so the session's identity map can't serve stale tokens.
+        """
+        query = (
+            db_session.query(
+                self.model.access_token,
+                self.model.refresh_token,
+                self.model.token_expires_at,
+                self.model.updated_at,
+            )
+            .filter(
+                self.model.provider == provider,
+                self.model.provider_user_id == provider_user_id,
+                self.model.status == ConnectionStatus.ACTIVE,
+                self.model.access_token.is_not(None),
+                self.model.refresh_token.is_not(None),
+            )
+            .order_by(self.model.updated_at.desc())
+        )
+        if written_after is not None:
+            query = query.filter(self.model.updated_at > written_after)
+        for access_token, refresh_token, token_expires_at, updated_at in query.all():
+            if access_token and refresh_token and refresh_token != spent_refresh_token:
+                return access_token, refresh_token, token_expires_at, updated_at
+        return None
+
     def reload_tokens(self, db_session: DbSession, connection: UserConnection) -> None:
         """Re-read the token columns another worker may have written, keeping unflushed changes to the rest."""
         db_session.refresh(connection, attribute_names=["access_token", "refresh_token", "token_expires_at"])
