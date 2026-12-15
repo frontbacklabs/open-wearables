@@ -451,7 +451,14 @@ fork divergence.
     again. Taking upstream's versions brings back the dead linked profile that fails every hourly
     pull and the per-run refresh storm that trips Withings' 601 rate limit (FRO-6458). Candidate for
     upstreaming.
-31. **Google Health webhook coalescing.** Keep `GoogleWebhookHandler._queue_window`
+31. **Google Health webhook coalescing.**
+    - 2026-12-15 — Backend Engineer (FRO-6833). Preserve the cursor on clips in
+      `webhook_handler.py` (`google_health_webhook_max_window_hours`, default 48),
+      one lost-fetch recovery in `webhook_window.py`, chunk writes in `data_247.sync_data_type`
+      and `helpers.extend_points` across Google handlers. Removing these bounds can
+      replay an oversized backlog until each worker runs out of memory. Candidate for upstreaming.
+
+    Keep `GoogleWebhookHandler._queue_window`
     and `GoogleWebhookWindowStore` in `backend/app/services/providers/google_health/`,
     and `process_google_coalesced_webhook` in `webhook_push_task.py`. They collapse
     bursts into one fetch and sync status per user and data type, and reschedule 429s

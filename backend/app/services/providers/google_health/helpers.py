@@ -19,6 +19,17 @@ GOOGLE_HEALTH_API_SOURCE = "google_health_api"
 
 # Google truncates pageSize to 25 for the session data types; larger values are ignored.
 SESSION_PAGE_SIZE = 25
+GOOGLE_HEALTH_MAX_POINTS_PER_FETCH = 200_000
+
+
+class GoogleHealthPointLimitError(RuntimeError):
+    """A single paginated request exceeded the point budget."""
+
+
+def extend_points(points: list[dict[str, Any]], batch: list[dict[str, Any]]) -> None:
+    if len(points) + len(batch) > GOOGLE_HEALTH_MAX_POINTS_PER_FETCH:
+        raise GoogleHealthPointLimitError(f"Google Health fetch exceeded {GOOGLE_HEALTH_MAX_POINTS_PER_FETCH} points")
+    points.extend(batch)
 
 
 def parse_page(response: Any, endpoint: str) -> DataPointsPage:
@@ -43,6 +54,9 @@ def next_page_token(page: DataPointsPage, seen: set[str], endpoint: str) -> str 
         return None
     if token in seen:
         raise RuntimeError(f"{endpoint} returned a repeated page token")
+    # Even empty pages can carry unique tokens. Bound the guard itself too.
+    if len(seen) >= GOOGLE_HEALTH_MAX_POINTS_PER_FETCH:
+        raise RuntimeError("Google Health fetch exceeded pagination limit")
     seen.add(token)
     return token
 

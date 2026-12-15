@@ -23,6 +23,7 @@ from app.services.providers.google_health.coverage import WORKOUT_ENERGY_SERIES
 from app.services.providers.google_health.helpers import (
     GOOGLE_HEALTH_API_SOURCE,
     SESSION_PAGE_SIZE,
+    extend_points,
     extract_form_factor,
     extract_source,
     next_page_token,
@@ -99,7 +100,7 @@ class GoogleHealthApiWorkouts(BaseWorkoutsTemplate):
                 trace_id=self.LIST_ENDPOINT,
             )
             page = parse_page(response, self.LIST_ENDPOINT)
-            points.extend(page.data_points)
+            extend_points(points, page.data_points)
             page_token = next_page_token(page, seen, self.LIST_ENDPOINT)
             if not page_token:
                 break
