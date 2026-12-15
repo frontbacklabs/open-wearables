@@ -212,7 +212,7 @@ env:
     ENVIRONMENT: production
     # RDS endpoint hostname. GCP used a Cloud SQL unix socket (/cloudsql/...);
     # on AWS psycopg connects over TCP, so DB_PORT is required again.
-    DB_HOST: "open-wearables-db-cluster.cluster-c8d2euw82e47.us-east-1.rds.amazonaws.com"
+    DB_HOST: "open-wearables-db.c8d2euw82e47.us-east-1.rds.amazonaws.com"
     DB_PORT: "5432"
     DB_NAME: open-wearables
     # ElastiCache node-based Valkey (open-wearables-cache, cluster mode OFF).
