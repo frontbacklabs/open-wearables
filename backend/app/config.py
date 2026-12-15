@@ -135,6 +135,11 @@ class Settings(BaseSettings):
     # VALIDATION SETTINGS
     min_password_length: int = 8
 
+    # Celery worker memory watchdog (zero disables each limit)
+    worker_memory_soft_limit_mb: int = Field(default=0, ge=0)
+    worker_memory_hard_limit_mb: int = Field(default=0, ge=0)
+    worker_memory_check_interval_seconds: int = Field(default=15, gt=0)
+
     # REDIS SETTINGS
     redis_host: str = "localhost"
     redis_port: int = 6379

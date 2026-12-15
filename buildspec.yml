@@ -998,10 +998,14 @@ phases:
         # queue on checkout. NOTE: like cloudbuild's worker, this consumes only
         # default,sdk_sync,garmin_sync,webhook_sync — the xml_sync prefork worker
         # from worker.sh still has no production consumer.
+        # FRO-6833: --pool=threads shares one process, so prefork-only child
+        # limits cannot protect the 8192 MiB worker. Drain first, then exit before OOM.
         WORKER_ENVIRONMENT="$(jq -c \
           '. + [
             {"name":"DB_POOL_SIZE","value":"8"},
-            {"name":"DB_MAX_OVERFLOW","value":"4"}
+            {"name":"DB_MAX_OVERFLOW","value":"4"},
+            {"name":"WORKER_MEMORY_SOFT_LIMIT_MB","value":"5632"},
+            {"name":"WORKER_MEMORY_HARD_LIMIT_MB","value":"6912"}
           ]' <<<"$SHARED_ENVIRONMENT")"
         WORKER_COMMAND='["celery","-A","app.main:celery_app","worker","--loglevel=info",'
         WORKER_COMMAND+='"--pool=threads","--concurrency=8","--prefetch-multiplier=1",'

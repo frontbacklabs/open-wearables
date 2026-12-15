@@ -20,6 +20,7 @@ from app.extensions import (
     events,
     get_active_extensions,
 )
+from app.integrations.celery.memory_watchdog import start_memory_watchdog
 from app.integrations.otel import init_otel, shutdown_otel
 from app.services import raw_payload_storage
 from app.utils.config_utils import LogFormat
@@ -27,6 +28,8 @@ from app.utils.logging_setup import configure_logging
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
+
+signals.worker_ready.connect(start_memory_watchdog)
 
 
 class _WebhookTraceFilter(logging.Filter):
