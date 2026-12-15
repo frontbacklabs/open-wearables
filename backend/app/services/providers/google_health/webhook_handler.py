@@ -282,14 +282,37 @@ class GoogleWebhookHandler(BaseWebhookHandler):
         self, db: DbSession, connection: UserConnection, data_type: str, window: GoogleWebhookWindow
     ) -> dict[str, Any]:
         user_id = connection.user_id
+        span = window.end - window.start
+        cap = timedelta(hours=settings.google_health_webhook_max_window_hours)
+        clipped = span > cap
+        start = window.end - cap if clipped else window.start
+        logger.info(
+            "Starting Google webhook fetch",
+            provider="google_health",
+            user_id=user_id,
+            data_type=data_type,
+            span_hours=span.total_seconds() / 3600,
+            coalesced=window.count,
+        )
+        if clipped:
+            logger.warning(
+                "Google webhook window clipped",
+                provider="google_health",
+                user_id=user_id,
+                data_type=data_type,
+                original_span_hours=span.total_seconds() / 3600,
+                clipped_span_hours=settings.google_health_webhook_max_window_hours,
+                coalesced=window.count,
+            )
         # Bound the cursor to the fetch's start, not its end: data that lands
         # at the provider mid-fetch isn't in the response, so stamping wall-clock
         # now would claim coverage the fetch never read. Without pull lookback
         # the next live pull would then start past that data and miss it.
         fetch_started_at = datetime.now(timezone.utc)
-        count = self._fetch_and_save(db, user_id, data_type, window.start, window.end)
-        # GREATEST keeps a newer stamp from another sync.
-        self.connection_repo.advance_last_synced_at(db, connection, fetch_started_at)
+        count = self._fetch_and_save(db, user_id, data_type, start, window.end)
+        # Preserve the live pull's entire lookback when we skipped the older part.
+        if not clipped:
+            self.connection_repo.advance_last_synced_at(db, connection, fetch_started_at)
         db.commit()
 
         logger.info(

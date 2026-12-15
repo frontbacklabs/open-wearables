@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import Session
 
+from app.repositories.data_point_series_repository import TypeCounts, WriteCounts
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.providers.google import DataPointsPage
 from app.services.providers.google_health.data_247 import GoogleHealth247Data
@@ -143,3 +144,63 @@ class TestPerMetricTransactions:
         db.rollback.assert_called()
         # The loop kept going and committed the remaining types rather than aborting.
         assert db.commit.call_count > 1
+
+
+def test_webhook_persists_each_chunk_and_combines_counts(data_247: GoogleHealth247Data) -> None:
+    db = MagicMock(spec=Session)
+    middle = datetime(2026, 9, 2, tzinfo=timezone.utc)
+    first = TypeCounts(1, 2, START, START)
+    second = TypeCounts(3, 4, middle, middle)
+    with (
+        patch.object(data_247.settings_repo, "get_data_granularity", return_value=None),
+        patch.object(data_247, "_native_samples", side_effect=[[MagicMock()], [MagicMock()]]) as build,
+        patch(
+            "app.services.providers.google_health.data_247.timeseries_service.bulk_create_samples",
+            side_effect=[WriteCounts(1, 2, {"heart_rate": first}), WriteCounts(3, 4, {"heart_rate": second})],
+        ) as write,
+    ):
+        result = data_247.sync_data_type(db, USER_ID, "heart-rate", START.replace(microsecond=500000), END)
+    assert [call.args[-2:] for call in build.call_args_list] == [
+        (START.replace(microsecond=500000), middle),
+        (middle, END),
+    ]
+    assert write.call_count == db.commit.call_count == 2
+    assert isinstance(result, WriteCounts)
+    assert (int(result), result.inserted, result.updated) == (10, 4, 6)
+    assert result.by_type == {"heart_rate": first.merged_with(second)}
+
+
+def test_endless_pages_stop_at_first_excess_point(data_247: GoogleHealth247Data) -> None:
+    pages = 0
+
+    def request(**kwargs: object) -> dict:
+        nonlocal pages
+        pages += 1
+        assert pages <= 3
+        return {"dataPoints": [{}], "nextPageToken": str(pages)}
+
+    with (
+        patch("app.services.providers.google_health.helpers.GOOGLE_HEALTH_MAX_POINTS_PER_FETCH", 2),
+        patch("app.services.providers.google_health.data_247.make_authenticated_request", side_effect=request),
+        patch("app.services.providers.google_health.data_247.store_raw_payload"),
+        pytest.raises(RuntimeError, match="Google Health fetch exceeded 2 points"),
+    ):
+        data_247._fetch_points(MagicMock(), USER_ID, "test")
+    assert pages == 3
+
+
+def test_daily_webhook_does_not_write_overlapping_dates_twice(data_247: GoogleHealth247Data) -> None:
+    points = [
+        {"dailyRestingHeartRate": {"date": {"year": 2026, "month": 9, "day": day}, "beatsPerMinute": 60}}
+        for day in (1, 2, 3)
+    ]
+    with (
+        patch.object(data_247.settings_repo, "get_data_granularity", return_value=None),
+        patch.object(data_247, "_fetch_points", return_value=points),
+        patch(
+            "app.services.providers.google_health.data_247.timeseries_service.bulk_create_samples",
+            side_effect=[WriteCounts(2, 0), WriteCounts(1, 0)],
+        ) as write,
+    ):
+        data_247.sync_data_type(MagicMock(), USER_ID, "daily-resting-heart-rate", START, END)
+    assert [[item.recorded_at.day for item in call.args[1]] for call in write.call_args_list] == [[1, 2], [3]]

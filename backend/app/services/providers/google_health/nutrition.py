@@ -16,7 +16,9 @@ from app.services.event_record_service import event_record_service
 from app.services.providers.api_client import make_authenticated_request
 from app.services.providers.google_health.helpers import (
     GOOGLE_HEALTH_API_SOURCE,
+    extend_points,
     extract_source,
+    next_page_token,
     parse_interval,
     parse_page,
     read_number,
@@ -140,6 +142,7 @@ class GoogleHealthApiNutrition:
     def _fetch(self, db: DbSession, user_id: str, start_time: datetime, end_time: datetime) -> list[dict[str, Any]]:
         points: list[dict[str, Any]] = []
         page_token: str | None = None
+        seen: set[str] = set()
         while True:
             params: dict[str, Any] = {"pageSize": self.PAGE_SIZE, "filter": civil_start_filter(start_time, end_time)}
             if page_token:
@@ -163,8 +166,8 @@ class GoogleHealthApiNutrition:
                 trace_id=self.LIST_ENDPOINT,
             )
             page = parse_page(response, self.LIST_ENDPOINT)
-            points.extend(page.data_points)
-            page_token = page.next_page_token
+            extend_points(points, page.data_points)
+            page_token = next_page_token(page, seen, self.LIST_ENDPOINT)
             if not page_token:
                 break
         return points

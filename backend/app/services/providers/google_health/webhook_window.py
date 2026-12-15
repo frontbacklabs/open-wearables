@@ -10,6 +10,9 @@ from redis import WatchError
 
 from app.constants.celery_tasks import CeleryQueue, CeleryTask
 from app.integrations.redis_client import get_redis_client
+from app.utils.structured_logging import get_logger
+
+logger = get_logger(__name__)
 
 # A scheduled window whose task has not claimed it this long after its countdown, or a claim this old,
 # is presumed lost (failed publish, dead worker): the next notification adopts it and schedules a new task.
@@ -49,6 +52,7 @@ class _PendingWindow(BaseModel):
     generation: str
     window: GoogleWebhookWindow | None
     claimed: bool = False
+    recoveries: int = 0
     # The window the claiming task is fetching, kept until it finishes so a lost claim can be re-adopted.
     inflight: GoogleWebhookWindow | None = None
     claimant: str | None = None
@@ -95,6 +99,22 @@ class GoogleWebhookWindowStore:
         remaining = get_redis_client().pttl(self.cooldown_key)
         return ceil(remaining / 1000) if remaining > 0 else 0
 
+    def _recover(self, current: _PendingWindow) -> tuple[GoogleWebhookWindow | None, int]:
+        # A failed publish never started a fetch. Carry its budget through rescheduling.
+        if current.inflight is None:
+            return current.window, current.recoveries
+        if current.recoveries:
+            logger.error(
+                "Dropping Google webhook window after repeated lost fetches",
+                provider="google_health",
+                user_id=self.user_id,
+                data_type=self.data_type,
+                span_hours=(current.inflight.end - current.inflight.start).total_seconds() / 3600,
+                recoveries=current.recoveries,
+            )
+            return current.window, 0
+        return _union(current.inflight, current.window), 1
+
     def merge(self, window: GoogleWebhookWindow, countdown: int) -> tuple[str, int] | None:
         """Buffer the window; return the generation and countdown to schedule when no live task covers it."""
         countdown = max(countdown, self._remaining_cooldown())
@@ -103,10 +123,13 @@ class GoogleWebhookWindowStore:
             now = datetime.now(timezone.utc)
             if current is not None and current.stale_at > now:
                 return current.model_copy(update={"window": window.merge(current.window)}), None
-            adopted = window.merge(_union(current.inflight, current.window)) if current is not None else window
+            previous, recoveries = self._recover(current) if current is not None else (None, 0)
             generation = uuid4().hex
             pending = _PendingWindow(
-                generation=generation, window=adopted, stale_at=now + timedelta(seconds=countdown) + _STALE_AFTER
+                generation=generation,
+                window=window.merge(previous),
+                recoveries=recoveries,
+                stale_at=now + timedelta(seconds=countdown) + _STALE_AFTER,
             )
             return pending, (generation, countdown)
 
@@ -120,15 +143,16 @@ class GoogleWebhookWindowStore:
             redelivered = current.claimed and claimant is not None and current.claimant == claimant
             if current.claimed and not redelivered:
                 return current, None
-            window = _union(current.inflight, current.window) if redelivered else current.window
+            window, recoveries = self._recover(current)
             if window is None:
-                return current, None
+                return None, None
             # Retain ownership of the key while fetching: new arrivals wait here rather than starting a
             # second fetch that could bypass a Retry-After from this one.
             claim = _PendingWindow(
                 generation=generation,
                 window=None,
                 claimed=True,
+                recoveries=recoveries,
                 inflight=window,
                 claimant=claimant,
                 stale_at=datetime.now(timezone.utc) + _STALE_AFTER,
@@ -147,6 +171,7 @@ class GoogleWebhookWindowStore:
             new_generation = uuid4().hex
             pending = _PendingWindow(
                 generation=new_generation,
+                recoveries=current.recoveries if retry is not None else 0,
                 window=window,
                 stale_at=datetime.now(timezone.utc) + timedelta(seconds=countdown) + _STALE_AFTER,
             )

@@ -98,7 +98,11 @@ def test_fifteen_notifications_fetch_the_union_once(
     )
     strategy.webhooks.connection_repo.advance_last_synced_at.assert_called_once()
     assert before <= strategy.webhooks.connection_repo.advance_last_synced_at.call_args.args[2] <= after
-    log.assert_called_once()
+    assert log.call_count == 2
+    start_log = log.call_args_list[0]
+    assert start_log.args == ("Starting Google webhook fetch",)
+    assert start_log.kwargs["span_hours"] == 19 / 3600
+    assert start_log.kwargs["coalesced"] == 15
     assert log.call_args.args[0] == "Google webhook notification processed"
     assert log.call_args.kwargs["coalesced"] == 15
     emit.assert_called_once()
@@ -206,7 +210,10 @@ def test_lost_claim_is_adopted_by_the_next_notification(
     assert schedule.call_count == 1
 
     mocker.patch.object(webhook_window, "_STALE_AFTER", timedelta(seconds=-1))
-    assert store.take(generation, "task-1") is not None
+    # Second redelivery drops the original claim but takes the buffered notification.
+    fresh = store.take(generation, "task-1")
+    assert fresh is not None
+    assert fresh.start == BEGIN + timedelta(seconds=20)
     task.process_webhook_push("google_health", _notification(40, 50), "after-lease")
     assert schedule.call_count == 2
     adopted_args = schedule.call_args.kwargs["args"]
@@ -214,7 +221,7 @@ def test_lost_claim_is_adopted_by_the_next_notification(
     assert task.process_google_coalesced_webhook(*adopted_args)["status"] == "processed"
     assert route.call_count == 1
     assert route.calls.last.request.url.params["filter"] == (
-        'blood_glucose.sample_time.physical_time >= "2026-11-12T08:00:00Z" AND '
+        'blood_glucose.sample_time.physical_time >= "2026-11-12T08:00:20Z" AND '
         'blood_glucose.sample_time.physical_time < "2026-11-12T08:00:50Z"'
     )
     emit.assert_called_once()
@@ -301,3 +308,62 @@ def test_delete_unknown_user_and_no_interval_do_not_queue(
     schedule.assert_not_called()
     fetch.assert_not_called()
     strategy.webhooks.connection_repo.advance_last_synced_at.assert_not_called()
+
+
+def test_clip_merged_window_without_advancing_pull_cursor(
+    setup: tuple[GoogleHealthStrategy, MagicMock, Mock, Mock], mocker: MockerFixture
+) -> None:
+    strategy, db, schedule, _ = setup
+    fetch = mocker.patch.object(strategy.webhooks, "_fetch_and_save", return_value=1)
+    warning = mocker.patch.object(webhook_handler.logger, "warning")
+    seconds = 30 * 86400
+    task.process_webhook_push("google_health", _notification(), "trace")
+    task.process_webhook_push("google_health", _notification(seconds - 10, seconds), "trace")
+    assert task.process_google_coalesced_webhook(*schedule.call_args.kwargs["args"])["status"] == "processed"
+    end = BEGIN + timedelta(days=30)
+    fetch.assert_called_once_with(db, USER_ID, GLUCOSE, end - timedelta(hours=48), end)
+    strategy.webhooks.connection_repo.advance_last_synced_at.assert_not_called()
+    warning.assert_called_once_with(
+        "Google webhook window clipped",
+        provider="google_health",
+        user_id=USER_ID,
+        data_type=GLUCOSE,
+        original_span_hours=720,
+        clipped_span_hours=48,
+        coalesced=2,
+    )
+
+
+def test_stale_legacy_claim_recovered_once_then_dropped(mocker: MockerFixture) -> None:
+    store = webhook_window.GoogleWebhookWindowStore(USER_ID, GLUCOSE)
+    error = mocker.patch.object(webhook_window.logger, "error")
+    mocker.patch.object(webhook_window, "_STALE_AFTER", timedelta(seconds=-1))
+    original = webhook_window.GoogleWebhookWindow(
+        start=BEGIN, end=BEGIN + timedelta(hours=1), provider_user_id=HEALTH_ID, trace_id="trace"
+    )
+    legacy = webhook_window._PendingWindow(
+        generation="old",
+        window=None,
+        inflight=original,
+        claimed=True,
+        stale_at=datetime.now(timezone.utc) - timedelta(hours=1),
+    )
+    webhook_window.get_redis_client().set(store.key, legacy.model_dump_json(exclude={"recoveries"}))
+    fresh = original.model_copy(update={"start": BEGIN + timedelta(minutes=30)})
+    first = store.merge(fresh, 0)
+    assert first is not None
+    assert store.take(first[0], "first") == fresh.merge(original)
+    second = store.merge(fresh, 0)
+    assert second is not None
+    assert store.take(second[0], "second") == fresh
+    error.assert_called_once_with(
+        "Dropping Google webhook window after repeated lost fetches",
+        provider="google_health",
+        user_id=USER_ID,
+        data_type=GLUCOSE,
+        span_hours=1,
+        recoveries=1,
+    )
+    assert store.take(second[0], "second") == fresh
+    assert store.take(second[0], "second") is None
+    assert webhook_window.get_redis_client().get(store.key) is None

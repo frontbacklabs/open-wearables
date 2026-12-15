@@ -44,6 +44,7 @@ from app.services.providers.google_health.helpers import (
     GOOGLE_HEALTH_API_SOURCE,
     chunk_range,
     civil_interval,
+    extend_points,
     extract_form_factor,
     extract_source,
     next_page_token,
@@ -187,14 +188,30 @@ class GoogleHealth247Data(Base247DataTemplate):
         )
         if granularity is not DataGranularity.RAW:
             raise UnsupportedGranularityError(granularity)
-        if metric.use_list(granularity):
-            samples = self._native_samples(db, user_id, metric, start_time, end_time)
-        else:
-            samples = self._rollup_samples(db, user_id, metric, start_time, end_time, granularity)
-        if not samples:
-            return None
-        counts = timeseries_service.bulk_create_samples(db, samples)
-        db.commit()
+        native = metric.use_list(granularity)
+        max_days = 1 if native or metric.rollup_spec is None else metric.rollup_spec.max_range_days
+        counts: WriteCounts | None = None
+        for start, end in chunk_range(start_time, end_time, max_days):
+            if native:
+                # Google filters truncate to seconds. Match both sides of internal boundaries
+                # so the next chunk accepts points in the first fractional second.
+                if start != start_time:
+                    start = start.replace(microsecond=0)
+                if end != end_time:
+                    end = end.replace(microsecond=0)
+                samples = self._native_samples(db, user_id, metric, start, end)
+                # Date filters include yesterday and the end date, both already written by the prior chunk.
+                if start != start_time and metric.list_spec and metric.list_spec.time is TimeShape.DATE:
+                    samples = [sample for sample in samples if sample.recorded_at.date() > start.date()]
+            else:
+                samples = self._rollup_samples(db, user_id, metric, start, end, granularity)
+            if not samples:
+                continue
+            written = timeseries_service.bulk_create_samples(db, samples)
+            # The series service holds a copy for its after_commit webhook.
+            db.commit()
+            counts = written if counts is None else counts + written
+            del samples
         return counts
 
     def _scope_granted(self, db: DbSession, user_id: str, scope: str) -> bool:
@@ -300,7 +317,7 @@ class GoogleHealth247Data(Base247DataTemplate):
                 trace_id=endpoint,
             )
             page = parse_page(response, endpoint)
-            points.extend(page.rollup_data_points)
+            extend_points(points, page.rollup_data_points)
             page_token = next_page_token(page, seen, endpoint)
             if not page_token:
                 break
@@ -536,7 +553,7 @@ class GoogleHealth247Data(Base247DataTemplate):
                 trace_id=endpoint,
             )
             page = parse_page(response, endpoint)
-            points.extend(page.data_points)
+            extend_points(points, page.data_points)
             page_token = next_page_token(page, seen, endpoint)
             if not page_token:
                 break
