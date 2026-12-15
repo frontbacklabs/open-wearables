@@ -29,6 +29,16 @@ migrations/              # Alembic migrations
 scripts/                 # Utility scripts
 ```
 
+## Celery worker memory
+
+The ECS worker shares one DB pool across threads. Celery's `--max-tasks-per-child` and
+`--max-memory-per-child` apply only to prefork. At `worker_ready`, the watchdog samples
+cgroup v2 usage (fallback process RSS) every `WORKER_MEMORY_CHECK_INTERVAL_SECONDS` (default 15).
+`WORKER_MEMORY_SOFT_LIMIT_MB` (5632 MiB on ECS) logs active task names, IDs and runtimes,
+stops intake and requests warm shutdown. At `WORKER_MEMORY_HARD_LIMIT_MB` (6912 MiB),
+the worker exits immediately even while draining. ECS replaces it and the broker redelivers
+unacknowledged `acks_late` tasks after the visibility timeout. Each unset or zero limit is disabled.
+
 ## Common Patterns
 
 ### Creating New Endpoints

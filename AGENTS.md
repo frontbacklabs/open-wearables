@@ -461,3 +461,8 @@ fork divergence.
     notification adopts it; the cooldown key holds Google's `Retry-After` past the last retry.
     Upstream's per-notification fetch exhausts the quota for frequent data such as CGM
     readings. Candidate for upstreaming.
+32. **Threads worker memory (FRO-6833).** Preserve the `worker_ready` connection in
+    `backend/app/integrations/celery/core.py`, `memory_watchdog.py`, its `app/config.py`
+    settings and worker-only limits in `buildspec.yml`. Losing the drain and hard exit
+    leaves the shared threads process exposed to OOM kills because Celery's child
+    recycling requires prefork. Candidate for upstreaming.
