@@ -22,9 +22,13 @@ SESSION_PAGE_SIZE = 25
 GOOGLE_HEALTH_MAX_POINTS_PER_FETCH = 200_000
 
 
+class GoogleHealthPointLimitError(RuntimeError):
+    """A single paginated request exceeded the point budget."""
+
+
 def extend_points(points: list[dict[str, Any]], batch: list[dict[str, Any]]) -> None:
     if len(points) + len(batch) > GOOGLE_HEALTH_MAX_POINTS_PER_FETCH:
-        raise RuntimeError(f"Google Health fetch exceeded {GOOGLE_HEALTH_MAX_POINTS_PER_FETCH} points")
+        raise GoogleHealthPointLimitError(f"Google Health fetch exceeded {GOOGLE_HEALTH_MAX_POINTS_PER_FETCH} points")
     points.extend(batch)
 
 

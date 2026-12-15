@@ -16,6 +16,7 @@ from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.providers.google import DataPointsPage
 from app.services.providers.google_health.data_247 import GoogleHealth247Data
 from app.services.providers.google_health.helpers import parse_page
+from app.services.providers.google_health.metrics import METRICS
 from app.services.providers.google_health.oauth import GoogleOAuth
 
 USER_ID = str(uuid4())
@@ -204,3 +205,36 @@ def test_daily_webhook_does_not_write_overlapping_dates_twice(data_247: GoogleHe
     ):
         data_247.sync_data_type(MagicMock(), USER_ID, "daily-resting-heart-rate", START, END)
     assert [[item.recorded_at.day for item in call.args[1]] for call in write.call_args_list] == [[1, 2], [3]]
+
+
+@pytest.mark.parametrize("oversized_day", [False, True])
+def test_oversized_pull_retries_daily_with_the_same_limit(data_247: GoogleHealth247Data, oversized_day: bool) -> None:
+    db = MagicMock(spec=Session)
+    points = [
+        {"heartRate": {"sampleTime": {"physicalTime": f"2026-09-0{day}T12:00:00Z"}, "beatsPerMinute": 60}}
+        for day in (1, 2)
+    ]
+    module = "app.services.providers.google_health.data_247"
+    with (
+        patch(f"{module}.METRICS", [metric for metric in METRICS if metric.data_type == "heart-rate"]),
+        patch(f"{module}.DAILY_ROLLUP_METRICS", []),
+        patch(f"{module}.DERIVED_DAILY_METRICS", []),
+        patch.object(data_247.settings_repo, "get_data_granularity", return_value=None),
+        patch.object(data_247.sleep, "load_and_save", return_value=0),
+        patch.object(data_247, "_scope_granted", return_value=False),
+        patch("app.services.providers.google_health.helpers.GOOGLE_HEALTH_MAX_POINTS_PER_FETCH", 1),
+        patch(f"{module}.store_raw_payload"),
+        patch(
+            f"{module}.make_authenticated_request",
+            side_effect=[
+                {"dataPoints": points},
+                {"dataPoints": points[:1]},
+                {"dataPoints": points if oversized_day else points[1:]},
+            ],
+        ) as request,
+        patch(f"{module}.timeseries_service.bulk_create_samples", return_value=WriteCounts(1, 0)) as write,
+    ):
+        result = data_247.load_and_save_all(db, USER_ID, START, END)
+    assert request.call_count == 3
+    assert write.call_count == result.inserted == (1 if oversized_day else 2)
+    assert result.outcomes["heart-rate"].error_codes == (("GoogleHealthPointLimitError",) if oversized_day else ())

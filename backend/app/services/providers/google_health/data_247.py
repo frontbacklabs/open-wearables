@@ -42,6 +42,7 @@ from app.schemas.providers.google import (
 from app.services.providers.api_client import make_authenticated_request
 from app.services.providers.google_health.helpers import (
     GOOGLE_HEALTH_API_SOURCE,
+    GoogleHealthPointLimitError,
     chunk_range,
     civil_interval,
     extend_points,
@@ -125,11 +126,14 @@ class GoogleHealth247Data(Base247DataTemplate):
                 if metric.required_scope and not self._scope_granted(db, user_id, metric.required_scope):
                     run.result.skip(metric.data_type)
                     continue
+                daily_retry = None
                 if metric.use_list(granularity):
+                    if end_time - start_time > timedelta(days=1):
+                        daily_retry = self._metric_chunks(db, user_id, metric, start_time, end_time, granularity)
                     build = partial(self._native_samples, db, user_id, metric, start_time, end_time)
                 else:
                     build = partial(self._rollup_samples, db, user_id, metric, start_time, end_time, granularity)
-                self._store_samples(run, metric.data_type, build)
+                self._store_samples(run, metric.data_type, build, daily_retry)
 
         for derived in DERIVED_DAILY_METRICS:
             build = partial(self._derived_daily_samples, db, user_id, derived, start_time, end_time)
@@ -156,12 +160,30 @@ class GoogleHealth247Data(Base247DataTemplate):
             raise UnsupportedGranularityError(granularity)
         return run.result
 
-    def _store_samples(self, run: Sync247Run, name: str, build: Callable[[], list[TimeSeriesSampleCreate]]) -> None:
-        """Fetch and write one data type in a savepoint, so a failure rolls back only that type."""
-        with run.step(name, savepoint=True, commit=True, rollback_on_error=True, capture=True) as step:
-            samples = build()
-            if samples:
-                step.record(timeseries_service.bulk_create_samples(run.db, samples))
+    def _store_samples(
+        self,
+        run: Sync247Run,
+        name: str,
+        build: Callable[[], list[TimeSeriesSampleCreate]],
+        daily_retry: Iterator[Callable[[], list[TimeSeriesSampleCreate]]] | None = None,
+    ) -> None:
+        """Keep sparse pulls to one request. Retry an oversized native pull once in bounded chunks."""
+        with run.step(name, savepoint=True, commit=True, rollback_on_error=True, capture=True, accumulate=True) as step:
+            try:
+                samples = build()
+            except GoogleHealthPointLimitError:
+                if daily_retry is None:
+                    raise
+            else:
+                if samples:
+                    step.record(timeseries_service.bulk_create_samples(run.db, samples))
+                return
+        # Exit the exception handler before retrying to release the oversized page list.
+        if daily_retry is not None and not run.result.outcomes[name].error_codes:
+            for chunk in daily_retry:
+                self._store_samples(run, name, chunk)
+                if run.result.outcomes[name].error_codes:
+                    break
 
     def sync_data_type(
         self,
@@ -188,23 +210,9 @@ class GoogleHealth247Data(Base247DataTemplate):
         )
         if granularity is not DataGranularity.RAW:
             raise UnsupportedGranularityError(granularity)
-        native = metric.use_list(granularity)
-        max_days = 1 if native or metric.rollup_spec is None else metric.rollup_spec.max_range_days
         counts: WriteCounts | None = None
-        for start, end in chunk_range(start_time, end_time, max_days):
-            if native:
-                # Google filters truncate to seconds. Match both sides of internal boundaries
-                # so the next chunk accepts points in the first fractional second.
-                if start != start_time:
-                    start = start.replace(microsecond=0)
-                if end != end_time:
-                    end = end.replace(microsecond=0)
-                samples = self._native_samples(db, user_id, metric, start, end)
-                # Date filters include yesterday and the end date, both already written by the prior chunk.
-                if start != start_time and metric.list_spec and metric.list_spec.time is TimeShape.DATE:
-                    samples = [sample for sample in samples if sample.recorded_at.date() > start.date()]
-            else:
-                samples = self._rollup_samples(db, user_id, metric, start, end, granularity)
+        for build in self._metric_chunks(db, user_id, metric, start_time, end_time, granularity):
+            samples = build()
             if not samples:
                 continue
             written = timeseries_service.bulk_create_samples(db, samples)
@@ -213,6 +221,38 @@ class GoogleHealth247Data(Base247DataTemplate):
             counts = written if counts is None else counts + written
             del samples
         return counts
+
+    def _metric_chunks(
+        self,
+        db: DbSession,
+        user_id: str,
+        metric: DataTypeMetric,
+        start_time: datetime,
+        end_time: datetime,
+        granularity: DataGranularity,
+    ) -> Iterator[Callable[[], list[TimeSeriesSampleCreate]]]:
+        native = metric.use_list(granularity)
+        max_days = 1 if native or metric.rollup_spec is None else metric.rollup_spec.max_range_days
+        for start, end in chunk_range(start_time, end_time, max_days):
+            if native:
+                # Google filters truncate to seconds. Match both sides of internal boundaries
+                # so the next chunk accepts points in the first fractional second.
+                if start != start_time:
+                    start = start.replace(microsecond=0)
+                if end != end_time:
+                    end = end.replace(microsecond=0)
+                yield partial(self._native_chunk, db, user_id, metric, start, end, start != start_time)
+            else:
+                yield partial(self._rollup_samples, db, user_id, metric, start, end, granularity)
+
+    def _native_chunk(
+        self, db: DbSession, user_id: str, metric: DataTypeMetric, start: datetime, end: datetime, continuation: bool
+    ) -> list[TimeSeriesSampleCreate]:
+        samples = self._native_samples(db, user_id, metric, start, end)
+        # Date filters include yesterday and the end date, both already written by the prior chunk.
+        if continuation and metric.list_spec and metric.list_spec.time is TimeShape.DATE:
+            return [sample for sample in samples if sample.recorded_at.date() > start.date()]
+        return samples
 
     def _scope_granted(self, db: DbSession, user_id: str, scope: str) -> bool:
         return scope_granted(self.connection_repo, db, user_id, self.provider_name, scope)
