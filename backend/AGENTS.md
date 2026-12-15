@@ -37,7 +37,8 @@ cgroup v2 usage (fallback process RSS) every `WORKER_MEMORY_CHECK_INTERVAL_SECON
 `WORKER_MEMORY_SOFT_LIMIT_MB` (5632 MiB on ECS) logs active task names, IDs and runtimes,
 stops intake and requests warm shutdown. At `WORKER_MEMORY_HARD_LIMIT_MB` (6912 MiB),
 the worker exits immediately even while draining. ECS replaces it and the broker redelivers
-unacknowledged `acks_late` tasks after the visibility timeout. Each unset or zero limit is disabled.
+unacknowledged `acks_late` tasks after the visibility timeout. Tasks acknowledged on start,
+including `process_sdk_upload`, can lose unfinished work at hard exit. Each unset or zero limit is disabled.
 
 ## Common Patterns
 
