@@ -29,11 +29,18 @@ def create_svix_db() -> None:
     )
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
+            if conn.execute("SELECT 1 FROM pg_database WHERE datname = 'svix'").fetchone() is not None:
+                logger.info("Svix database already exists, skipping.")
+                return
             try:
                 conn.execute("CREATE DATABASE svix")
                 logger.info("Created 'svix' database.")
             except psycopg.errors.DuplicateDatabase:
                 logger.info("Svix database already exists, skipping.")
+            except psycopg.errors.InsufficientPrivilege:
+                logger.warning(
+                    "The 'svix' database is missing and the current role lacks CREATEDB. Continuing without it."
+                )
     except Exception as e:
         # Best-effort: never block app boot (e.g. managed Postgres without CREATEDB).
         # A real connectivity problem still surfaces at the next alembic step.
