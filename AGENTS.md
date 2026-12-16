@@ -216,7 +216,9 @@ fork divergence.
    the deploy — a merged-but-unapplied migration otherwise rolls the release
    back when new tasks crash on missing columns (2026-11-16, builds 44/45).
    `buildspec.migrate.yml` stays the manual path and the only path for
-   downgrades.
+   downgrades. Keep the `pg_database` check in `backend/scripts/init/create_svix_db.py`
+   (`create_svix_db`). Unconditional creation warns on every start because
+   `ow_app` lacks CREATEDB even when Svix is provisioned. Candidate for upstreaming.
 8. **Sleep latency.** `sleep_latency_seconds` is a fork-only field: the
    `sleep_details` column and its migration, `SleepSummary.sleep_latency_seconds`,
    the summaries-service population from the longest main-sleep session, the Oura
