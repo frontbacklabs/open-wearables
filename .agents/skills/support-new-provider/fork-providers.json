@@ -29,7 +29,8 @@
         "backend/app/services/providers/factory.py": 5,
         "backend/config/.env.example": 5,
         "buildspec.yml": 13,
-        "docs/openapi.json": 1
+        "docs/openapi.json": 1,
+        "docs/providers/supported.mdx": 1
       }
     },
     {
@@ -61,7 +62,8 @@
         "backend/app/services/providers/factory.py": 5,
         "backend/config/.env.example": 5,
         "buildspec.yml": 13,
-        "docs/openapi.json": 1
+        "docs/openapi.json": 1,
+        "docs/providers/supported.mdx": 1
       }
     },
     {
