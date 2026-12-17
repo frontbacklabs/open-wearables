@@ -363,6 +363,7 @@ class SummariesService:
                 avg_hrv_sdnn_ms=avg_hrv_sdnn,
                 avg_hrv_rmssd_ms=avg_hrv_rmssd,
                 avg_respiratory_rate=avg_respiratory_rate,
+                avg_breathing_disturbances=result.get("avg_breathing_disturbances"),
                 avg_spo2_percent=avg_spo2_percent,
             )
             data.append(summary)

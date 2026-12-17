@@ -20817,6 +20817,18 @@
             ],
             "title": "Avg Respiratory Rate"
           },
+          "avg_breathing_disturbances": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avg Breathing Disturbances",
+            "description": "Estimated breathing disturbances per hour of sleep, weighted by sleep length excluding naps"
+          },
           "avg_spo2_percent": {
             "anyOf": [
               {

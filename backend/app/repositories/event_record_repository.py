@@ -109,6 +109,7 @@ _SLEEP_PHYSIOLOGY = {
     "avg_hrv_sdnn": SeriesType.heart_rate_variability_sdnn,
     "avg_hrv_rmssd": SeriesType.heart_rate_variability_rmssd,
     "avg_resp": SeriesType.respiratory_rate,
+    "avg_breathing_disturbances": SeriesType.sleeping_breathing_disturbances,
     "avg_spo2": SeriesType.oxygen_saturation,
 }
 

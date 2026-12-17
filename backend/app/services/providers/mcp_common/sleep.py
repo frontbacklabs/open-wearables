@@ -66,6 +66,7 @@ class Session:
     minutes: dict[str, int] = field(default_factory=dict)
     stages: list[SleepStage] = field(default_factory=list)
     samples: list[tuple[datetime, SeriesType, float]] = field(default_factory=list)
+    breathing_disturbance_onsets: int | None = None  # fork-provider: orion_sleep
 
     def add_stage(self, label: str | None, start: datetime, end: datetime) -> None:
         stage = (label or "").lower()
@@ -259,7 +260,17 @@ class SleepData(Base247DataTemplate):
                     ),
                 )
             )
-            for timestamp, series, value in session.samples:
+            session_samples = session.samples
+            if provider == ProviderName.ORION_SLEEP:  # fork-provider: orion_sleep
+                # Replace legacy epochs even when the revision has no usable rate.
+                disturbances = SeriesType.sleeping_breathing_disturbances
+                replacements.add((str(stored.id), get_series_type_id(disturbances)))
+                onsets = session.breathing_disturbance_onsets
+                asleep = detail.sleep_total_duration_minutes
+                if onsets is not None and asleep is not None and asleep > 0:
+                    rate = onsets * 60 / asleep
+                    session_samples = [*session.samples, (record.start_datetime, disturbances, rate)]
+            for timestamp, series, value in session_samples:
                 replacements.add((str(stored.id), get_series_type_id(series)))
                 samples.append(
                     TimeSeriesSampleCreate(

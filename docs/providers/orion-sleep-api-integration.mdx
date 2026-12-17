@@ -25,7 +25,11 @@ requires a client ID to connect. OAuth uses PKCE S256 and scope `orion:mcp`.
 Orion grants one scope that includes device control. Ren restricts calls to a read allowlist.
 The connector calls `get_insights` in windows of up to 31 days, including naps. Evening
 sessions belong to the next day in the answer's timezone. Epoch readings supply stage
-intervals, pulse, breathing rate, HRV and counts of distinct disturbed runs.
+intervals, pulse, breathing rate and HRV. Each run of flagged breathing epochs counts
+once. When readings and positive asleep minutes are available, Orion sync stores one
+`sleeping_breathing_disturbances` rate (events per asleep hour) at session start.
+The wake day's `avg_breathing_disturbances` weights main sleep rates by sleep length
+and excludes naps.
 The daily breathing disturbance duration stays in the raw response.
 
 [Orion insights reference](https://docs.orionsleep.com/mcp/tools/get-insights)

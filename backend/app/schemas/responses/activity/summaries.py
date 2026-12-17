@@ -131,6 +131,9 @@ class SleepSummary(BaseModel):
     avg_hrv_sdnn_ms: float | None = Field(None, description="Average HRV (SDNN) during sleep")
     avg_hrv_rmssd_ms: float | None = Field(None, description="Average HRV (RMSSD) during sleep")
     avg_respiratory_rate: float | None = None
+    avg_breathing_disturbances: float | None = Field(
+        None, description="Estimated breathing disturbances per hour of sleep, weighted by sleep length excluding naps"
+    )
     avg_spo2_percent: float | None = None
 
 
