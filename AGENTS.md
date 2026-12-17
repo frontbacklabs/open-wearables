@@ -498,3 +498,10 @@ fork divergence.
     could recover a live one. Never log the key or hash. Set
     `SDK_REFRESH_TOKEN_REUSE_GRACE_SECONDS=0` to disable retries (default 120).
     Candidate for upstreaming.
+
+36. **Refresh diagnostics.** Preserve `RefreshTokenService`'s `refresh_token_rejected`
+    warnings and `sdk_token_minted` initial issuance logs in
+    `backend/app/services/refresh_token_service.py`. Losing these events prevents
+    on-call from distinguishing rejection reasons and correlating them with
+    fresh SDK sign-ins. Successful retries emit neither event.
+    Keep credentials out of both. Candidate for upstreaming.

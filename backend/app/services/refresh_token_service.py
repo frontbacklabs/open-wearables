@@ -81,6 +81,7 @@ class RefreshTokenService:
             application_id=application.id if application else None,
             issued_by_developer_id=issued_by_developer_id,
         )
+        logger.info("Minted SDK token", action="sdk_token_minted", user_id=user_id, origin=str(origin))
         return access_token, refresh_token
 
     def create_sdk_refresh_token(
@@ -153,12 +154,29 @@ class RefreshTokenService:
         logger.debug("Created developer refresh token", developer_id=str(developer_id))
         return token_id
 
-    def _retry_child(self, db_session: DbSession, token_id: str, rotation_key_hash: str | None) -> RefreshToken | None:
+    @staticmethod
+    def _log_rejection(token: RefreshToken | None) -> None:
+        fields: dict[str, str | None] = {}
+        reason = "not_found"
+        if token is not None:
+            # Only developer tokens can fail the claim without a revocation.
+            reason = "already_revoked" if token.revoked_at else "developer_expired"
+            fields["token_type"] = str(token.token_type)
+            fields["created_at"] = token.created_at.isoformat()
+            fields["revoked_at"] = token.revoked_at.isoformat() if token.revoked_at else None
+            if token.token_type == TokenType.SDK:
+                fields["user_id"] = token.user_id
+            else:
+                fields["developer_id"] = str(token.developer_id)
+        logger.warning("Refresh token rejected", action="refresh_token_rejected", reason=reason, **fields)
+
+    def _retry_child(
+        self, db_session: DbSession, parent: RefreshToken | None, rotation_key_hash: str | None
+    ) -> RefreshToken | None:
         grace = settings.sdk_refresh_token_reuse_grace_seconds
         if grace <= 0 or rotation_key_hash is None:
             return None
 
-        parent = self.repo.get_by_id(db_session, token_id)
         if (
             parent is None
             or parent.token_type != TokenType.SDK
@@ -211,8 +229,10 @@ class RefreshTokenService:
 
         retry = token is None
         if token is None:
-            token = self._retry_child(db_session, refresh_token_str, rotation_key_hash)
+            parent = self.repo.get_by_id(db_session, refresh_token_str)
+            token = self._retry_child(db_session, parent, rotation_key_hash)
             if token is None:
+                self._log_rejection(parent)
                 raise AuthenticationError("Invalid or revoked refresh token")
 
         if token.token_type == TokenType.SDK:
