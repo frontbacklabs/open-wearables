@@ -44,6 +44,8 @@ class RefreshTokenService:
         origin: SDKTokenOrigin,
         application: Application | None = None,
         issued_by_developer_id: UUID | None = None,
+        *,
+        rotation: bool = False,
     ) -> tuple[str, str]:
         """Issue an SDK access token and a matching refresh token.
 
@@ -53,6 +55,7 @@ class RefreshTokenService:
             origin: How the token is being issued
             application: The application that requested the token (APPLICATION origin)
             issued_by_developer_id: The developer who issued the token (ADMIN / INVITE origin)
+            rotation: Whether this replaces an existing SDK token pair.
 
         Returns:
             Tuple of (access_token, refresh_token)
@@ -69,6 +72,8 @@ class RefreshTokenService:
             application_id=application.id if application else None,
             issued_by_developer_id=issued_by_developer_id,
         )
+        if not rotation:
+            logger.info("Minted SDK token", action="sdk_token_minted", user_id=user_id, origin=str(origin))
         return access_token, refresh_token
 
     def create_sdk_refresh_token(
@@ -137,6 +142,22 @@ class RefreshTokenService:
         logger.debug("Created developer refresh token", developer_id=str(developer_id))
         return token_id
 
+    @staticmethod
+    def _log_rejection(token: RefreshToken | None) -> None:
+        fields: dict[str, str | None] = {}
+        reason = "not_found"
+        if token is not None:
+            # Only developer tokens can fail the claim without a revocation.
+            reason = "already_revoked" if token.revoked_at else "developer_expired"
+            fields["token_type"] = str(token.token_type)
+            fields["created_at"] = token.created_at.isoformat()
+            fields["revoked_at"] = token.revoked_at.isoformat() if token.revoked_at else None
+            if token.token_type == TokenType.SDK:
+                fields["user_id"] = token.user_id
+            else:
+                fields["developer_id"] = str(token.developer_id)
+        logger.warning("Refresh token rejected", action="refresh_token_rejected", reason=reason, **fields)
+
     def refresh_token(self, db_session: DbSession, refresh_token_str: str) -> TokenResponse:
         """Exchange a refresh token for a new access token.
 
@@ -160,6 +181,7 @@ class RefreshTokenService:
             developer_max_age=developer_max_age,
         )
         if not token:
+            self._log_rejection(self.repo.get_by_id(db_session, refresh_token_str))
             raise AuthenticationError("Invalid or revoked refresh token")
 
         # Storing the new refresh token commits the old one's revocation with it, so a failure
@@ -171,6 +193,7 @@ class RefreshTokenService:
                 origin=token.origin,  # ty:ignore[invalid-argument-type]
                 application=token.application,
                 issued_by_developer_id=token.issued_by_developer_id,
+                rotation=True,
             )
             logger.debug("Refreshed SDK token (rotated)", user_id=str(token.user_id))
         elif token.token_type == TokenType.DEVELOPER:

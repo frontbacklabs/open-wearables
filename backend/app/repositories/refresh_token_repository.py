@@ -22,6 +22,10 @@ class RefreshTokenRepository:
         db_session.refresh(token)
         return token
 
+    def get_by_id(self, db_session: DbSession, token_id: str) -> RefreshToken | None:
+        """Read current state even if another request revoked a cached token."""
+        return db_session.get(self.model, token_id, populate_existing=True)
+
     def claim_valid_token(
         self,
         db_session: DbSession,

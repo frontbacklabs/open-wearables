@@ -486,3 +486,9 @@ fork divergence.
     ranks above 100. Seeding appends new providers after the configured maximum,
     so applying the manual input cap on reads can break the priority list on
     upgrade. Candidate for upstreaming.
+
+35. **Refresh diagnostics.** Preserve `RefreshTokenService`'s `refresh_token_rejected`
+    warnings and `sdk_token_minted` initial issuance logs in
+    `backend/app/services/refresh_token_service.py`. Losing these events prevents
+    on-call from distinguishing rejection reasons and correlating them with
+    fresh SDK sign-ins. Keep credentials out of both. Candidate for upstreaming.
