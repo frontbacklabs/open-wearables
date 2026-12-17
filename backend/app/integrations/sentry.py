@@ -46,6 +46,10 @@ CREDENTIAL_DENYLIST = [
     "id_token",
     "access_token",
     "refresh_token",
+    "idempotency-key",
+    "idempotency_key",
+    "rotation_key_hash",
+    "rotated_to_id",
     # Raw query string of outgoing httpx requests in breadcrumbs
     # and spans (the path stays in "url")
     "http.query",

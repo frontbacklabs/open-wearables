@@ -128,6 +128,7 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
     developer_refresh_token_expire_days: int = 30
+    sdk_refresh_token_reuse_grace_seconds: int = 120
     token_lifetime: int = 3600
     login_max_failed_attempts: int = 10
     login_lockout_seconds: int = 900

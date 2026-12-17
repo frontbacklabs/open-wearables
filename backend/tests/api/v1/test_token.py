@@ -6,6 +6,10 @@ Tests cover:
 - DELETE /api/v1/token/refresh - revoke refresh token
 """
 
+import hashlib
+import logging
+from datetime import timedelta
+
 import pytest
 from jose import jwt
 from sqlalchemy.orm import Session
@@ -331,3 +335,107 @@ class TestSDKTokenReturnsRefreshToken:
         assert data["refresh_token"].startswith("rt-")
         assert data["token_type"] == "bearer"
         assert data["expires_in"] == settings.access_token_expire_minutes * 60
+
+
+class TestSDKRefreshRetry:
+    key = "Retry_Secret-0123456789"
+    headers = {"Idempotency-Key": key}
+
+    def test_recover_lost_response(
+        self, client: TestClient, db: Session, api_v1_prefix: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        user = UserFactory.create()
+        application = ApplicationFactory.create(developer=DeveloperFactory.create())
+        parent_id = refresh_token_service.create_sdk_refresh_token(
+            db, user.id, SDKTokenOrigin.APPLICATION, application_id=application.id
+        )
+        url = f"{api_v1_prefix}/token/refresh"
+        body = {"refresh_token": parent_id}
+        app_logger = logging.getLogger("app")
+        app_logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.DEBUG, logger="app"):
+                first = client.post(url, json=body, headers=self.headers)
+                assert first.status_code == 200
+                child_id = first.json()["refresh_token"]
+                for _ in range(2):
+                    retry = client.post(url, json=body, headers=self.headers)
+                    assert retry.status_code == 200
+                    assert retry.json()["refresh_token"] == child_id
+                    claims = jwt.decode(
+                        retry.json()["access_token"], settings.secret_key, algorithms=[settings.algorithm]
+                    )
+                    assert claims["sub"] == user.id
+                    assert claims["scope"] == "sdk"
+                    assert claims["app_id"] == application.app_id
+
+                rotated = client.post(url, json={"refresh_token": child_id})
+                assert rotated.status_code == 200
+                assert rotated.json()["refresh_token"] != child_id
+                assert client.post(url, json=body, headers=self.headers).status_code == 401
+        finally:
+            app_logger.removeHandler(caplog.handler)
+
+        assert any("Refreshed SDK token" in record.getMessage() for record in caplog.records)
+        digest = hashlib.sha256(self.key.encode()).hexdigest()
+        for record in caplog.records:
+            assert self.key not in repr(vars(record))
+            assert digest not in repr(vars(record))
+
+    @pytest.mark.parametrize(
+        ("original", "retry"),
+        [(key, None), (key, "b" * 22), (key, "bad"), (None, key), ("bad", "bad"), ("a" * 129, "a" * 129)],
+    )
+    def test_requires_matching_proof(
+        self, client: TestClient, db: Session, api_v1_prefix: str, original: str | None, retry: str | None
+    ) -> None:
+        parent_id = refresh_token_service.create_sdk_refresh_token(db, UserFactory.create().id, SDKTokenOrigin.ADMIN)
+        body = {"refresh_token": parent_id}
+        url = f"{api_v1_prefix}/token/refresh"
+        first = client.post(url, json=body, headers={"Idempotency-Key": original} if original else {})
+        assert first.status_code == 200
+        response = client.post(url, json=body, headers={"Idempotency-Key": retry} if retry else {})
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Invalid or revoked refresh token"
+
+    @pytest.mark.parametrize(
+        "case", ["expired", "disabled", "revoke_parent", "revoke_child", "revoke_all", "developer", "unknown"]
+    )
+    def test_retry_denied(
+        self, client: TestClient, db: Session, api_v1_prefix: str, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        url = f"{api_v1_prefix}/token/refresh"
+        user = UserFactory.create()
+        if case == "developer":
+            token_id = refresh_token_service.create_developer_refresh_token(db, DeveloperFactory.create().id)
+        elif case == "unknown":
+            token_id = "rt-" + "0" * 32
+        else:
+            token_id = refresh_token_service.create_sdk_refresh_token(db, user.id, SDKTokenOrigin.ADMIN)
+        body = {"refresh_token": token_id}
+
+        if case == "revoke_parent":
+            assert client.post(f"{api_v1_prefix}/token/revoke", json=body).status_code == 204
+        elif case != "unknown":
+            first = client.post(url, json=body, headers=self.headers)
+            assert first.status_code == 200
+            parent = db.get(RefreshToken, token_id)
+            assert parent is not None
+            assert parent.revoked_at is not None
+            if case == "expired":
+                parent.revoked_at -= timedelta(seconds=121)
+                db.commit()
+            elif case == "disabled":
+                monkeypatch.setattr(settings, "sdk_refresh_token_reuse_grace_seconds", 0)
+            elif case == "revoke_child":
+                child = {"refresh_token": first.json()["refresh_token"]}
+                assert client.post(f"{api_v1_prefix}/token/revoke", json=child).status_code == 204
+            elif case == "revoke_all":
+                assert refresh_token_service.repo.revoke_all_for_user(db, user.id) == 1
+            elif case == "developer":
+                assert parent.rotated_to_id is None
+                assert parent.rotation_key_hash is None
+
+        response = client.post(url, json=body, headers=self.headers)
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Invalid or revoked refresh token"

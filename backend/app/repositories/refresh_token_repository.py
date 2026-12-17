@@ -22,10 +22,6 @@ class RefreshTokenRepository:
         db_session.refresh(token)
         return token
 
-    def get_by_id(self, db_session: DbSession, token_id: str) -> RefreshToken | None:
-        """Read current state even if another request revoked a cached token."""
-        return db_session.get(self.model, token_id, populate_existing=True)
-
     def claim_valid_token(
         self,
         db_session: DbSession,
@@ -57,6 +53,10 @@ class RefreshTokenRepository:
             .execution_options(populate_existing=True)
         )
         return db_session.execute(stmt).scalar_one_or_none()
+
+    def get_by_id(self, db_session: DbSession, token_id: str) -> RefreshToken | None:
+        """Read current rotation and revocation state even if this session cached the row."""
+        return db_session.get(self.model, token_id, populate_existing=True)
 
     def get_by_user_id(self, db_session: DbSession, user_id: str) -> list[RefreshToken]:
         """Get all refresh tokens for a user."""

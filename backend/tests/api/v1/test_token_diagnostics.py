@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from datetime import timedelta
 from typing import cast
@@ -73,6 +74,48 @@ def test_rejection_diagnostics(
         assert event["revoked_at"] == (row.revoked_at.isoformat() if row.revoked_at else None)
         assert event["created_at"] == row.created_at.isoformat()
     assert all(token_id not in repr(vars(record)) for record in token_logs.records)
+
+
+@pytest.mark.parametrize("matching_key", [True, False])
+def test_sdk_retry_diagnostics(
+    client: TestClient,
+    db: Session,
+    api_v1_prefix: str,
+    token_logs: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    matching_key: bool,
+) -> None:
+    parent = refresh_token_service.create_sdk_refresh_token(db, str(UserFactory().id), SDKTokenOrigin.ADMIN)
+    url = f"{api_v1_prefix}/token/refresh"
+    body = {"refresh_token": parent}
+    key = "rotation-key-0123456789abcdef"
+    retry_key = key if matching_key else "different-key-0123456789abcdef"
+    monkeypatch.setattr(logging.getLogger("app"), "handlers", [token_logs.handler])
+    token_logs.set_level(logging.DEBUG, "app")
+    token_logs.set_level(logging.DEBUG, "app.services.refresh_token_service")
+
+    first = client.post(url, json=body, headers={"Idempotency-Key": key})
+    assert first.status_code == 200
+    child = first.json()["refresh_token"]
+    retry = client.post(url, json=body, headers={"Idempotency-Key": retry_key})
+
+    assert not _events(token_logs.records, "sdk_token_minted", logging.INFO)
+    rejections = _events(token_logs.records, "refresh_token_rejected", logging.WARNING)
+    sensitive = [parent, child, first.json()["access_token"]]
+    if matching_key:
+        assert retry.status_code == 200
+        assert retry.json()["refresh_token"] == child
+        sensitive.append(retry.json()["access_token"])
+        assert not rejections
+    else:
+        assert retry.status_code == 401
+        (event,) = rejections
+        assert event["reason"] == "already_revoked"
+
+    for value in (key, retry_key):
+        sensitive.extend([value, hashlib.sha256(value.encode()).hexdigest()])
+    for record in token_logs.records:
+        assert all(value not in repr(vars(record)) for value in sensitive)
 
 
 @pytest.mark.parametrize("origin", ["application", "admin", "invite"])
