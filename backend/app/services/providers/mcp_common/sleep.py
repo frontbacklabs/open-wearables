@@ -12,7 +12,9 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
+from app.integrations.rollup_queue import source_deleted_before
 from app.models import DataSource, EventRecordAggregate, HealthScore, SeriesAggregate, SeriesSample
+from app.repositories.archival_repository import ArchivalSettingRepository
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.schemas.enums import (
     ComputedBy,
@@ -135,33 +137,43 @@ class Night:
     score: float | None = None
 
 
-def _invalidate_rollups(db: DbSession, removed: Any) -> None:
+def _invalidate_rollups(db: DbSession, removed: Any, session_dates: dict[str, date]) -> None:
     # Rollups only overwrite metrics with surviving samples. Invalidate both
     # cached views even when a revision removed the last sample of a metric.
     sessions = set()
     days = set()
+    # Retention freezes days and sessions by their respective local starts.
+    cutoff = ArchivalSettingRepository().deleted_before(db) or date.min
+    cutoffs: dict[UUID, date] = {}
     for record, source, metric, timestamp, offset in removed:
-        sessions.add((UUID(record), metric))
-        days.add((source, metric, local_date(timestamp, offset)))
-    if not sessions:
-        return
-    db.execute(
-        delete(EventRecordAggregate)
-        .where(
-            EventRecordAggregate.computed_by == ComputedBy.OPEN_WEARABLES,
-            tuple_(EventRecordAggregate.record_id, EventRecordAggregate.series_type_definition_id).in_(sessions),
+        if source not in cutoffs:
+            cutoffs[source] = max(cutoff, source_deleted_before(source) or date.min)
+        if session_dates[record] >= cutoffs[source]:
+            sessions.add((UUID(record), metric))
+        day = local_date(timestamp, offset)
+        if day >= cutoffs[source]:
+            days.add((source, metric, day))
+
+    # Match scheduled rollup lock order, days before sessions.
+    if days:
+        db.execute(
+            delete(SeriesAggregate)
+            .where(
+                SeriesAggregate.period_kind == PeriodKind.DAY,
+                SeriesAggregate.computed_by == ComputedBy.OPEN_WEARABLES,
+                tuple_(SeriesAggregate.data_source_id, SeriesAggregate.series_type_definition_id, LOCAL_DAY).in_(days),
+            )
+            .execution_options(synchronize_session=False)
         )
-        .execution_options(synchronize_session=False)
-    )
-    db.execute(
-        delete(SeriesAggregate)
-        .where(
-            SeriesAggregate.period_kind == PeriodKind.DAY,
-            SeriesAggregate.computed_by == ComputedBy.OPEN_WEARABLES,
-            tuple_(SeriesAggregate.data_source_id, SeriesAggregate.series_type_definition_id, LOCAL_DAY).in_(days),
+    if sessions:
+        db.execute(
+            delete(EventRecordAggregate)
+            .where(
+                EventRecordAggregate.computed_by == ComputedBy.OPEN_WEARABLES,
+                tuple_(EventRecordAggregate.record_id, EventRecordAggregate.series_type_definition_id).in_(sessions),
+            )
+            .execution_options(synchronize_session=False)
         )
-        .execution_options(synchronize_session=False)
-    )
 
 
 class SleepData(Base247DataTemplate):
@@ -195,12 +207,14 @@ class SleepData(Base247DataTemplate):
         replacements: set[tuple[str, int]] = set()
         stale_averages: set[tuple[datetime, int]] = set()
         outside_bounds = []
+        session_dates = {}
         for night, session, record, detail in records:
             if session.nap is None:
                 detail.is_nap = record.id in naps
             stored = event_record_service.create(db, record)
             detail.record_id = stored.id
             event_record_service.create_detail(db, detail, detail_type=EventCategory.SLEEP)
+            session_dates[str(stored.id)] = session.start.date()
             outside_bounds.append(
                 and_(
                     SeriesSample.external_id == str(stored.id),
@@ -294,7 +308,7 @@ class SleepData(Base247DataTemplate):
                 )
                 .execution_options(synchronize_session=False)
             )
-            _invalidate_rollups(db, removed)
+            _invalidate_rollups(db, removed, session_dates)
         if samples:
             timeseries_service.bulk_create_samples(db, samples)
         return len(records)

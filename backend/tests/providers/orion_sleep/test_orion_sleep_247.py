@@ -3,10 +3,11 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import pytest
 from sqlalchemy.orm import Session
 
 from app.models import EventRecord, EventRecordAggregate, HealthScore, SeriesAggregate, SeriesSample, SleepDetails
-from app.schemas.enums import ComputedBy, SeriesType, get_series_type_id
+from app.schemas.enums import ComputedBy, PeriodKind, SeriesType, get_series_type_id
 from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource
 from app.services.providers.mcp_common.client import MCPClient
 from app.services.providers.orion_sleep.strategy import OrionSleepStrategy
@@ -110,7 +111,8 @@ def test_failed_replacement_keeps_prior_epochs(db: Session, tools: dict[str, Any
         assert db.query(SeriesSample).count() == 5
 
 
-def test_shortened_session_and_average_replacement(db: Session, tools: dict[str, Any]) -> None:
+@pytest.mark.parametrize("archived", [False, True])
+def test_shortened_session_and_average_replacement(db: Session, tools: dict[str, Any], archived: bool) -> None:
     user = UserFactory()
     data = OrionSleepStrategy().data_247
     assert data is not None
@@ -127,14 +129,33 @@ def test_shortened_session_and_average_replacement(db: Session, tools: dict[str,
                 count=2,
             )
         )
+        db.add(
+            SeriesAggregate(
+                id=uuid4(),
+                data_source_id=db.query(SeriesSample).first().data_source_id,
+                period_kind=PeriodKind.DAY,
+                period_start=datetime(2026, 3, 7, 5, tzinfo=UTC),
+                period_end=datetime(2026, 3, 8, 5, tzinfo=UTC),
+                zone_offset="-05:00",
+                computed_by=ComputedBy.OPEN_WEARABLES,
+                series_type_definition_id=get_series_type_id(SeriesType.heart_rate),
+                avg=60,
+                count=2,
+            )
+        )
         db.flush()
         day["sessions"][0]["start"] = "2026-03-08T06:59"
         day["metrics"] = {
             "hrv": {"sessions": {"main": [40]}},
             "sleep_duration": {"sessions": {"main": ["light", "light"]}},
         }
-        data.load_and_save_all(db, str(user.id), end_time=END)
+        with patch(
+            "app.services.providers.mcp_common.sleep.source_deleted_before",
+            return_value=END.date() if archived else None,
+        ):
+            data.load_and_save_all(db, str(user.id), end_time=END)
     assert db.query(SeriesSample).one().recorded_at == datetime(2026, 3, 8, 10, 59, tzinfo=UTC)
-    assert db.query(EventRecordAggregate).count() == 0
-    assert db.query(SeriesAggregate).one().avg == 13
+    assert db.query(EventRecordAggregate).count() == int(archived)
+    assert db.query(SeriesAggregate).filter_by(computed_by=ComputedBy.OPEN_WEARABLES).count() == int(archived)
+    assert db.query(SeriesAggregate).filter_by(computed_by=ComputedBy.PROVIDER).one().avg == 13
     assert db.query(SleepDetails).one().sleep_rem_minutes == 0
