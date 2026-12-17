@@ -5071,6 +5071,22 @@
             }
           },
           {
+            "name": "iss",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Iss"
+            }
+          },
+          {
             "name": "error_description",
             "in": "query",
             "required": false,
@@ -18966,7 +18982,9 @@
           "withings",
           "unknown",
           "internal",
-          "throne"
+          "throne",
+          "orion_sleep",
+          "eight_sleep"
         ],
         "title": "ProviderName",
         "description": "Supported data providers."

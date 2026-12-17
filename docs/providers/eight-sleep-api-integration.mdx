@@ -1,0 +1,37 @@
+---
+title: "Eight Sleep integration"
+description: "Connect Eight Sleep for read-only sleep sync over MCP."
+---
+
+This fork-only integration requires a Eight Sleep account and an OAuth client for each environment.
+The connector has been tested with synthetic fixtures. Field names, units and the HRV
+method (provisionally RMSSD) await confirmation with a live account.
+
+## Register an OAuth client
+
+From the backend directory, replace the example host with your API base URL.
+Send stdout directly to a secure destination. It contains the client credentials.
+
+```bash
+uv run python scripts/register_mcp_oauth_client.py eight_sleep --redirect-uri https://api.example.com/api/v1/oauth/eight_sleep/callback
+```
+
+Use the JSON fields `client_id` and `client_secret` for `EIGHT_SLEEP_CLIENT_ID`
+and `EIGHT_SLEEP_CLIENT_SECRET`. A public client uses an empty secret. The provider
+requires a client ID to connect. OAuth uses PKCE S256 and scope `read_sleep read_device`.
+
+## Sleep sync
+
+The connector reads the account timezone with `get_device_status` and requests
+`get_sleep_days` and `get_sleep_sessions` over the same local date range. Daily summaries
+supply pulse, HRV, breathing rate and resting heart rate when explicitly reported.
+The vendor limits each connection and token to 60 calls per minute.
+
+[Eight Sleep connector guide](https://public-api.8slp.net/connectors)
+
+With history on connect enabled, the first pull covers up to 30 days. Periodic pulls
+revisit at least three days for revisions. Sessions include naps, sleep stages when
+available and UTC timestamps. Daily sleep scores use the health score model.
+Each user gets at most 48 MCP requests per minute per provider. HTTP 429 triggers
+bounded retries respecting Retry-After. Bed and room temperatures stay in optional
+S3 raw payloads.
