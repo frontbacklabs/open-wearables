@@ -10,6 +10,8 @@ class ScoreRange(NamedTuple):
 
 HEALTH_SCORE_RANGES: dict[HealthScoreCategory, dict[ProviderName, ScoreRange]] = {
     HealthScoreCategory.SLEEP: {
+        ProviderName.ORION_SLEEP: ScoreRange(1, 100),  # fork-provider: orion_sleep
+        ProviderName.EIGHT_SLEEP: ScoreRange(0, 100),  # fork-provider: eight_sleep
         ProviderName.INTERNAL: ScoreRange(0, 100),
         ProviderName.OURA: ScoreRange(1, 100),
         ProviderName.GARMIN: ScoreRange(1, 100),

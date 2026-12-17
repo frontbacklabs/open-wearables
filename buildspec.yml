@@ -262,6 +262,9 @@ env:
     # Optional: only used for Google Health API subscriber (webhook push)
     # registration. Omitted from the task definition if the secret is absent.
     GOOGLE_PROJECT_ID_SECRET: ren-gcp-project-number
+    # Optional OAuth clients for fork-provider: orion_sleep and fork-provider: eight_sleep
+    ORION_SLEEP_CREDENTIALS_SECRET: ren-orion-sleep-client-credentials
+    EIGHT_SLEEP_CREDENTIALS_SECRET: ren-eight-sleep-client-credentials
     # Optional (FRO-1507): Fernet key for Throne personal tokens. Omitted from
     # the task definition when the secret is absent, has no current value, or
     # is pending deletion; Throne then stays disabled and the deploy is unaffected.
@@ -536,6 +539,10 @@ phases:
                       ] + $environment)
                     | .secrets = ([
                         .secrets[]?
+                        | select(.name != "EIGHT_SLEEP_CLIENT_ID"
+                                 and .name != "EIGHT_SLEEP_CLIENT_SECRET")
+                        | select(.name != "ORION_SLEEP_CLIENT_ID"
+                                 and .name != "ORION_SLEEP_CLIENT_SECRET")
                         | select(.name as $name | $secret_names | index($name) | not)
                       ] + $secrets)
                     # fork-provider: throne: removal must not leave the old ECS secret reference behind.
@@ -829,6 +836,8 @@ phases:
         else  # fork-provider: throne
           echo "Throne key: absent, Throne disabled"  # fork-provider: throne
         fi  # fork-provider: throne
+        ORION_SLEEP_ARN="$(optional_secret_arn "$ORION_SLEEP_CREDENTIALS_SECRET")"
+        EIGHT_SLEEP_ARN="$(optional_secret_arn "$EIGHT_SLEEP_CREDENTIALS_SECRET")"
         BACKEND_SECRETS="$(jq -cn \
           --arg db_credentials "$DB_CREDENTIALS_SECRET_ARN" \
           --arg admin_email "$(secret_arn "$ADMIN_EMAIL_SECRET")" \
@@ -840,6 +849,8 @@ phases:
           --arg google_project_id "$GOOGLE_PROJECT_ID_ARN" \
           --arg secret_key "$(secret_arn "$SECRET_KEY_SECRET")" \
           --arg withings_credentials "$(secret_arn "$WITHINGS_CREDENTIALS_SECRET")" \
+          --arg orion_sleep "$ORION_SLEEP_ARN" \
+          --arg eight_sleep "$EIGHT_SLEEP_ARN" \
           --arg throne_token_key "$THRONE_TOKEN_KEY_ARN" \
           '[
             {"name":"DB_USER","valueFrom":($db_credentials + ":username::")},
@@ -860,6 +871,14 @@ phases:
           ] + (if $google_project_id != "" then
             [{"name":"GOOGLE_PROJECT_ID","valueFrom":$google_project_id}]
           else [] end)
+          + (if $orion_sleep != "" then [
+            {"name":"ORION_SLEEP_CLIENT_ID","valueFrom":($orion_sleep + ":client_id::")},
+            {"name":"ORION_SLEEP_CLIENT_SECRET","valueFrom":($orion_sleep + ":client_secret::")}
+          ] else [] end)
+          + (if $eight_sleep != "" then [
+            {"name":"EIGHT_SLEEP_CLIENT_ID","valueFrom":($eight_sleep + ":client_id::")},
+            {"name":"EIGHT_SLEEP_CLIENT_SECRET","valueFrom":($eight_sleep + ":client_secret::")}
+          ] else [] end)
           + (if $throne_token_key != "" then
             [{"name":"THRONE_TOKEN_ENCRYPTION_KEY","valueFrom":$throne_token_key}]
           else [] end)')"

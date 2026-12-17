@@ -1,6 +1,74 @@
 {
   "providers": [
     {
+      "slug": "eight_sleep",
+      "display_name": "Eight Sleep",
+      "aliases": [],
+      "added": "2026-12-17",
+      "registered_against": "upstream/main @ 4b525fb3 (2026-12-17)",
+      "notes": "Read-only remote MCP pull, PKCE and dynamic registration, fixture-tested (FRO-7448)",
+      "owned_paths": [
+        "backend/app/schemas/providers/eight_sleep/",
+        "backend/app/services/providers/eight_sleep/",
+        "backend/app/services/providers/mcp_common/",
+        "backend/app/static/provider-icons/eight_sleep.svg",
+        "backend/scripts/register_mcp_oauth_client.py",
+        "backend/tests/providers/eight_sleep/",
+        "backend/tests/providers/mcp_common/",
+        "docs/providers/eight-sleep-api-integration.mdx"
+      ],
+      "footprint": {
+        ".aider.md": 1,
+        ".windsurfrules": 1,
+        "AGENTS.md": 1,
+        "GEMINI.md": 1,
+        "backend/app/api/routes/v1/oauth.py": 4,
+        "backend/app/config.py": 5,
+        "backend/app/constants/health_scores.py": 2,
+        "backend/app/schemas/enums/provider.py": 5,
+        "backend/app/schemas/model_crud/data_priority/provider_priority.py": 1,
+        "backend/app/services/providers/factory.py": 5,
+        "backend/config/.env.example": 5,
+        "buildspec.yml": 13,
+        "docs/openapi.json": 1,
+        "docs/providers/supported.mdx": 1
+      }
+    },
+    {
+      "slug": "orion_sleep",
+      "display_name": "Orion Sleep",
+      "aliases": [],
+      "added": "2026-12-17",
+      "registered_against": "upstream/main @ 4b525fb3 (2026-12-17)",
+      "notes": "Read-only remote MCP pull, PKCE and dynamic registration, fixture-tested (FRO-7448)",
+      "owned_paths": [
+        "backend/app/schemas/providers/orion_sleep/",
+        "backend/app/services/providers/mcp_common/",
+        "backend/app/services/providers/orion_sleep/",
+        "backend/app/static/provider-icons/orion_sleep.svg",
+        "backend/scripts/register_mcp_oauth_client.py",
+        "backend/tests/providers/mcp_common/",
+        "backend/tests/providers/orion_sleep/",
+        "docs/providers/orion-sleep-api-integration.mdx"
+      ],
+      "footprint": {
+        ".aider.md": 1,
+        ".windsurfrules": 1,
+        "AGENTS.md": 1,
+        "GEMINI.md": 1,
+        "backend/app/api/routes/v1/oauth.py": 4,
+        "backend/app/config.py": 5,
+        "backend/app/constants/health_scores.py": 2,
+        "backend/app/schemas/enums/provider.py": 5,
+        "backend/app/schemas/model_crud/data_priority/provider_priority.py": 1,
+        "backend/app/services/providers/factory.py": 5,
+        "backend/config/.env.example": 5,
+        "buildspec.yml": 13,
+        "docs/openapi.json": 1,
+        "docs/providers/supported.mdx": 1
+      }
+    },
+    {
       "slug": "throne",
       "display_name": "Throne",
       "aliases": [],

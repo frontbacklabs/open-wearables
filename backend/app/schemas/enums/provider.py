@@ -24,6 +24,9 @@ class ProviderName(str, Enum):
     THRONE = "throne"
     # end fork-provider: throne
 
+    ORION_SLEEP = "orion_sleep"  # fork-provider: orion_sleep
+    EIGHT_SLEEP = "eight_sleep"  # fork-provider: eight_sleep
+
     @classmethod
     def from_source_string(cls, source: str | None) -> "ProviderName":
         """Infer provider from a source string by checking if provider name appears in it.
@@ -66,4 +69,6 @@ DEFAULT_PROVIDER_PRIORITY: dict[ProviderName, int] = {
     ProviderName.ULTRAHUMAN: 13,
     ProviderName.WITHINGS: 14,
     ProviderName.THRONE: 101,  # fork-provider: throne
+    ProviderName.ORION_SLEEP: 102,  # fork-provider: orion_sleep
+    ProviderName.EIGHT_SLEEP: 103,  # fork-provider: eight_sleep
 }
