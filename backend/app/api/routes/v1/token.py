@@ -1,4 +1,6 @@
-from fastapi import APIRouter, status
+from typing import Annotated
+
+from fastapi import APIRouter, Header, status
 
 from app.database import DbSession
 from app.schemas.auth import RefreshTokenRequest, TokenResponse
@@ -11,6 +13,17 @@ router = APIRouter()
 def refresh_token(
     payload: RefreshTokenRequest,
     db: DbSession,
+    idempotency_key: Annotated[
+        str | None,
+        Header(
+            alias="Idempotency-Key",
+            description=(
+                "SDK only. Generate a fresh secret with at least 128 random bits (22–128 characters from "
+                "A-Z, a-z, 0-9, _ and -). Save it before sending and reuse it only with the same refresh token "
+                "to recover a lost response within 120 seconds by default. Malformed values are ignored."
+            ),
+        ),
+    ] = None,
 ) -> TokenResponse:
     """Exchange refresh token for new access token.
 
@@ -28,7 +41,7 @@ def refresh_token(
     Raises:
         401: If the refresh token is invalid or revoked
     """
-    return refresh_token_service.refresh_token(db, payload.refresh_token)
+    return refresh_token_service.refresh_token(db, payload.refresh_token, idempotency_key)
 
 
 @router.post("/token/revoke", status_code=status.HTTP_204_NO_CONTENT)

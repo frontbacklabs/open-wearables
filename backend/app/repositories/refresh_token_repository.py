@@ -54,6 +54,10 @@ class RefreshTokenRepository:
         )
         return db_session.execute(stmt).scalar_one_or_none()
 
+    def get_by_id(self, db_session: DbSession, token_id: str) -> RefreshToken | None:
+        """Read current rotation and revocation state even if this session cached the row."""
+        return db_session.get(self.model, token_id, populate_existing=True)
+
     def get_by_user_id(self, db_session: DbSession, user_id: str) -> list[RefreshToken]:
         """Get all refresh tokens for a user."""
         stmt = select(self.model).where(self.model.user_id == user_id, self.model.revoked_at.is_(None))

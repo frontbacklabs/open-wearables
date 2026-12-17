@@ -10220,15 +10220,35 @@
         "summary": "Refresh Token",
         "description": "Exchange refresh token for new access token.\n\nThis endpoint accepts both SDK and Developer refresh tokens and returns\na new access token of the same type. Implements refresh token rotation:\nthe old refresh token is revoked and a new one is issued.\n\nArgs:\n    payload: Request containing the refresh token\n    db: Database session\n\nReturns:\n    TokenResponse with new access token and new refresh token\n\nRaises:\n    401: If the refresh token is invalid or revoked",
         "operationId": "refresh_token_api_v1_token_refresh_post",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "SDK only. Generate a fresh secret with at least 128 random bits (22–128 characters from A-Z, a-z, 0-9, _ and -). Save it before sending and reuse it only with the same refresh token to recover a lost response within 120 seconds by default. Malformed values are ignored.",
+              "title": "Idempotency-Key"
+            },
+            "description": "SDK only. Generate a fresh secret with at least 128 random bits (22–128 characters from A-Z, a-z, 0-9, _ and -). Save it before sending and reuse it only with the same refresh token to recover a lost response within 120 seconds by default. Malformed values are ignored."
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RefreshTokenRequest"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
