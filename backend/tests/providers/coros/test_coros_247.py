@@ -81,7 +81,8 @@ def test_paging_and_history() -> None:
         assert call.call_args.kwargs == {"cursor": "a+b="}
 
 
-def test_sync(db: Session) -> None:
+@pytest.mark.parametrize(("stage_zone", "hour"), [(None, "22"), ("America/Los_Angeles", "20")])
+def test_sync(db: Session, stage_zone: str | None, hour: str) -> None:
     user = UserFactory()
     data = CorosStrategy().data_247
     assert data
@@ -97,7 +98,10 @@ def test_sync(db: Session) -> None:
                 }
             ],
         },
-        "querySleepStages": {"stages": [{"start": "2026-10-14T22:00", "end": "2026-10-14T22:31", "stage": "deep"}]},
+        "querySleepStages": {
+            "timezone": stage_zone,
+            "stages": [{"start": f"2026-10-14T{hour}:00", "end": f"2026-10-14T{hour}:31", "stage": "deep"}],
+        },
         "queryDailyHealthData": {
             "date": "20261015",
             "steps": 321,

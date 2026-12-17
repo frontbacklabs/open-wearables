@@ -22,7 +22,11 @@ class Coros247Data(SleepData):
         for row in client.records("querySleepStages", start_time, end_time):
             entries = row.get("stages")
             if isinstance(entries, list):
-                stages.extend(entries)
+                stages.extend(
+                    {**entry, "timezone": entry.get("timezone") or entry.get("timeZone") or row.get("timezone")}
+                    for entry in entries
+                    if isinstance(entry, dict)
+                )
             elif "stage" in row:
                 stages.append(row)
         # Stage pages may have no wake-date key. Match by actual session bounds.

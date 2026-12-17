@@ -20,11 +20,12 @@ from app.utils.dates import offset_of
 Row = dict[str, Any]
 
 
-def zone(row: Row) -> ZoneInfo:
+def zone(row: Row, fallback: ZoneInfo = ZoneInfo("UTC")) -> ZoneInfo:
     try:
-        return ZoneInfo(row.get("timezone") or row.get("timeZone") or "UTC")
+        name = row.get("timezone") or row.get("timeZone")
+        return ZoneInfo(name) if name else fallback
     except (ZoneInfoNotFoundError, ValueError, TypeError, OSError):
-        return ZoneInfo("UTC")
+        return fallback
 
 
 def number(value: Any, maximum: float = 1_000_000) -> float | None:
@@ -95,7 +96,7 @@ def sessions(row: Row, wake: date) -> list[Row]:
             if not isinstance(entries, list):
                 continue
             for entry in entries:
-                if not isinstance(entry, dict) or not (times := interval(entry, tz)):
+                if not isinstance(entry, dict) or not (times := interval(entry, zone(entry, tz))):
                     continue
                 left, right = (dt.astimezone(UTC) for dt in times)
                 label = str(entry.get("stage")).lower()
