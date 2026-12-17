@@ -1,13 +1,15 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 from sqlalchemy.orm import Session
 
-from app.models import EventRecord, SeriesAggregate, SeriesSample, SleepDetails
+from app.models import EventRecord, HealthScore, SeriesAggregate, SeriesSample, SleepDetails
 from app.schemas.enums import SeriesType
+from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource
 from app.services.providers.mcp_common.client import MCPClient
 from app.services.providers.orion_sleep.strategy import OrionSleepStrategy
+from app.utils.context import sync_run_context
 from tests.factories import UserFactory
 
 END = datetime(2026, 3, 9, tzinfo=UTC)
@@ -19,7 +21,8 @@ def test_sync(db: Session, tools: dict[str, Any]) -> None:
     assert data is not None
     with patch.object(MCPClient, "call", side_effect=lambda name, **kwargs: tools[name]) as call:
         for first in (True, False):
-            result = data.load_and_save_all(db, str(user.id), end_time=END, is_first_sync=first)
+            with sync_run_context(SyncRunContext(run_id="test", source=SyncSource.PULL, scope=SyncScope.LIVE)):
+                result = data.load_and_save_all(db, str(user.id), start_time=END, end_time=END, is_first_sync=first)
             assert result.outcomes["sleep"].rows_written == 1
         assert call.call_count == 2
         assert [c.kwargs["count"] for c in call.call_args_list] == [31, 4]
@@ -58,3 +61,24 @@ def test_nap_and_missing_fields(tools: dict[str, Any]) -> None:
         assert SeriesType.heart_rate_variability_rmssd not in night.averages
     with patch.object(MCPClient, "call", return_value={}):
         assert data.process_sleep_data(MagicMock(), "test", END, END) == []
+
+
+def test_revised_epochs_score_and_inferred_nap(db: Session, tools: dict[str, Any]) -> None:
+    user = UserFactory()
+    data = OrionSleepStrategy().data_247
+    assert data is not None
+    day = tools["get_insights"]["granularities"]["day"]["data"]["2026-03-08"]
+    with patch.object(MCPClient, "call", return_value=tools["get_insights"]) as call:
+        data.load_and_save_all(db, str(user.id), start_time=END - timedelta(days=1), end_time=END)
+        assert call.call_args.kwargs["count"] == 2
+        day["score"] -= 1
+        day["sessions"][0]["start"] = "2026-03-07T23:00:15"
+        day["sessions"].append({"session_id": "nap", "start": "2026-03-08T14:00", "end": "2026-03-08T14:30"})
+        data.load_and_save_all(db, str(user.id), end_time=END)
+    assert db.query(SeriesSample).count() == 5
+    assert all(row.recorded_at.second in (15, 45) for row in db.query(SeriesSample))
+    assert db.query(HealthScore).filter_by(provider="orion_sleep").one().value == day["score"]
+    assert (
+        db.query(SleepDetails).filter_by(is_nap=True).one().record_id
+        == db.query(EventRecord).filter_by(external_id="nap").one().id
+    )

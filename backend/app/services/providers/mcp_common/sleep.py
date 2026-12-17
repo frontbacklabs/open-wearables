@@ -7,19 +7,25 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
+
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
-from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName, SeriesType
+from app.models import DataSource, HealthScore, SeriesSample
+from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName, SeriesType, get_series_type_id
 from app.schemas.enums.aggregation_method import daily_total_flag
 from app.schemas.model_crud.activities import CalendarPeriod, HealthScoreCreate, SleepStage
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
 from app.schemas.model_crud.activities.event_record import EventRecordCreate
 from app.schemas.model_crud.activities.event_record_detail import EventRecordDetailCreate
+from app.schemas.sync_status import SyncScope
 from app.services.event_record_service import event_record_service
-from app.services.health_score_service import health_score_service
 from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
+from app.services.sleep_naps import SleepWindow, find_naps
 from app.services.timeseries_service import timeseries_service
+from app.utils.context import sync_run_var
 from app.utils.dates import offset_of
 
 
@@ -82,6 +88,14 @@ class Session:
             seconds[stage.stage] = seconds.get(stage.stage, 0) + (stage.end_time - stage.start_time).total_seconds()
         minutes = {key: round(value / 60) for key, value in seconds.items()} | self.minutes
         asleep = self.asleep_minutes
+        # Complete timelines also describe nights with zero REM or deep sleep.
+        cursor = start
+        for stage in self.stages:
+            if stage.start_time != cursor:
+                break
+            cursor = stage.end_time
+        if asleep is None and cursor == end:
+            asleep = round((duration - seconds.get("awake", 0)) / 60)
         if asleep is None and {"deep", "light", "rem"} <= minutes.keys():
             asleep = sum(minutes[k] for k in ("deep", "light", "rem"))
         detail = EventRecordDetailCreate(
@@ -111,28 +125,64 @@ class Night:
 class SleepData(Base247DataTemplate):
     display_name: str
 
-    def _save(self, db: DbSession, user_id: str, night: Night) -> int:
+    def _save(self, db: DbSession, user_id: str, nights: list[Night]) -> int:
+        # Infer only missing flags, with adjacent nights available to OW's classifier.
+        windows = []
+        records = []
+        for night in nights:
+            for session in night.sessions:
+                record, detail = session.records(user_id, self.provider_name, self.display_name)
+                asleep = detail.sleep_total_duration_minutes
+                windows.append(
+                    SleepWindow(
+                        record.id,
+                        record.start_datetime,
+                        record.end_datetime,
+                        record.zone_offset,
+                        timedelta(minutes=asleep)
+                        if asleep is not None
+                        else record.end_datetime - record.start_datetime,
+                    )
+                )
+                records.append((night, session, record, detail))
+        naps = find_naps(windows)
         provider = self.provider_name
         samples: list[TimeSeriesSampleCreate] = []
-        for session in night.sessions:
-            record, detail = session.records(user_id, provider, self.display_name)
+        for night, session, record, detail in records:
+            if session.nap is None:
+                detail.is_nap = record.id in naps
             stored = event_record_service.create(db, record)
             detail.record_id = stored.id
             event_record_service.create_detail(db, detail, detail_type=EventCategory.SLEEP)
-            if session.nap is None:
-                event_record_service.reclassify_sleep_naps_after_write(db, user_id, stored)
+            if session.samples:
+                # A revised start moves the entire epoch grid. Replace only the
+                # supplied series for this stable session, in the same transaction.
+                types = {get_series_type_id(series) for _, series, _ in session.samples}
+                sources = select(DataSource.id).where(DataSource.user_id == user_id, DataSource.provider == provider)
+                db.execute(
+                    delete(SeriesSample)
+                    .where(
+                        SeriesSample.data_source_id.in_(sources),
+                        SeriesSample.external_id == str(stored.id),
+                        SeriesSample.series_type_definition_id.in_(types),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
             for timestamp, series, value in session.samples:
                 samples.append(
                     TimeSeriesSampleCreate(
                         user_id=user_id,
                         source=provider,
+                        external_id=str(stored.id),
                         recorded_at=timestamp,
                         zone_offset=offset_of(timestamp.astimezone(night.zone or session.start.tzinfo)),
                         series_type=series,
                         value=value,
                     )
                 )
-        if night.zone:
+        for night in nights:
+            if not night.zone:
+                continue
             midnight = datetime.combine(night.day, time.min, night.zone)
             offset = offset_of(midnight)
             period = CalendarPeriod.of_date(night.day, offset)
@@ -150,23 +200,25 @@ class SleepData(Base247DataTemplate):
                     )
                 )
             if night.score is not None:
-                health_score_service.bulk_create(
-                    db,
-                    [
-                        HealthScoreCreate(
-                            id=uuid4(),
-                            user_id=user_id,
-                            provider=ProviderName(provider),
-                            category=HealthScoreCategory.SLEEP,
-                            recorded_at=midnight.astimezone(UTC),
-                            zone_offset=offset,
-                            value=night.score,
-                        )
-                    ],
+                score = HealthScoreCreate(
+                    id=uuid4(),
+                    user_id=user_id,
+                    provider=ProviderName(provider),
+                    category=HealthScoreCategory.SLEEP,
+                    recorded_at=midnight.astimezone(UTC),
+                    zone_offset=offset,
+                    value=night.score,
+                )
+                statement = insert(HealthScore).values(score.model_dump())
+                db.execute(
+                    statement.on_conflict_do_update(
+                        constraint="uq_health_score_user_provider_source_category_time",
+                        set_={"value": statement.excluded.value, "zone_offset": statement.excluded.zone_offset},
+                    )
                 )
         if samples:
             timeseries_service.bulk_create_samples(db, samples)
-        return len(night.sessions)
+        return len(records)
 
     def load_and_save_all(
         self,
@@ -179,11 +231,16 @@ class SleepData(Base247DataTemplate):
         start, end = self.resolve_window(start_time, end_time, default_days=30 if is_first_sync else 3)
         # Connect can request 90 days directly. Clamp that path as well as manual pulls.
         earliest = end - timedelta(days=30)
-        start = earliest if is_first_sync else max(earliest, min(start, end - timedelta(days=3)))
+        # Live Celery pulls pass a cursor (now on first sync). Historical pulls
+        # pass an explicit lower bound, including one-day manual requests.
+        context = sync_run_var.get()
+        if context and context.scope == SyncScope.LIVE:
+            start = earliest if is_first_sync else min(start, end - timedelta(days=3))
+        start = max(earliest, start)
         run = self.sync_run(db, user_id)
         with run.step("sleep", commit=True) as step:
             nights = self.process_sleep_data(db, user_id, start, end)
-            step.record(sum(self._save(db, user_id, row["night"]) for row in nights if row))
+            step.record(self._save(db, user_id, [row["night"] for row in nights if row]))
         run.log_summary()
         return run.result
 

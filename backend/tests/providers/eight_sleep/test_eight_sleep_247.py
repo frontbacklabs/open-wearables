@@ -58,3 +58,21 @@ def test_nap_and_missing_fields(tools: dict[str, Any]) -> None:
         assert SeriesType.heart_rate_variability_rmssd not in night.averages
     with patch.object(MCPClient, "call", return_value={}):
         assert data.process_sleep_data(MagicMock(), "test", END, END) == []
+
+
+def test_complete_timeline_without_rem(tools: dict[str, Any]) -> None:
+    data = EightSleepStrategy().data_247
+    assert data is not None
+    raw = tools["get_sleep_sessions"]["sessions"][0]
+    raw.update(
+        sleep_duration_seconds=None,
+        stage_durations=None,
+        stages=[
+            {"stage": "light", "start": "2026-03-07T23:00", "end": "2026-03-08T06:30"},
+            {"stage": "awake", "start": "2026-03-08T06:30", "end": "2026-03-08T07:00"},
+        ],
+    )
+    with patch.object(MCPClient, "call", side_effect=lambda name, **kwargs: tools[name]):
+        session = data.process_sleep_data(MagicMock(), "test", END, END)[0]["night"].sessions[0]
+    _, detail = session.records("test", "eight_sleep", "Eight Sleep")
+    assert detail.sleep_total_duration_minutes == 390
