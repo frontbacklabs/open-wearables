@@ -1,5 +1,5 @@
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Never
 
 from app.database import DbSession
 from app.schemas.model_crud.activities import EventRecordCreate, EventRecordDetailCreate
@@ -11,12 +11,19 @@ from app.services.providers.coros.client import CorosClient
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.utils.context import sync_run_var
 from app.utils.dates import as_utc, parse_datetime_or_default
+from app.utils.exceptions import UnsupportedProviderError
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
 
 
 class CorosWorkouts(BaseWorkoutsTemplate):
+    def get_workouts_from_api(self, db: DbSession, user_id: str, **kwargs: Any) -> Never:
+        raise UnsupportedProviderError("coros", "direct workout listing")
+
+    def get_workout_detail_from_api(self, db: DbSession, user_id: str, workout_id: str, **kwargs: Any) -> Never:
+        raise UnsupportedProviderError("coros", "direct workout lookup")
+
     def get_workouts(self, db: DbSession, user_id: str, start_date: datetime, end_date: datetime) -> list[mapping.Row]:
         client = CorosClient(db, user_id, self.oauth)
         result = []

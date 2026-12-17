@@ -1,12 +1,14 @@
 from datetime import UTC, datetime
 from unittest.mock import patch
 
+import pytest
 from sqlalchemy.orm import Session
 
 from app.models import EventRecord, WorkoutDetails
 from app.services.providers.coros import mcp_parse
 from app.services.providers.coros.client import CorosClient
 from app.services.providers.coros.strategy import CorosStrategy
+from app.utils.exceptions import UnsupportedProviderError
 from tests.factories import UserFactory
 
 RECORDS = """Sport Records — 2026-09-19 to 2026-10-18 (1 records)
@@ -50,3 +52,12 @@ def test_workouts(db: Session) -> None:
     assert details.heart_rate_avg == 76
     assert details.heart_rate_max == 125
     assert workouts._normalize_workout(dict(complete, sportType=100), str(user.id))[0].type == "running"
+
+
+def test_direct_workout_queries_are_unsupported(db: Session) -> None:
+    workouts = CorosStrategy().workouts
+    assert workouts
+    with pytest.raises(UnsupportedProviderError):
+        workouts.get_workouts_from_api(db, "fixture")
+    with pytest.raises(UnsupportedProviderError):
+        workouts.get_workout_detail_from_api(db, "fixture", "activity")
