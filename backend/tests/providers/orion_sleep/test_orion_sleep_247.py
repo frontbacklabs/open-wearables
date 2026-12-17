@@ -155,7 +155,29 @@ def test_shortened_session_and_average_replacement(db: Session, tools: dict[str,
         ):
             data.load_and_save_all(db, str(user.id), end_time=END)
     assert db.query(SeriesSample).one().recorded_at == datetime(2026, 3, 8, 10, 59, tzinfo=UTC)
-    assert db.query(EventRecordAggregate).count() == int(archived)
+    assert db.query(EventRecordAggregate).filter_by(computed_by=ComputedBy.OPEN_WEARABLES).count() == int(archived)
     assert db.query(SeriesAggregate).filter_by(computed_by=ComputedBy.OPEN_WEARABLES).count() == int(archived)
     assert db.query(SeriesAggregate).filter_by(computed_by=ComputedBy.PROVIDER).one().avg == 13
     assert db.query(SleepDetails).one().sleep_rem_minutes == 0
+
+
+def test_after_midnight_average_supersedes_epochs(db: Session, tools: dict[str, Any]) -> None:
+    user = UserFactory()
+    data = OrionSleepStrategy().data_247
+    assert data is not None
+    day = tools["get_insights"]["granularities"]["day"]["data"]["2026-03-08"]
+    day["sessions"][0]["start"] = "2026-03-08T01:00"
+    with patch.object(MCPClient, "call", return_value=tools["get_insights"]):
+        data.load_and_save_all(db, str(user.id), end_time=END)
+        day["sessions"][0]["end"] = "2026-03-08T06:00"
+        day["metrics"] = {"heart_rate": {"value": 62}}
+        data.load_and_save_all(db, str(user.id), end_time=END)
+        heart_rate = get_series_type_id(SeriesType.heart_rate)
+        assert db.query(SeriesSample).filter_by(series_type_definition_id=heart_rate).count() == 0
+        averages = db.query(EventRecordAggregate).filter_by(series_type_definition_id=heart_rate)
+        assert averages.one().avg == 62
+        assert db.query(SleepDetails).one().sleep_stages is None
+        day["metrics"] = {"heart_rate": {"sessions": {"main": [61]}}}
+        data.load_and_save_all(db, str(user.id), end_time=END)
+        assert averages.count() == 0
+        assert db.query(SeriesSample).filter_by(series_type_definition_id=heart_rate).one().value == 61

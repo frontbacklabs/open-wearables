@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
 from app.integrations.rollup_queue import source_deleted_before
-from app.models import DataSource, EventRecordAggregate, HealthScore, SeriesAggregate, SeriesSample
+from app.models import DataSource, EventRecordAggregate, HealthScore, SeriesAggregate, SeriesSample, SleepDetails
 from app.repositories.archival_repository import ArchivalSettingRepository
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.schemas.enums import (
@@ -27,7 +27,7 @@ from app.schemas.enums import (
 )
 from app.schemas.enums.aggregation_method import daily_total_flag
 from app.schemas.model_crud.activities import CalendarPeriod, HealthScoreCreate, SleepStage
-from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
+from app.schemas.model_crud.activities.data_point_series import SessionValue, TimeSeriesSampleCreate
 from app.schemas.model_crud.activities.event_record import EventRecordCreate
 from app.schemas.model_crud.activities.event_record_detail import EventRecordDetailCreate
 from app.schemas.sync_status import SyncScope
@@ -208,12 +208,43 @@ class SleepData(Base247DataTemplate):
         stale_averages: set[tuple[datetime, int]] = set()
         outside_bounds = []
         session_dates = {}
+        session_ids: dict[str, UUID] = {}
+        prior = event_record_service.crud.get_by_external_ids(
+            db, user_id, (session.external_id for _, session, _, _ in records), provider=provider
+        )
+        prior_bounds = {key: (row.start_datetime, row.end_datetime) for key, row in prior.items()}
+        stale_sessions: set[tuple[UUID, int]] = set()
         for night, session, record, detail in records:
             if session.nap is None:
                 detail.is_nap = record.id in naps
             stored = event_record_service.create(db, record)
             detail.record_id = stored.id
-            event_record_service.create_detail(db, detail, detail_type=EventCategory.SLEEP)
+            saved = event_record_service.create_detail(db, detail, detail_type=EventCategory.SLEEP)
+            previous = prior_bounds.get(session.external_id)
+            if (
+                previous
+                and previous != (record.start_datetime, record.end_datetime)
+                and isinstance(saved, SleepDetails)
+            ):
+                # Generic upsert keeps omitted values. They describe the old bounds.
+                for field_name in (
+                    "sleep_stages",
+                    "sleep_total_duration_minutes",
+                    "sleep_awake_minutes",
+                    "sleep_deep_minutes",
+                    "sleep_light_minutes",
+                    "sleep_rem_minutes",
+                    "sleep_efficiency_score",
+                ):
+                    if getattr(detail, field_name) is None:
+                        setattr(saved, field_name, None)
+                db.flush()
+            session_ids[session.external_id] = stored.id
+            if night.zone:
+                replacements.update((str(stored.id), get_series_type_id(series)) for series in night.averages)
+            stale_sessions.update((stored.id, get_series_type_id(series)) for _, series, _ in session.samples)
+            if len(night.sessions) > 1:
+                stale_sessions.update((stored.id, get_series_type_id(series)) for series in night.averages)
             session_dates[str(stored.id)] = session.start.date()
             outside_bounds.append(
                 and_(
@@ -245,6 +276,11 @@ class SleepData(Base247DataTemplate):
             period = CalendarPeriod.of_date(night.day, offset)
             for session in night.sessions:
                 stale_averages.update((period.start, get_series_type_id(series)) for _, series, _ in session.samples)
+            # A day with one session can supply its own sleep physiology even
+            # when local midnight falls outside the event.
+            session_value = None
+            if len(night.sessions) == 1:
+                session_value = SessionValue(record_id=session_ids[night.sessions[0].external_id], stat="avg")
             for series, value in night.averages.items():
                 samples.append(
                     TimeSeriesSampleCreate(
@@ -255,6 +291,7 @@ class SleepData(Base247DataTemplate):
                         series_type=series,
                         value=value,
                         period=period,
+                        session=session_value,
                         is_daily_total=daily_total_flag(series, True),
                     )
                 )
@@ -309,6 +346,17 @@ class SleepData(Base247DataTemplate):
                 .execution_options(synchronize_session=False)
             )
             _invalidate_rollups(db, removed, session_dates)
+        if stale_sessions:
+            db.execute(
+                delete(EventRecordAggregate)
+                .where(
+                    EventRecordAggregate.computed_by == ComputedBy.PROVIDER,
+                    tuple_(EventRecordAggregate.record_id, EventRecordAggregate.series_type_definition_id).in_(
+                        stale_sessions
+                    ),
+                )
+                .execution_options(synchronize_session=False)
+            )
         if samples:
             timeseries_service.bulk_create_samples(db, samples)
         return len(records)
