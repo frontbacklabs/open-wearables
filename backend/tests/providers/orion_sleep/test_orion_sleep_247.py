@@ -176,8 +176,28 @@ def test_after_midnight_average_supersedes_epochs(db: Session, tools: dict[str, 
         assert db.query(SeriesSample).filter_by(series_type_definition_id=heart_rate).count() == 0
         averages = db.query(EventRecordAggregate).filter_by(series_type_definition_id=heart_rate)
         assert averages.one().avg == 62
+        assert db.query(EventRecordAggregate).filter_by(computed_by=ComputedBy.PROVIDER).count() == 1
         assert db.query(SleepDetails).one().sleep_stages is None
         day["metrics"] = {"heart_rate": {"sessions": {"main": [61]}}}
         data.load_and_save_all(db, str(user.id), end_time=END)
         assert averages.count() == 0
         assert db.query(SeriesSample).filter_by(series_type_definition_id=heart_rate).one().value == 61
+
+
+def test_multi_session_day_average_preserves_session_samples(db: Session, tools: dict[str, Any]) -> None:
+    user = UserFactory()
+    data = OrionSleepStrategy().data_247
+    assert data is not None
+    day = tools["get_insights"]["granularities"]["day"]["data"]["2026-03-08"]
+    with patch.object(MCPClient, "call", return_value=tools["get_insights"]):
+        data.load_and_save_all(db, str(user.id), end_time=END)
+        day["sessions"].append(
+            {"session_id": "nap", "start": "2026-03-08T14:00", "end": "2026-03-08T14:30", "is_nap": True}
+        )
+        day["metrics"] = {"heart_rate": {"value": 62}}
+        data.load_and_save_all(db, str(user.id), end_time=END)
+    assert (
+        db.query(SeriesSample).filter_by(series_type_definition_id=get_series_type_id(SeriesType.heart_rate)).count()
+        == 2
+    )
+    assert db.query(EventRecordAggregate).filter_by(computed_by=ComputedBy.PROVIDER).count() == 0

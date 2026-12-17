@@ -214,6 +214,7 @@ class SleepData(Base247DataTemplate):
         )
         prior_bounds = {key: (row.start_datetime, row.end_datetime) for key, row in prior.items()}
         stale_sessions: set[tuple[UUID, int]] = set()
+        revised_ids: set[UUID] = set()
         for night, session, record, detail in records:
             if session.nap is None:
                 detail.is_nap = record.id in naps
@@ -240,11 +241,14 @@ class SleepData(Base247DataTemplate):
                         setattr(saved, field_name, None)
                 db.flush()
             session_ids[session.external_id] = stored.id
-            if night.zone:
+            # Only a single-session average can supersede that session's epochs.
+            if night.zone and len(night.sessions) == 1:
                 replacements.update((str(stored.id), get_series_type_id(series)) for series in night.averages)
             stale_sessions.update((stored.id, get_series_type_id(series)) for _, series, _ in session.samples)
-            if len(night.sessions) > 1:
-                stale_sessions.update((stored.id, get_series_type_id(series)) for series in night.averages)
+            # All provider event averages here were inferred from a single-session
+            # day. Rebuild that attribution when its bounds or membership change.
+            if len(night.sessions) > 1 or (previous and previous != (record.start_datetime, record.end_datetime)):
+                revised_ids.add(stored.id)
             session_dates[str(stored.id)] = session.start.date()
             outside_bounds.append(
                 and_(
@@ -346,13 +350,16 @@ class SleepData(Base247DataTemplate):
                 .execution_options(synchronize_session=False)
             )
             _invalidate_rollups(db, removed, session_dates)
-        if stale_sessions:
+        if stale_sessions or revised_ids:
             db.execute(
                 delete(EventRecordAggregate)
                 .where(
                     EventRecordAggregate.computed_by == ComputedBy.PROVIDER,
-                    tuple_(EventRecordAggregate.record_id, EventRecordAggregate.series_type_definition_id).in_(
-                        stale_sessions
+                    or_(
+                        EventRecordAggregate.record_id.in_(revised_ids),
+                        tuple_(EventRecordAggregate.record_id, EventRecordAggregate.series_type_definition_id).in_(
+                            stale_sessions
+                        ),
                     ),
                 )
                 .execution_options(synchronize_session=False)
