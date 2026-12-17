@@ -44,6 +44,8 @@ class RefreshToken(BaseDbModel):
 
     last_used_at: Mapped[datetime | None]
     revoked_at: Mapped[datetime | None]
+    rotated_to_id: Mapped[str_64 | None]
+    rotation_key_hash: Mapped[str_64 | None]
 
     application: Mapped[ManyToOne["Application"] | None] = relationship(
         "Application",

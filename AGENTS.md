@@ -486,3 +486,15 @@ fork divergence.
     ranks above 100. Seeding appends new providers after the configured maximum,
     so applying the manual input cap on reads can break the priority list on
     upgrade. Candidate for upstreaming.
+35. **SDK refresh response recovery.** (Backend Engineer, FRO-7503; decided by Ryan on FRO-7360/FRO-7503)
+    Keep the optional `Idempotency-Key` on `POST /api/v1/token/refresh` in
+    `token.py`. The SDK saves at least 128 random bits (22–128 characters matching
+    `[A-Za-z0-9_-]`) in Keychain before sending, reuses the key only for that token
+    and discards it after saving the new pair. In `refresh_token_service.py`, preserve
+    the atomic `rotated_to_id` link and SHA-256 `rotation_key_hash` on the parent.
+    Missing or malformed keys leave the hash null. Only a matching key can recover
+    the same user's still-live direct SDK child and a fresh access token. Otherwise
+    iOS suspension can strand a device after rotation, or a stolen spent token alone
+    could recover a live one. Never log the key or hash. Set
+    `SDK_REFRESH_TOKEN_REUSE_GRACE_SECONDS=0` to disable retries (default 120).
+    Candidate for upstreaming.

@@ -2,6 +2,7 @@
 Unit tests for refresh token service.
 """
 
+import hashlib
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -341,3 +342,38 @@ class TestRevokeToken:
             refresh_token_service.revoke_token(db, refresh_token)
 
         assert exc_info.value.status_code == 404
+
+
+@pytest.mark.parametrize("key", ["aZ_9-" * 4 + "ab", "B" * 128, None, "a" * 21, "b" * 129, "x" * 22 + "!"])
+def test_sdk_rotation_metadata(db: Session, key: str | None) -> None:
+    parent_id = refresh_token_service.create_sdk_refresh_token(db, UserFactory.create().id, SDKTokenOrigin.ADMIN)
+    result = refresh_token_service.refresh_token(db, parent_id, key)
+    parent = db.get(RefreshToken, parent_id, populate_existing=True)
+    assert parent is not None
+    assert parent.rotated_to_id == result.refresh_token
+    if key and len(key) in (22, 128):
+        assert parent.rotation_key_hash == hashlib.sha256(key.encode()).hexdigest()
+        assert parent.rotation_key_hash != key
+    else:
+        assert parent.rotation_key_hash is None
+
+
+@pytest.mark.parametrize("target", ["missing", "different_user", "developer"])
+def test_sdk_retry_checks_direct_child(db: Session, target: str) -> None:
+    key = "a" * 22
+    parent_id = refresh_token_service.create_sdk_refresh_token(db, UserFactory.create().id, SDKTokenOrigin.ADMIN)
+    refresh_token_service.refresh_token(db, parent_id, key)
+    parent = db.get(RefreshToken, parent_id)
+    assert parent is not None
+    if target == "different_user":
+        parent.rotated_to_id = refresh_token_service.create_sdk_refresh_token(
+            db, UserFactory.create().id, SDKTokenOrigin.ADMIN
+        )
+    elif target == "developer":
+        parent.rotated_to_id = refresh_token_service.create_developer_refresh_token(db, DeveloperFactory.create().id)
+    else:
+        parent.rotated_to_id = "rt-missing"
+    db.commit()
+
+    with pytest.raises(AuthenticationError, match="Invalid or revoked refresh token"):
+        refresh_token_service.refresh_token(db, parent_id, key)
