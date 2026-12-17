@@ -7,13 +7,21 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import delete, select, tuple_
+from sqlalchemy import and_, delete, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
-from app.models import DataSource, HealthScore, SeriesSample
-from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName, SeriesType, get_series_type_id
+from app.models import DataSource, HealthScore, SeriesAggregate, SeriesSample
+from app.schemas.enums import (
+    ComputedBy,
+    EventCategory,
+    HealthScoreCategory,
+    PeriodKind,
+    ProviderName,
+    SeriesType,
+    get_series_type_id,
+)
 from app.schemas.enums.aggregation_method import daily_total_flag
 from app.schemas.model_crud.activities import CalendarPeriod, HealthScoreCreate, SleepStage
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
@@ -94,6 +102,10 @@ class Session:
             if stage.start_time != cursor:
                 break
             cursor = stage.end_time
+        if self.stages and cursor == end:
+            # A missing stage on a fully covered timeline is a known zero on revision.
+            for label in ("deep", "light", "rem", "awake"):
+                minutes.setdefault(label, 0)
         if asleep is None and {"deep", "light", "rem"} <= self.minutes.keys():
             asleep = sum(self.minutes[k] for k in ("deep", "light", "rem"))
         elif asleep is None and cursor == end:
@@ -151,12 +163,23 @@ class SleepData(Base247DataTemplate):
         provider = self.provider_name
         samples: list[TimeSeriesSampleCreate] = []
         replacements: set[tuple[str, int]] = set()
+        stale_averages: set[tuple[datetime, int]] = set()
+        outside_bounds = []
         for night, session, record, detail in records:
             if session.nap is None:
                 detail.is_nap = record.id in naps
             stored = event_record_service.create(db, record)
             detail.record_id = stored.id
             event_record_service.create_detail(db, detail, detail_type=EventCategory.SLEEP)
+            outside_bounds.append(
+                and_(
+                    SeriesSample.external_id == str(stored.id),
+                    or_(
+                        SeriesSample.recorded_at < record.start_datetime,
+                        SeriesSample.recorded_at >= record.end_datetime,
+                    ),
+                )
+            )
             for timestamp, series, value in session.samples:
                 replacements.add((str(stored.id), get_series_type_id(series)))
                 samples.append(
@@ -176,6 +199,8 @@ class SleepData(Base247DataTemplate):
             midnight = datetime.combine(night.day, time.min, night.zone)
             offset = offset_of(midnight)
             period = CalendarPeriod.of_date(night.day, offset)
+            for session in night.sessions:
+                stale_averages.update((period.start, get_series_type_id(series)) for _, series, _ in session.samples)
             for series, value in night.averages.items():
                 samples.append(
                     TimeSeriesSampleCreate(
@@ -206,15 +231,29 @@ class SleepData(Base247DataTemplate):
                         set_={"value": statement.excluded.value, "zone_offset": statement.excluded.zone_offset},
                     )
                 )
-        if replacements:
+        sources = select(DataSource.id).where(DataSource.user_id == user_id, DataSource.provider == provider)
+        if stale_averages:
+            db.execute(
+                delete(SeriesAggregate)
+                .where(
+                    SeriesAggregate.data_source_id.in_(sources),
+                    SeriesAggregate.computed_by == ComputedBy.PROVIDER,
+                    SeriesAggregate.period_kind == PeriodKind.DAY,
+                    tuple_(SeriesAggregate.period_start, SeriesAggregate.series_type_definition_id).in_(stale_averages),
+                )
+                .execution_options(synchronize_session=False)
+            )
+        if outside_bounds:
             # Event writes above may commit. Keep the old grid until all of them
             # finish so replacement and insertion roll back together.
-            sources = select(DataSource.id).where(DataSource.user_id == user_id, DataSource.provider == provider)
             db.execute(
                 delete(SeriesSample)
                 .where(
                     SeriesSample.data_source_id.in_(sources),
-                    tuple_(SeriesSample.external_id, SeriesSample.series_type_definition_id).in_(replacements),
+                    or_(
+                        *outside_bounds,
+                        tuple_(SeriesSample.external_id, SeriesSample.series_type_definition_id).in_(replacements),
+                    ),
                 )
                 .execution_options(synchronize_session=False)
             )

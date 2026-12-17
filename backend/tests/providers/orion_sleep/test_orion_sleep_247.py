@@ -24,8 +24,9 @@ def test_sync(db: Session, tools: dict[str, Any]) -> None:
             with sync_run_context(SyncRunContext(run_id="test", source=SyncSource.PULL, scope=SyncScope.LIVE)):
                 result = data.load_and_save_all(db, str(user.id), start_time=END, end_time=END, is_first_sync=first)
             assert result.outcomes["sleep"].rows_written == 1
-        assert call.call_count == 2
-        assert [c.kwargs["count"] for c in call.call_args_list] == [31, 4]
+        assert call.call_count == 4
+        assert [c.kwargs["count"] for c in call.call_args_list] == [31, 1, 4, 1]
+        assert call.call_args_list[1].kwargs["anchor"] == "2026-02-06"
     record = db.query(EventRecord).one()
     assert record.external_id == "main"
     assert record.start_datetime == datetime(2026, 3, 8, 4, tzinfo=UTC)
@@ -70,7 +71,8 @@ def test_revised_epochs_score_and_inferred_nap(db: Session, tools: dict[str, Any
     day = tools["get_insights"]["granularities"]["day"]["data"]["2026-03-08"]
     with patch.object(MCPClient, "call", return_value=tools["get_insights"]) as call:
         data.load_and_save_all(db, str(user.id), start_time=END - timedelta(days=1), end_time=END)
-        assert call.call_args.kwargs["count"] == 2
+        assert call.call_args_list[0].kwargs["count"] == 2
+        assert call.call_args.kwargs["anchor"] == "2026-03-07"
         day["score"] -= 1
         day["sessions"][0]["start"] = "2026-03-07T23:00:15"
         day["sessions"].append({"session_id": "nap", "start": "2026-03-08T14:00", "end": "2026-03-08T14:30"})
@@ -105,3 +107,21 @@ def test_failed_replacement_keeps_prior_epochs(db: Session, tools: dict[str, Any
             result = data.load_and_save_all(db, str(user.id), end_time=END)
         assert result.all_failed
         assert db.query(SeriesSample).count() == 5
+
+
+def test_shortened_session_and_average_replacement(db: Session, tools: dict[str, Any]) -> None:
+    user = UserFactory()
+    data = OrionSleepStrategy().data_247
+    assert data is not None
+    day = tools["get_insights"]["granularities"]["day"]["data"]["2026-03-08"]
+    with patch.object(MCPClient, "call", return_value=tools["get_insights"]):
+        data.load_and_save_all(db, str(user.id), end_time=END)
+        day["sessions"][0]["start"] = "2026-03-08T06:59"
+        day["metrics"] = {
+            "hrv": {"sessions": {"main": [40]}},
+            "sleep_duration": {"sessions": {"main": ["light", "light"]}},
+        }
+        data.load_and_save_all(db, str(user.id), end_time=END)
+    assert db.query(SeriesSample).one().recorded_at == datetime(2026, 3, 8, 10, 59, tzinfo=UTC)
+    assert db.query(SeriesAggregate).one().avg == 13
+    assert db.query(SleepDetails).one().sleep_rem_minutes == 0

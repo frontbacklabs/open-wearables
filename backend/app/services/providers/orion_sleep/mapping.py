@@ -2,11 +2,16 @@
 
 from datetime import UTC, date, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.schemas.enums import SeriesType
 from app.schemas.providers.orion_sleep import InsightSession
 from app.services.providers.mcp_common.sleep import Night, Session, local, timezone
 from app.services.providers.orion_sleep.coverage import SERIES
+
+
+def account_zone(answer: dict[str, Any]) -> ZoneInfo | None:
+    return timezone(answer.get("timezone"))
 
 
 def days(answer: dict[str, Any]) -> list[dict[str, Any]]:
