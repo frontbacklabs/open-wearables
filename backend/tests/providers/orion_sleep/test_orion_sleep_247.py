@@ -82,3 +82,26 @@ def test_revised_epochs_score_and_inferred_nap(db: Session, tools: dict[str, Any
         db.query(SleepDetails).filter_by(is_nap=True).one().record_id
         == db.query(EventRecord).filter_by(external_id="nap").one().id
     )
+
+
+def test_failed_replacement_keeps_prior_epochs(db: Session, tools: dict[str, Any]) -> None:
+    user = UserFactory()
+    data = OrionSleepStrategy().data_247
+    assert data is not None
+    day = tools["get_insights"]["granularities"]["day"]["data"]["2026-03-08"]
+    day["sessions"][0].update(start="2026-03-08T06:00")
+    day["sessions"].append(
+        {"session_id": "nap", "start": "2026-03-08T14:00", "end": "2026-03-08T16:00", "is_nap": True}
+    )
+    with patch.object(MCPClient, "call", return_value=tools["get_insights"]):
+        data.load_and_save_all(db, str(user.id), end_time=END)
+        assert (
+            db.query(SleepDetails).filter_by(is_nap=False).one().record_id
+            == db.query(EventRecord).filter_by(external_id="main").one().id
+        )
+        with patch(
+            "app.services.providers.mcp_common.sleep.timeseries_service.bulk_create_samples", side_effect=RuntimeError
+        ):
+            result = data.load_and_save_all(db, str(user.id), end_time=END)
+        assert result.all_failed
+        assert db.query(SeriesSample).count() == 5

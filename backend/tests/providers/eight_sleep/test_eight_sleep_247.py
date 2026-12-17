@@ -76,3 +76,6 @@ def test_complete_timeline_without_rem(tools: dict[str, Any]) -> None:
         session = data.process_sleep_data(MagicMock(), "test", END, END)[0]["night"].sessions[0]
     _, detail = session.records("test", "eight_sleep", "Eight Sleep")
     assert detail.sleep_total_duration_minutes == 390
+    session.minutes = {"deep": 60, "light": 250, "rem": 70, "awake": 40}
+    _, revised = session.records("test", "eight_sleep", "Eight Sleep")
+    assert revised.sleep_total_duration_minutes == 380

@@ -7,7 +7,7 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 
 from app.constants.sleep import SleepStageType
@@ -94,10 +94,10 @@ class Session:
             if stage.start_time != cursor:
                 break
             cursor = stage.end_time
-        if asleep is None and cursor == end:
+        if asleep is None and {"deep", "light", "rem"} <= self.minutes.keys():
+            asleep = sum(self.minutes[k] for k in ("deep", "light", "rem"))
+        elif asleep is None and cursor == end:
             asleep = round((duration - seconds.get("awake", 0)) / 60)
-        if asleep is None and {"deep", "light", "rem"} <= minutes.keys():
-            asleep = sum(minutes[k] for k in ("deep", "light", "rem"))
         detail = EventRecordDetailCreate(
             record_id=record.id,
             sleep_time_in_bed_minutes=duration // 60,
@@ -132,43 +132,33 @@ class SleepData(Base247DataTemplate):
         for night in nights:
             for session in night.sessions:
                 record, detail = session.records(user_id, self.provider_name, self.display_name)
-                asleep = detail.sleep_total_duration_minutes
-                windows.append(
-                    SleepWindow(
-                        record.id,
-                        record.start_datetime,
-                        record.end_datetime,
-                        record.zone_offset,
-                        timedelta(minutes=asleep)
-                        if asleep is not None
-                        else record.end_datetime - record.start_datetime,
+                # Confirmed naps cannot be the classifier's main sleep.
+                if session.nap is not True:
+                    asleep = detail.sleep_total_duration_minutes
+                    windows.append(
+                        SleepWindow(
+                            record.id,
+                            record.start_datetime,
+                            record.end_datetime,
+                            record.zone_offset,
+                            timedelta(minutes=asleep)
+                            if asleep is not None
+                            else record.end_datetime - record.start_datetime,
+                        )
                     )
-                )
                 records.append((night, session, record, detail))
         naps = find_naps(windows)
         provider = self.provider_name
         samples: list[TimeSeriesSampleCreate] = []
+        replacements: set[tuple[str, int]] = set()
         for night, session, record, detail in records:
             if session.nap is None:
                 detail.is_nap = record.id in naps
             stored = event_record_service.create(db, record)
             detail.record_id = stored.id
             event_record_service.create_detail(db, detail, detail_type=EventCategory.SLEEP)
-            if session.samples:
-                # A revised start moves the entire epoch grid. Replace only the
-                # supplied series for this stable session, in the same transaction.
-                types = {get_series_type_id(series) for _, series, _ in session.samples}
-                sources = select(DataSource.id).where(DataSource.user_id == user_id, DataSource.provider == provider)
-                db.execute(
-                    delete(SeriesSample)
-                    .where(
-                        SeriesSample.data_source_id.in_(sources),
-                        SeriesSample.external_id == str(stored.id),
-                        SeriesSample.series_type_definition_id.in_(types),
-                    )
-                    .execution_options(synchronize_session=False)
-                )
             for timestamp, series, value in session.samples:
+                replacements.add((str(stored.id), get_series_type_id(series)))
                 samples.append(
                     TimeSeriesSampleCreate(
                         user_id=user_id,
@@ -216,6 +206,18 @@ class SleepData(Base247DataTemplate):
                         set_={"value": statement.excluded.value, "zone_offset": statement.excluded.zone_offset},
                     )
                 )
+        if replacements:
+            # Event writes above may commit. Keep the old grid until all of them
+            # finish so replacement and insertion roll back together.
+            sources = select(DataSource.id).where(DataSource.user_id == user_id, DataSource.provider == provider)
+            db.execute(
+                delete(SeriesSample)
+                .where(
+                    SeriesSample.data_source_id.in_(sources),
+                    tuple_(SeriesSample.external_id, SeriesSample.series_type_definition_id).in_(replacements),
+                )
+                .execution_options(synchronize_session=False)
+            )
         if samples:
             timeseries_service.bulk_create_samples(db, samples)
         return len(records)
