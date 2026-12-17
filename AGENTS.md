@@ -505,3 +505,4 @@ fork divergence.
     on-call from distinguishing rejection reasons and correlating them with
     fresh SDK sign-ins. Successful retries emit neither event.
     Keep credentials out of both. Candidate for upstreaming.
+37. **Sample-day reads (Backend Engineer, FRO-7657).** Keep `day_rows_or_samples` and `_SAMPLE_DAYS` in `backend/app/repositories/series_aggregate_repository.py` bounded to missing local-day runs per source and series. Rescanning rolled-up heart rate can exceed the 15 s statement timeout. Candidate for upstreaming.
