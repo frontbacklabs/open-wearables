@@ -81,9 +81,11 @@ class MCPClient:
                 raise ValueError
         except (httpx.HTTPError, ValueError, KeyError, StopIteration, TypeError):
             raise ProviderError(self.provider, "MCP request or response failed") from None
-        store_raw_payload(
-            source="api_response", provider=self.provider, payload=payload, user_id=self.user_id, trace_id=name
-        )
+        # The optional "log" backend prints the complete health payload.
+        if settings.raw_payload_storage == "s3":
+            store_raw_payload(
+                source="api_response", provider=self.provider, payload=payload, user_id=self.user_id, trace_id=name
+            )
         return payload
 
     def _post(self, method: str, params: Json, *, notification: bool = False) -> Json:
@@ -125,4 +127,4 @@ class MCPClient:
                 time.sleep(delay if delay is not None else 15 * 2**retries)
                 retries += 1
             else:
-                raise provider_error_from_response(self.provider, status, "")
+                raise provider_error_from_response(self.provider, status, retry_after=delay)

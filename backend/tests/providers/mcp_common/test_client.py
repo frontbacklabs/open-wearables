@@ -72,3 +72,11 @@ def test_registration(respx_mock: respx.MockRouter, provider: str, fallback: boo
             scope=scope,
             token_endpoint_auth_method="none" if index else "client_secret_post",
         )
+
+
+def test_worker_shared_throttle() -> None:
+    with patch.object(client, "get_redis_client") as redis, patch.object(client.time, "sleep") as sleep:
+        redis.return_value.set.side_effect = [False, True]
+        client._throttle("orion_sleep", "test")
+        sleep.assert_called_once_with(1.25)
+        redis.return_value.set.assert_called_with("mcp:slot:orion_sleep:test", "1", nx=True, px=1250)

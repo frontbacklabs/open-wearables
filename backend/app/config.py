@@ -331,6 +331,18 @@ class Settings(BaseSettings):
     throne_requests_per_minute: int = 6
     # end fork-provider: throne
 
+    # begin fork-provider: orion_sleep
+    orion_sleep_client_id: str | None = None
+    orion_sleep_client_secret: SecretStr | None = None
+    orion_sleep_default_scope: Literal["orion:mcp"] = "orion:mcp"
+    # end fork-provider: orion_sleep
+
+    # begin fork-provider: eight_sleep
+    eight_sleep_client_id: str | None = None
+    eight_sleep_client_secret: SecretStr | None = None
+    eight_sleep_default_scope: Literal["read_sleep read_device"] = "read_sleep read_device"
+    # end fork-provider: eight_sleep
+
     # EMAIL SETTINGS (SMTP is used when SMTP_HOST is set, otherwise Resend)
     resend_api_key: SecretStr | None = None
     smtp_host: str | None = None

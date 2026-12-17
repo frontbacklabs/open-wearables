@@ -20,6 +20,7 @@ from app.services import DeveloperDep, user_connection_service
 from app.services.provider_settings_service import provider_settings_service
 from app.services.providers.base_strategy import BaseProviderStrategy
 from app.services.providers.factory import ProviderFactory
+from app.services.providers.mcp_common.oauth import MCPOAuth  # fork-provider: orion_sleep, eight_sleep
 from app.utils.auth import ConnectAuthDep
 from app.utils.exceptions import AppError, UnsupportedProviderError, unknown_provider
 from app.utils.redirect_allowlist import is_allowed_redirect, with_result
@@ -116,6 +117,7 @@ def oauth_callback(
     code: Annotated[str | None, Query(description="Authorization code from provider")] = None,
     state: Annotated[str | None, Query(description="State parameter for CSRF protection")] = None,
     error: Annotated[str | None, Query()] = None,
+    iss: str | None = None,  # fork-provider: orion_sleep, eight_sleep
     error_description: Annotated[str | None, Query()] = None,
 ):
     """
@@ -130,6 +132,11 @@ def oauth_callback(
     assert strategy.oauth
     started = strategy.oauth.peek_state(state) if state else None
     return_to = started.redirect_uri if started else None
+
+    # fork-provider: orion_sleep, eight_sleep
+    if isinstance(strategy.oauth, MCPOAuth) and iss is not None and iss != strategy.oauth.issuer:
+        return _error_redirect(return_to, provider_name, "Invalid OAuth issuer")
+    # end fork-provider: orion_sleep, eight_sleep
 
     if error:
         if state:
