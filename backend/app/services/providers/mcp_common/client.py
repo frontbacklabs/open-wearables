@@ -17,12 +17,12 @@ from app.utils.exceptions import ProviderAuthRejectedError, ProviderError, provi
 Json = dict[str, Any]
 
 
-def _throttle(provider: str, user_id: str) -> None:
-    # One slot per 1.25 seconds shared across workers, including retries and handshake.
+def _throttle(provider: str, user_id: str, interval_ms: int = 1250) -> None:
+    # One slot per interval shared across workers, including retries and handshake.
     redis = get_redis_client()
     key = f"mcp:slot:{provider}:{user_id}"
-    while not redis.set(key, "1", nx=True, px=1250):
-        time.sleep(1.25)
+    while not redis.set(key, "1", nx=True, px=interval_ms):
+        time.sleep(interval_ms / 1000)
 
 
 def _read(response: httpx.Response, request_id: int) -> Json:
@@ -47,6 +47,11 @@ def _read(response: httpx.Response, request_id: int) -> Json:
 
 
 class MCPClient:
+    interval_ms = 1250
+
+    def decode_text(self, content: list[Json]) -> Json:
+        return json.loads(next(item["text"] for item in content if item["type"] == "text"))
+
     def __init__(self, db: DbSession, user_id: str, oauth: BaseOAuthTemplate, allowed: frozenset[str]):
         self.db = db
         self.user_id = user_id
@@ -76,7 +81,7 @@ class MCPClient:
                 raise ProviderError(self.provider, "MCP tool failed")
             payload = result.get("structuredContent")
             if payload is None:
-                payload = json.loads(next(item["text"] for item in result["content"] if item["type"] == "text"))
+                payload = self.decode_text(result["content"])
             if not isinstance(payload, dict):
                 raise ValueError
         except (httpx.HTTPError, ValueError, KeyError, StopIteration, TypeError):
@@ -98,7 +103,7 @@ class MCPClient:
         refreshed = False
         retries = 0
         while True:
-            _throttle(self.provider, self.user_id)
+            _throttle(self.provider, self.user_id, self.interval_ms)
             with httpx.stream(
                 "POST",
                 self.oauth.api_base_url,

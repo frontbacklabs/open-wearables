@@ -19,6 +19,7 @@ class MCPOAuth(BaseOAuthTemplate):
     auth_method = AuthenticationMethod.BODY
     issuer: str
     revoke_url: str
+    resource: str | None = None
 
     def _build_auth_url(self, state: str) -> tuple[str, dict[str, Any]]:
         credentials = self.credentials
@@ -32,7 +33,7 @@ class MCPOAuth(BaseOAuthTemplate):
                 redirect_uri=credentials.redirect_uri,
                 state=state,
                 scope=credentials.default_scope,
-                resource=self.api_base_url,
+                resource=self.resource or self.api_base_url,
                 code_challenge=challenge,
                 code_challenge_method="S256",
             )
@@ -64,7 +65,7 @@ class MCPOAuth(BaseOAuthTemplate):
         try:
             response = httpx.post(
                 self.endpoints.token_url,
-                data={**grant, **self._client_fields(), "resource": self.api_base_url},
+                data={**grant, **self._client_fields(), "resource": self.resource or self.api_base_url},
                 timeout=30,
             )
             if response.is_success:

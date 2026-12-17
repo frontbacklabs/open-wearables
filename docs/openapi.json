@@ -18984,7 +18984,8 @@
           "internal",
           "throne",
           "orion_sleep",
-          "eight_sleep"
+          "eight_sleep",
+          "coros"
         ],
         "title": "ProviderName",
         "description": "Supported data providers."
