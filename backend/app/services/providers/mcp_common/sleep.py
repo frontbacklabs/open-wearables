@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import and_, delete, or_, select, tuple_
@@ -12,7 +12,8 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
-from app.models import DataSource, HealthScore, SeriesAggregate, SeriesSample
+from app.models import DataSource, EventRecordAggregate, HealthScore, SeriesAggregate, SeriesSample
+from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.schemas.enums import (
     ComputedBy,
     EventCategory,
@@ -34,7 +35,7 @@ from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.sleep_naps import SleepWindow, find_naps
 from app.services.timeseries_service import timeseries_service
 from app.utils.context import sync_run_var
-from app.utils.dates import offset_of
+from app.utils.dates import local_date, offset_of
 
 
 def timezone(name: str | None) -> ZoneInfo | None:
@@ -132,6 +133,35 @@ class Night:
     sessions: list[Session] = field(default_factory=list)
     averages: dict[SeriesType, float] = field(default_factory=dict)
     score: float | None = None
+
+
+def _invalidate_rollups(db: DbSession, removed: Any) -> None:
+    # Rollups only overwrite metrics with surviving samples. Invalidate both
+    # cached views even when a revision removed the last sample of a metric.
+    sessions = set()
+    days = set()
+    for record, source, metric, timestamp, offset in removed:
+        sessions.add((UUID(record), metric))
+        days.add((source, metric, local_date(timestamp, offset)))
+    if not sessions:
+        return
+    db.execute(
+        delete(EventRecordAggregate)
+        .where(
+            EventRecordAggregate.computed_by == ComputedBy.OPEN_WEARABLES,
+            tuple_(EventRecordAggregate.record_id, EventRecordAggregate.series_type_definition_id).in_(sessions),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    db.execute(
+        delete(SeriesAggregate)
+        .where(
+            SeriesAggregate.period_kind == PeriodKind.DAY,
+            SeriesAggregate.computed_by == ComputedBy.OPEN_WEARABLES,
+            tuple_(SeriesAggregate.data_source_id, SeriesAggregate.series_type_definition_id, LOCAL_DAY).in_(days),
+        )
+        .execution_options(synchronize_session=False)
+    )
 
 
 class SleepData(Base247DataTemplate):
@@ -246,7 +276,7 @@ class SleepData(Base247DataTemplate):
         if outside_bounds:
             # Event writes above may commit. Keep the old grid until all of them
             # finish so replacement and insertion roll back together.
-            db.execute(
+            removed = db.execute(
                 delete(SeriesSample)
                 .where(
                     SeriesSample.data_source_id.in_(sources),
@@ -255,8 +285,16 @@ class SleepData(Base247DataTemplate):
                         tuple_(SeriesSample.external_id, SeriesSample.series_type_definition_id).in_(replacements),
                     ),
                 )
+                .returning(
+                    SeriesSample.external_id,
+                    SeriesSample.data_source_id,
+                    SeriesSample.series_type_definition_id,
+                    SeriesSample.recorded_at,
+                    SeriesSample.zone_offset,
+                )
                 .execution_options(synchronize_session=False)
             )
+            _invalidate_rollups(db, removed)
         if samples:
             timeseries_service.bulk_create_samples(db, samples)
         return len(records)

@@ -1,11 +1,12 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from app.models import EventRecord, HealthScore, SeriesAggregate, SeriesSample, SleepDetails
-from app.schemas.enums import SeriesType
+from app.models import EventRecord, EventRecordAggregate, HealthScore, SeriesAggregate, SeriesSample, SleepDetails
+from app.schemas.enums import ComputedBy, SeriesType, get_series_type_id
 from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource
 from app.services.providers.mcp_common.client import MCPClient
 from app.services.providers.orion_sleep.strategy import OrionSleepStrategy
@@ -116,6 +117,17 @@ def test_shortened_session_and_average_replacement(db: Session, tools: dict[str,
     day = tools["get_insights"]["granularities"]["day"]["data"]["2026-03-08"]
     with patch.object(MCPClient, "call", return_value=tools["get_insights"]):
         data.load_and_save_all(db, str(user.id), end_time=END)
+        db.add(
+            EventRecordAggregate(
+                id=uuid4(),
+                record_id=db.query(EventRecord).one().id,
+                computed_by=ComputedBy.OPEN_WEARABLES,
+                series_type_definition_id=get_series_type_id(SeriesType.heart_rate),
+                avg=60,
+                count=2,
+            )
+        )
+        db.flush()
         day["sessions"][0]["start"] = "2026-03-08T06:59"
         day["metrics"] = {
             "hrv": {"sessions": {"main": [40]}},
@@ -123,5 +135,6 @@ def test_shortened_session_and_average_replacement(db: Session, tools: dict[str,
         }
         data.load_and_save_all(db, str(user.id), end_time=END)
     assert db.query(SeriesSample).one().recorded_at == datetime(2026, 3, 8, 10, 59, tzinfo=UTC)
+    assert db.query(EventRecordAggregate).count() == 0
     assert db.query(SeriesAggregate).one().avg == 13
     assert db.query(SleepDetails).one().sleep_rem_minutes == 0
