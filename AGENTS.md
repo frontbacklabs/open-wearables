@@ -481,3 +481,8 @@ fork divergence.
     resource-bound PKCE and the Streamable HTTP handshake. Preserve the read allowlists
     through adoption because Orion grants device control with sleep access. Dropping the
     shared code would break both syncs. Candidate for upstreaming.
+
+34. **Provider priority reads.** Keep ProviderPriorityResponse able to return
+    ranks above 100. Seeding appends new providers after the configured maximum,
+    so applying the manual input cap on reads can break the priority list on
+    upgrade. Candidate for upstreaming.

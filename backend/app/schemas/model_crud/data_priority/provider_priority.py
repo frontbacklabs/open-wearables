@@ -20,6 +20,8 @@ class ProviderPriorityUpdate(BaseModel):
 
 
 class ProviderPriorityResponse(ProviderPriorityBase):
+    # Seeded ranks can exceed the manual input limit. fork-provider: orion_sleep
+    priority: int = Field(..., ge=1)  # fork-provider: eight_sleep
     id: UUID
     created_at: datetime
     updated_at: datetime

@@ -19047,7 +19047,6 @@
           },
           "priority": {
             "type": "integer",
-            "maximum": 100.0,
             "minimum": 1.0,
             "title": "Priority"
           },
