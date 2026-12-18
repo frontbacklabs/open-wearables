@@ -460,8 +460,6 @@ class Withings247Data(Base247DataTemplate):
                         map_key=INTRADAY_ACTIVITY.list_key,
                     )
                 )
-            except WithingsAccessDeniedError:
-                raise
             except Exception as e:
                 if not series:
                     raise
@@ -575,8 +573,6 @@ class Withings247Data(Base247DataTemplate):
                     action=SLEEP_SERIES.action,
                     params=params,
                 )
-            except WithingsAccessDeniedError:
-                raise
             except Exception as e:
                 # HRV is paid-pack and a free plan may refuse the fields; the stages must survive
                 # that. A throttle or lost grant would fail without them too, so only a plain
@@ -851,15 +847,20 @@ class Withings247Data(Base247DataTemplate):
         # Workouts may already have hit 277. Preserve each remaining failure in history
         # without repeating the request or reporting the same exception to Sentry.
         denied = denied_access_var.get()
-        access_denied = denied is not None and (self.provider_name, user_id) in denied
-        for name, save in tasks.items():
-            if access_denied:
-                run.result.fail(name, WithingsAccessDeniedError())
-                continue
-            with run.step(name, capture=True) as step:
-                step.record(save())
-            # Direct API syncs also run this handler outside the Celery run context.
-            access_denied = run.result.outcomes[name].error_code == WithingsAccessDeniedError.code.lower()
+        if denied is None:  # Direct syncs have no Celery run context.
+            denied = set()
+        key = (self.provider_name, user_id)
+        with denied_access_var.set(denied):
+            for name, save in tasks.items():
+                if key in denied:
+                    run.result.fail(name, WithingsAccessDeniedError())
+                    continue
+                with run.step(name, capture=True) as step:
+                    step.record(save())
+                # Optional sleep detail or a later intraday request can fail after
+                # usable data arrived. Keep those writes and report a partial result.
+                if key in denied and not run.result.outcomes[name].error_code:
+                    run.result.fail(name, WithingsAccessDeniedError())
 
         run.log_summary()
         return run.result
