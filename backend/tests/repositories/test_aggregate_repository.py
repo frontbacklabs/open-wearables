@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
+from pytest_mock import MockerFixture
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -42,7 +43,15 @@ from app.repositories import AggregateRepository, DataPointSeriesRepository, Eve
 from app.repositories.data_migration_repository import DataMigrationRepository
 from app.repositories.event_record_repository import EventRecordRepository
 from app.repositories.local_day import sample_day_sql
-from app.repositories.series_aggregate_repository import _SAMPLE_DAYS, _SAMPLE_DAYS_OF, _pair_params, daily_activity
+from app.repositories.series_aggregate_repository import (
+    _SAMPLE_DAYS,
+    _SAMPLE_DAYS_OF,
+    SeriesAggregateRepository,
+    _missing_day_params,
+    _pair_params,
+    _sample_day,
+    daily_activity,
+)
 from app.repositories.series_rollup_repository import SeriesRollupRepository, _runs
 from app.schemas.enums import AggregationMethod, ComputedBy, PeriodKind, SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import (
@@ -51,6 +60,7 @@ from app.schemas.model_crud.activities import (
     EventRecordDetailCreate,
     EventRecordQueryParams,
     SessionValue,
+    TimeSeriesQueryParams,
     TimeSeriesSampleCreate,
 )
 from app.services.aggregate_backfill_service import BACKFILL_MIGRATION, aggregate_backfill_service
@@ -99,6 +109,31 @@ _LEGACY_SAMPLE_DAYS_OF = text(f"""
             AND {sample_day_sql("s")} BETWEEN :first_day AND :last_day
             AND {sample_day_sql("s")} = ANY(:days)
         GROUP BY 1
+    ) d
+""")
+
+
+# The full-range scan before we bounded each pair to its missing local days.
+_FULL_SAMPLE_DAYS = text(f"""
+    SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id,
+        d.day, d.sum, d.avg, d.min, d.max, d.count, d.last, d.zone_offset
+    FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
+    CROSS JOIN LATERAL (
+        SELECT grouped.*,
+            (SELECT l.value FROM series_sample l
+             WHERE l.data_source_id = c.source_id AND l.series_type_definition_id = c.type_id
+                AND l.recorded_at = grouped.last_at) AS last
+        FROM (
+            SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
+                max(s.value) AS max, count(*) AS count, max(s.recorded_at) AS last_at,
+                min(s.zone_offset) AS zone_offset
+            FROM series_sample s
+            WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
+                AND s.recorded_at >= :lo AND s.recorded_at < :hi
+            GROUP BY 1
+            OFFSET 0
+        ) grouped
+        WHERE grouped.day BETWEEN :first_day AND :last_day
     ) d
 """)
 
@@ -615,11 +650,74 @@ class TestSampleDayQueries:
         pairs, first_day, last_day = self._seed_days()
         params = _pair_params(pairs, first_day, last_day)
 
-        rewritten = db.execute(_SAMPLE_DAYS, params).all()
+        rewritten = db.execute(_SAMPLE_DAYS, _missing_day_params(pairs, first_day, last_day, {})).all()
         legacy = db.execute(_LEGACY_SAMPLE_DAYS, params).all()
 
         assert len(rewritten) == 7
         assert self._canonical(rewritten) == self._canonical(legacy)
+
+    def test_missing_runs_match_full_scan_in_day_and_pair_order(self, db: Session, mocker: MockerFixture) -> None:
+        user = UserFactory()
+        watch = DataSourceFactory(user=user)
+        empty = DataSourceFactory(user=user)
+        heart_rate = SeriesTypeDefinitionFactory.get_or_create_heart_rate()
+        steps = SeriesTypeDefinitionFactory.get_or_create_steps()
+        days = [DAY + timedelta(days=i) for i in range(10)]
+        db.execute(
+            text("""
+                INSERT INTO series_sample (data_source_id, series_type_definition_id, recorded_at, value, zone_offset)
+                SELECT :source, :heart_rate, :start + i * interval '1 minute', 60 + i % 45, '+02:00'
+                FROM generate_series(0, 14399) AS i
+            """),
+            {"source": watch.id, "heart_rate": heart_rate.id, "start": CalendarPeriod.of_date(DAY, "+02:00").start},
+        )
+        SeriesRollupRepository().roll_up(db, watch.id, days[2:4])
+        provider_day(db, watch, SeriesType.heart_rate, days[5], avg=Decimal("123"))
+        # Steps on a held heart-rate day and a tied day, including a sample beyond the last UTC day.
+        for index in (2, 4, 9):
+            at = CalendarPeriod.of_date(days[index], "-05:00").end - timedelta(minutes=1)
+            self._sample(watch, steps, at, "42", "-05:00")
+
+        repo = SeriesAggregateRepository()
+        types = [SeriesType.heart_rate, SeriesType.steps]
+        params = TimeSeriesQueryParams()
+        pairs = repo._pairs(db, user.id, params, types, None)
+        first, last = days[0], days[-1]
+        stored = repo.get_day_rows(db, user.id, params, types, first, last)
+        held = {(row.data_source_id, row.series_type_definition_id, day) for row, day in stored}
+        assert len(held) == 3
+        samples = db.execute(_FULL_SAMPLE_DAYS, _pair_params(pairs, first, last))
+        missing = [
+            (_sample_day(s), s.day)
+            for s in samples
+            if (s.data_source_id, s.series_type_definition_id, s.day) not in held
+        ]
+        expected = sorted([*stored, *missing], key=lambda item: item[1])
+        execute = mocker.spy(db, "execute")
+        actual = repo.day_rows_or_samples(db, user.id, types, first, last, from_samples=True)
+
+        assert actual == expected
+        assert len(actual) == 13
+        (scan,) = [call.args[1] for call in execute.call_args_list if call.args[0] is _SAMPLE_DAYS]
+        runs = list(zip(scan["source_ids"], scan["type_ids"], scan["first_day"], scan["last_day"], strict=True))
+        assert [(start, end) for source, kind, start, end in runs if (source, kind) == (watch.id, heart_rate.id)] == [
+            (days[0], days[1]),
+            (days[4], days[4]),
+            (days[6], days[9]),
+        ]
+        assert (empty.id, heart_rate.id, first, last) in runs
+
+    def test_fully_held_range_skips_samples(self, db: Session, mocker: MockerFixture) -> None:
+        source = DataSourceFactory()
+        last = DAY + timedelta(days=1)
+        for day in (DAY, last):
+            provider_day(db, source, SeriesType.heart_rate, day, avg=Decimal("75"))
+        execute = mocker.spy(db, "execute")
+        rows = SeriesAggregateRepository().day_rows_or_samples(
+            db, source.user_id, [SeriesType.heart_rate], DAY, last, from_samples=True
+        )
+        assert [day for _, day in rows] == [DAY, last]
+        assert all("series_sample" not in str(call.args[0]) for call in execute.call_args_list)
 
     def test_sample_days_of_match_the_legacy_grouped_max_query(self, db: Session) -> None:
         pairs, first_day, last_day = self._seed_days()

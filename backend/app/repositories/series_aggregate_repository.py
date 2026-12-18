@@ -76,7 +76,10 @@ _SAMPLES_OF_PAIR = """
 _SAMPLE_DAYS = text(f"""
     SELECT c.source_id AS data_source_id, c.type_id AS series_type_definition_id,
         d.day, d.sum, d.avg, d.min, d.max, d.count, d.last, d.zone_offset
-    FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
+    FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[]),
+                CAST(:lo AS timestamptz[]), CAST(:hi AS timestamptz[]),
+                CAST(:first_day AS date[]), CAST(:last_day AS date[]))
+        AS c(type_id, source_id, lo, hi, first_day, last_day)
     CROSS JOIN LATERAL (
         SELECT grouped.*,
             (SELECT l.value FROM series_sample l
@@ -86,11 +89,13 @@ _SAMPLE_DAYS = text(f"""
             SELECT {sample_day_sql("s")} AS day, sum(s.value) AS sum, avg(s.value) AS avg, min(s.value) AS min,
                 max(s.value) AS max, count(*) AS count, max(s.recorded_at) AS last_at,
                 min(s.zone_offset) AS zone_offset
-            {_SAMPLES_OF_PAIR}
+            FROM series_sample s
+            WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
+                AND s.recorded_at >= c.lo AND s.recorded_at < c.hi
             GROUP BY 1
             OFFSET 0
         ) grouped
-        WHERE grouped.day BETWEEN :first_day AND :last_day
+        WHERE grouped.day BETWEEN c.first_day AND c.last_day
     ) d
 """)
 
@@ -178,6 +183,30 @@ def _pair_params(pairs: list[tuple[int, UUID]], first_day: date, last_day: date)
     }
 
 
+def _missing_day_params(
+    pairs: list[tuple[int, UUID]], first_day: date, last_day: date, held: dict[tuple[int, UUID], set[date]]
+) -> dict:
+    """One padded scan per gap between held local days, in pair order for ties in the final day sort."""
+    runs: list[tuple[int, UUID, date, date]] = []
+    one_day = timedelta(days=1)
+    for type_id, source_id in pairs:
+        start = first_day
+        for day in sorted(held.get((type_id, source_id), ())):
+            if start < day:
+                runs.append((type_id, source_id, start, day - one_day))
+            start = day + one_day
+        if start <= last_day:
+            runs.append((type_id, source_id, start, last_day))
+    return {
+        "type_ids": [type_id for type_id, _, _, _ in runs],
+        "source_ids": [source_id for _, source_id, _, _ in runs],
+        "lo": [utc_midnight(start) - OFFSET_REACH for _, _, start, _ in runs],
+        "hi": [utc_midnight(end) + one_day + OFFSET_REACH for _, _, _, end in runs],
+        "first_day": [start for _, _, start, _ in runs],
+        "last_day": [end for _, _, _, end in runs],
+    }
+
+
 class SeriesAggregateRepository:
     """Reads day rows of series_aggregate: one per data source, series and local day, the provider's before ours."""
 
@@ -236,9 +265,12 @@ class SeriesAggregateRepository:
         if pending is not None:
             stale = pending()
         if from_samples:
-            held = {(row.data_source_id, row.series_type_definition_id, day) for row, day in rows}
-            for sample in db_session.execute(_SAMPLE_DAYS, _pair_params(pairs, first_day, last_day)) if pairs else ():
-                if (sample.data_source_id, sample.series_type_definition_id, sample.day) not in held:
+            held: dict[tuple[int, UUID], set[date]] = defaultdict(set)
+            for row, day in rows:
+                held[row.series_type_definition_id, row.data_source_id].add(day)
+            scans = _missing_day_params(pairs, first_day, last_day, held)
+            for sample in db_session.execute(_SAMPLE_DAYS, scans) if scans["type_ids"] else ():
+                if sample.day not in held[sample.series_type_definition_id, sample.data_source_id]:
                     rows.append((_sample_day(sample), sample.day))
         elif stale := {
             source_id: in_range
