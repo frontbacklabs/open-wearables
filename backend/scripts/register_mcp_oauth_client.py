@@ -6,6 +6,7 @@ import json
 import httpx
 
 SERVERS = {
+    "coros": ("https://mcpus.coros.com/connect/register", "mcp.tools offline_access"),  # fork-provider: coros
     "orion_sleep": ("https://mcp.orionsleep.com/oauth/register", "orion:mcp"),
     "eight_sleep": ("https://auth-api.8slp.net/v1/oauth/register", "read_sleep read_device"),
 }

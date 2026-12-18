@@ -265,6 +265,7 @@ env:
     # Optional OAuth clients for fork-provider: orion_sleep and fork-provider: eight_sleep
     ORION_SLEEP_CREDENTIALS_SECRET: ren-orion-sleep-client-credentials
     EIGHT_SLEEP_CREDENTIALS_SECRET: ren-eight-sleep-client-credentials
+    COROS_CREDENTIALS_SECRET: ren-coros-client-credentials  # fork-provider: coros
     # Optional (FRO-1507): Fernet key for Throne personal tokens. Omitted from
     # the task definition when the secret is absent, has no current value, or
     # is pending deletion; Throne then stays disabled and the deploy is unaffected.
@@ -541,6 +542,8 @@ phases:
                         .secrets[]?
                         | select(.name != "EIGHT_SLEEP_CLIENT_ID"
                                  and .name != "EIGHT_SLEEP_CLIENT_SECRET")
+                        | select(.name != "COROS_CLIENT_ID"
+                                 and .name != "COROS_CLIENT_SECRET")
                         | select(.name != "ORION_SLEEP_CLIENT_ID"
                                  and .name != "ORION_SLEEP_CLIENT_SECRET")
                         | select(.name as $name | $secret_names | index($name) | not)
@@ -838,6 +841,7 @@ phases:
         fi  # fork-provider: throne
         ORION_SLEEP_ARN="$(optional_secret_arn "$ORION_SLEEP_CREDENTIALS_SECRET")"
         EIGHT_SLEEP_ARN="$(optional_secret_arn "$EIGHT_SLEEP_CREDENTIALS_SECRET")"
+        COROS_ARN="$(optional_secret_arn "$COROS_CREDENTIALS_SECRET")"
         BACKEND_SECRETS="$(jq -cn \
           --arg db_credentials "$DB_CREDENTIALS_SECRET_ARN" \
           --arg admin_email "$(secret_arn "$ADMIN_EMAIL_SECRET")" \
@@ -851,6 +855,7 @@ phases:
           --arg withings_credentials "$(secret_arn "$WITHINGS_CREDENTIALS_SECRET")" \
           --arg orion_sleep "$ORION_SLEEP_ARN" \
           --arg eight_sleep "$EIGHT_SLEEP_ARN" \
+          --arg coros "$COROS_ARN" \
           --arg throne_token_key "$THRONE_TOKEN_KEY_ARN" \
           '[
             {"name":"DB_USER","valueFrom":($db_credentials + ":username::")},
@@ -878,6 +883,10 @@ phases:
           + (if $eight_sleep != "" then [
             {"name":"EIGHT_SLEEP_CLIENT_ID","valueFrom":($eight_sleep + ":client_id::")},
             {"name":"EIGHT_SLEEP_CLIENT_SECRET","valueFrom":($eight_sleep + ":client_secret::")}
+          ] else [] end)
+          + (if $coros != "" then [
+            {"name":"COROS_CLIENT_ID","valueFrom":($coros + ":client_id::")},
+            {"name":"COROS_CLIENT_SECRET","valueFrom":($coros + ":client_secret::")}
           ] else [] end)
           + (if $throne_token_key != "" then
             [{"name":"THRONE_TOKEN_ENCRYPTION_KEY","valueFrom":$throne_token_key}]

@@ -343,6 +343,11 @@ class Settings(BaseSettings):
     eight_sleep_client_secret: SecretStr | None = None
     eight_sleep_default_scope: Literal["read_sleep read_device"] = "read_sleep read_device"
     # end fork-provider: eight_sleep
+    # begin fork-provider: coros
+    coros_client_id: str | None = None
+    coros_client_secret: SecretStr | None = None
+    coros_default_scope: Literal["mcp.tools offline_access"] = "mcp.tools offline_access"
+    # end fork-provider: coros
 
     # EMAIL SETTINGS (SMTP is used when SMTP_HOST is set, otherwise Resend)
     resend_api_key: SecretStr | None = None

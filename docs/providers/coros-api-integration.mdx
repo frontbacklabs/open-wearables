@@ -1,0 +1,65 @@
+---
+title: "COROS"
+description: "Connect a COROS account through the official MCP server."
+---
+
+<Note>Fork-only provider in frontbacklabs/open-wearables. The provider slug is `coros`.</Note>
+
+## Connect
+
+The [COROS MCP service](https://github.com/coroslab/COROS-MCP) supports self-service OAuth
+registration. This integration polls over Streamable HTTP. It requires a COROS account
+and a registered MCP client. Each app registers its own callback.
+
+1. Have Infra run the registration command once per environment from the backend directory.
+   Route stdout directly to secure credential storage. For Ren production the command is
+   `python scripts/register_mcp_oauth_client.py coros --redirect-uri https://api.ren.so/api/v1/oauth/coros/callback`.
+2. Bind the returned client ID and secret to `COROS_CLIENT_ID` and `COROS_CLIENT_SECRET`.
+   Public clients use an empty secret. The registration script tries `client_secret_post`
+   first and supports public PKCE clients.
+3. Start authorization through `/api/v1/oauth/coros/authorize`. The callback must exactly
+   match the registered URI. The code flow uses S256 PKCE. Access tokens last 30 days.
+   Each successful refresh replaces the 180-day refresh token.
+
+<Warning>
+The `mcp.tools` scope also permits writes. Ren allows only seven read tools.
+The `offline_access` scope enables scheduled refresh. OW identifies the connection by
+its own user ID and provider, so no profile or OpenID scope is requested.
+</Warning>
+
+MCP calls go to `https://mcp.coros.com/mcp`. Authorization, code exchange and refresh send
+the advertised OAuth resource `https://mcpus.coros.com/mcp`. Verify regional routing
+and registration with a test account before rollout.
+
+## Data and limits
+
+The first scheduled pull covers 30 calendar days. Later pulls overlap by two days.
+[COROS tools](https://github.com/coroslab/COROS-MCP/blob/main/docs/en/tools.md)
+use account dates, including wake dates for sleep. The adapter requests UTC calendar
+dates, uses returned offsets or an IANA timezone when present, and provisionally assumes
+UTC for unzoned data. Confirm local day boundaries and field units during rollout.
+
+| Tools | Stored data |
+| --- | --- |
+| `querySleepOverview`, `querySleepStages` | Main sleep and timed naps, time in bed, asleep duration, deep/light/REM/awake intervals and minutes, sleep score |
+| `querySleepHrv` | Overnight average in ms, provisionally RMSSD pending confirmation of method |
+| `queryDailyHealthData` | Steps, active and total kcal when identified, resting and average heart rate in bpm |
+| `queryHeartRateTimeSeries` | Timestamped heart rate in bpm |
+| `querySportRecords`, `queryActivitySummary` | Activity ID, sport, UTC interval, duration, meters, kcal, average and maximum bpm |
+
+Requests span up to seven days with cursor pagination. The client spaces requests at
+least two seconds apart per user and backs off on HTTP 429. COROS publishes a separate
+50-file per user per 24-hour quota for FIT exports. Ren skips both FIT tools.
+The MCP integration uses polling only.
+
+Structured responses take precedence over text. Incomplete activity identifiers or
+windows are skipped. A nap total alone cannot establish a session. Stress, training
+load and recovery percentage stay in raw responses when S3 capture is enabled.
+
+## Future: Partner API transport
+
+After COROS approves an application, a future adapter could use REST and OAuth at
+`open.coros.com`, COROS-issued client credentials and webhook push to
+`https://api.ren.so/api/v1/providers/coros/webhooks`. Replace MCP requests, response
+parsing and OAuth endpoints while retaining the `coros` slug, record mapping, coverage
+and stored data. Validate the private API contract and account reconnection before switching.

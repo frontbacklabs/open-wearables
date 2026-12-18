@@ -1,6 +1,7 @@
 from app.schemas.enums import ProviderName
 from app.services.providers.apple.strategy import AppleStrategy
 from app.services.providers.base_strategy import BaseProviderStrategy
+from app.services.providers.coros.strategy import CorosStrategy  # fork-provider: coros
 from app.services.providers.eight_sleep.strategy import EightSleepStrategy  # fork-provider: eight_sleep
 from app.services.providers.fitbit.strategy import FitbitStrategy
 from app.services.providers.garmin.strategy import GarminStrategy
@@ -24,6 +25,8 @@ class ProviderFactory:
 
     def get_provider(self, provider_name: str) -> BaseProviderStrategy:
         match provider_name:
+            case ProviderName.COROS.value:  # fork-provider: coros
+                return CorosStrategy()  # fork-provider: coros
             case ProviderName.ORION_SLEEP.value:  # fork-provider: orion_sleep
                 return OrionSleepStrategy()  # fork-provider: orion_sleep
             case ProviderName.EIGHT_SLEEP.value:  # fork-provider: eight_sleep

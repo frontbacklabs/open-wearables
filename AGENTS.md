@@ -475,12 +475,14 @@ fork divergence.
     settings and worker-only limits in `buildspec.yml`. Losing the drain and hard exit
     leaves the shared threads process exposed to OOM kills because Celery's child
     recycling requires prefork. Candidate for upstreaming.
-33. **Read-only MCP sleep providers.** Preserve `orion_sleep` and `eight_sleep` under
+33. **Read-only MCP providers.** Preserve `orion_sleep`, `eight_sleep` and `coros` under
     rule 9, including `services/providers/mcp_common/`, the callback issuer check,
-    `scripts/register_mcp_oauth_client.py` and optional buildspec secrets. Both need
+    `scripts/register_mcp_oauth_client.py` and optional buildspec secrets. COROS also
+    needs its separate OAuth resource host and read guard because its scope grants
+    writes. All three need
     resource-bound PKCE and the Streamable HTTP handshake. Preserve the read allowlists
     through adoption because Orion grants device control with sleep access. Dropping the
-    shared code would break both syncs. Candidate for upstreaming.
+    shared code would break all three syncs. Candidate for upstreaming.
 
 34. **Provider priority reads.** Keep ProviderPriorityResponse able to return
     ranks above 100. Seeding appends new providers after the configured maximum,

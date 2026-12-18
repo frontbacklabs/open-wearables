@@ -26,6 +26,7 @@ class ProviderName(str, Enum):
 
     ORION_SLEEP = "orion_sleep"  # fork-provider: orion_sleep
     EIGHT_SLEEP = "eight_sleep"  # fork-provider: eight_sleep
+    COROS = "coros"  # fork-provider: coros
 
     @classmethod
     def from_source_string(cls, source: str | None) -> "ProviderName":
@@ -71,4 +72,5 @@ DEFAULT_PROVIDER_PRIORITY: dict[ProviderName, int] = {
     ProviderName.THRONE: 101,  # fork-provider: throne
     ProviderName.ORION_SLEEP: 102,  # fork-provider: orion_sleep
     ProviderName.EIGHT_SLEEP: 103,  # fork-provider: eight_sleep
+    ProviderName.COROS: 104,  # fork-provider: coros
 }
