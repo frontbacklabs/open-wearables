@@ -4,6 +4,7 @@ totals, ``get`` for its hypnogram). Continuous metrics become ``SeriesSample``
 samples; sleep becomes an ``EventRecord`` + ``EventRecordDetail``, mirroring Oura.
 """
 
+from collections.abc import Callable
 from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -46,6 +47,7 @@ from app.services.providers.withings.coverage import (
     SLEEP_HRV_FIELD_MAP,
 )
 from app.services.providers.withings.handlers.rpc_client import (
+    WithingsAccessDeniedError,
     WithingsAPIError,
     paginate,
     paginate_mapping,
@@ -54,6 +56,7 @@ from app.services.providers.withings.handlers.rpc_client import (
 )
 from app.services.providers.withings.handlers.timezone import local_day_start, zone_offset_at
 from app.services.timeseries_service import timeseries_service
+from app.utils.context import denied_access_var
 from app.utils.structured_logging import get_logger, is_expected_error
 
 logger = get_logger(__name__)
@@ -457,6 +460,8 @@ class Withings247Data(Base247DataTemplate):
                         map_key=INTRADAY_ACTIVITY.list_key,
                     )
                 )
+            except WithingsAccessDeniedError:
+                raise
             except Exception as e:
                 if not series:
                     raise
@@ -570,6 +575,8 @@ class Withings247Data(Base247DataTemplate):
                     action=SLEEP_SERIES.action,
                     params=params,
                 )
+            except WithingsAccessDeniedError:
+                raise
             except Exception as e:
                 # HRV is paid-pack and a free plan may refuse the fields; the stages must survive
                 # that. A throttle or lost grant would fail without them too, so only a plain
@@ -818,9 +825,7 @@ class Withings247Data(Base247DataTemplate):
     ) -> Sync247Result:
         """Sync-task entry point.
 
-        Each domain runs independently so one failure doesn't abort the others,
-        and each failure is captured where it happens rather than aggregated into
-        a raise — matching every other provider's 24/7 handler.
+        Domains run independently unless Withings denies access for the run.
         """
         start_time, end_time = self.resolve_window(start_time, end_time, default_days=_DEFAULT_SYNC_WINDOW.days)
         run = self.sync_run(db, user_id)
@@ -834,19 +839,27 @@ class Withings247Data(Base247DataTemplate):
                 activity_rows = self._fetch_activity_rows(db, user_id, start_time, end_time)
             return activity_rows
 
-        # Each save_* commits its own rows.
-        with run.step("measures", capture=True) as step:
-            step.record(self.save_measures(db, user_id, start_time, end_time))
-
-        with run.step("activity", capture=True) as step:
-            step.record(self.save_activity(db, user_id, start_time, end_time, fetch_activity_rows()))
-
-        with run.step("sleep", capture=True) as step:
-            step.record(self.save_sleep(db, user_id, start_time, end_time))
-
-        # Last: one request per active day, so a throttle it triggers cannot starve the others.
-        with run.step("intraday_activity", capture=True) as step:
-            step.record(self.save_intraday_activity(db, user_id, start_time, end_time, fetch_activity_rows()))
+        tasks: dict[str, Callable[[], int]] = {
+            "measures": lambda: self.save_measures(db, user_id, start_time, end_time),
+            "activity": lambda: self.save_activity(db, user_id, start_time, end_time, fetch_activity_rows()),
+            "sleep": lambda: self.save_sleep(db, user_id, start_time, end_time),
+            # Last: one request per active day, so a throttle cannot starve the others.
+            "intraday_activity": lambda: self.save_intraday_activity(
+                db, user_id, start_time, end_time, fetch_activity_rows()
+            ),
+        }
+        # Workouts may already have hit 277. Preserve each remaining failure in history
+        # without repeating the request or reporting the same exception to Sentry.
+        denied = denied_access_var.get()
+        access_denied = denied is not None and (self.provider_name, user_id) in denied
+        for name, save in tasks.items():
+            if access_denied:
+                run.result.fail(name, WithingsAccessDeniedError())
+                continue
+            with run.step(name, capture=True) as step:
+                step.record(save())
+            # Direct API syncs also run this handler outside the Celery run context.
+            access_denied = run.result.outcomes[name].error_code == WithingsAccessDeniedError.code.lower()
 
         run.log_summary()
         return run.result

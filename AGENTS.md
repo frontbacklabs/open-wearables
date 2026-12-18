@@ -517,3 +517,10 @@ fork divergence.
     fresh SDK sign-ins. Successful retries emit neither event.
     Keep credentials out of both. Candidate for upstreaming.
 37. **Sample-day reads (Backend Engineer, FRO-7657).** Keep `day_rows_or_samples` and `_SAMPLE_DAYS` in `backend/app/repositories/series_aggregate_repository.py` bounded to missing local-day runs per source and series. Rescanning rolled-up heart rate can exceed the 15 s statement timeout. Candidate for upstreaming.
+38. **Failed pulls and Withings access (FRO-8056).** In `sync_vendor_data_task.py`,
+    keep `sync_vendor_data`'s final-status check before advancing any live cursor,
+    including linked profiles. Otherwise repeated failures age missing data out of
+    the lookback. Preserve `WithingsAccessDeniedError` for 277 in Withings
+    `handlers/rpc_client.py` and the run-scoped `denied_access_var` check in
+    `data_247.py` so an app-wide denial fails remaining types without repeated
+    calls or revoking valid grants. Candidate for upstreaming.

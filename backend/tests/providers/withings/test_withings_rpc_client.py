@@ -64,6 +64,12 @@ def test_nonzero_status_is_an_error_even_on_http_200(mocker: MockerFixture) -> N
     assert exc_info.value.status_code == 502
 
 
+def test_access_denial_is_a_non_transient_request_rejection() -> None:
+    error = rpc_client.withings_api_error(277, "getmeas")
+    assert isinstance(error, rpc_client.WithingsAccessDeniedError)
+    assert error.request_rejected
+
+
 def test_authentication_status_is_a_rejected_token(mocker: MockerFixture) -> None:
     mock_req = mocker.patch(
         "app.services.providers.withings.handlers.rpc_client.make_authenticated_request", autospec=True

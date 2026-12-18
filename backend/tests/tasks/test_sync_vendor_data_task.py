@@ -4,12 +4,14 @@ Tests for sync_vendor_data Celery task.
 Tests synchronization of workout data from external providers (Garmin, Polar, Suunto).
 """
 
-from datetime import datetime, timezone  # fork: api-key-connect (upstream #1780)
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, create_autospec, patch
 
+import pytest
 from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.integrations.celery.tasks.sync_vendor_data_task import sync_vendor_data
 from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.auth import ConnectionStatus
@@ -410,7 +412,9 @@ class TestSyncVendorDataCursorOnFailure:
 
     _BEFORE = datetime(2026, 8, 1, 12, 0, tzinfo=timezone.utc)
 
-    def _run(self, mocker: MockerFixture, db: Session, error: Exception) -> datetime:
+    def _run_partial(
+        self, mocker: MockerFixture, db: Session, error: Exception, *, historical: bool = False
+    ) -> datetime:
         mock_get_provider = mocker.patch("app.services.providers.factory.ProviderFactory.get_provider", autospec=True)
         mock_session_local = mocker.patch(
             "app.integrations.celery.tasks.sync_vendor_data_task.SessionLocal", autospec=True
@@ -430,21 +434,53 @@ class TestSyncVendorDataCursorOnFailure:
         mock_strategy = create_autospec(BaseProviderStrategy, instance=True)
         mock_strategy.capabilities = ProviderCapabilities(rest_pull=True)
         mock_strategy.workouts = mock_workouts
-        mock_strategy.data_247 = None
+        mock_strategy.data_247 = create_autospec(Base247DataTemplate, instance=True)
+        result = Sync247Result(provider="garmin")
+        result.record("sleep", 1)
+        mock_strategy.data_247.load_and_save_all.return_value = result
         mock_get_provider.return_value = mock_strategy
 
-        sync_vendor_data(str(user.id))
+        sync_vendor_data(str(user.id), is_historical=historical)
         db.refresh(connection)
         last = connection.last_synced_at
         return last if last.tzinfo else last.replace(tzinfo=timezone.utc)
 
     def test_incomplete_sync_keeps_the_cursor(self, mocker: MockerFixture, db: Session) -> None:
-        last = self._run(mocker, db, IncompleteSyncError("page 2 failed"))
+        last = self._run_partial(mocker, db, IncompleteSyncError("page 2 failed"))
         assert last == self._BEFORE
 
-    def test_other_errors_still_advance_the_cursor(self, mocker: MockerFixture, db: Session) -> None:
-        last = self._run(mocker, db, RuntimeError("boom"))
+    def test_partial_success_advances_the_cursor(self, mocker: MockerFixture, db: Session) -> None:
+        last = self._run_partial(mocker, db, RuntimeError("boom"))
         assert last > self._BEFORE
+
+    def test_historical_partial_success_keeps_the_cursor(self, mocker: MockerFixture, db: Session) -> None:
+        assert self._run_partial(mocker, db, RuntimeError("boom"), historical=True) == self._BEFORE
+
+    @pytest.mark.parametrize("linked", [False, True])
+    def test_all_failed_reuses_the_old_window(self, mocker: MockerFixture, db: Session, linked: bool) -> None:
+        module = "app.integrations.celery.tasks.sync_vendor_data_task"
+        mocker.patch(f"{module}.SessionLocal").return_value.__enter__.return_value = db
+        logger = mocker.patch(f"{module}.logger")
+        lookback = timedelta(days=2)
+        mocker.patch.object(settings, "pull_sync_lookback", lookback)
+        connection = UserConnectionFactory(
+            provider="garmin", last_synced_at=self._BEFORE, status=ConnectionStatus.ACTIVE
+        )
+        strategy = mocker.patch("app.services.providers.factory.ProviderFactory.get_provider").return_value
+        strategy.capabilities = ProviderCapabilities(rest_pull=True)
+        strategy.workouts.load_data.side_effect = RuntimeError("unavailable")
+        failed = Sync247Result(provider="garmin")
+        failed.fail("sleep", RuntimeError("unavailable"))
+        failed.fail("activity", RuntimeError("unavailable"))
+        strategy.data_247.load_and_save_all.return_value = failed
+
+        for _ in range(2):
+            result = sync_vendor_data(str(connection.user_id), _skip_linked_fan_out=linked)
+            assert result["providers_synced"]["garmin"]["success"] is False
+            db.refresh(connection)
+            assert connection.last_synced_at.replace(tzinfo=timezone.utc) == self._BEFORE
+            assert strategy.data_247.load_and_save_all.call_args.kwargs["start_time"] == self._BEFORE - lookback
+        assert all(call.args[0] != "Successfully synced provider" for call in logger.info.call_args_list)
 
 
 # end fork: api-key-connect (upstream #1780)

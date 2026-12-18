@@ -246,6 +246,42 @@ def test_an_expiring_linked_grant_is_refreshed_once_and_shared(db: Session, resp
     assert (a.refresh_token, b.refresh_token) == ("new-rt", "new-rt")
 
 
+@pytest.mark.parametrize("denied_on_workouts", [True, False])
+def test_access_denied_stops_only_the_current_pull(
+    db: Session, respx_mock: respx.MockRouter, mocker: MockerFixture, denied_on_workouts: bool
+) -> None:
+    module = "app.integrations.celery.tasks.sync_vendor_data_task"
+    mocker.patch(f"{module}.SessionLocal").return_value.__enter__.return_value = db
+    record = mocker.patch(f"{module}.try_record_data_types")
+    connection = _linked(token_expires_at=_ago(minutes=1), last_synced_at=_ago(hours=1))
+    token = respx_mock.post(TOKEN_URL).respond(200, json=_token_body("new-at", "new-rt"))
+    if not denied_on_workouts:
+        respx_mock.post("https://wbsapi.withings.net/v2/measure").respond(
+            200, json={"status": 0, "body": {"series": []}}
+        )
+    denied = respx_mock.post().respond(200, json={"status": 277, "error": "Access denied"})
+
+    for attempt in (1, 2):
+        result = sync_vendor_data(str(connection.user_id), providers=["withings"])
+        assert token.call_count == 1
+        assert denied.call_count == attempt
+        assert len(respx_mock.calls) == 1 + attempt * (1 if denied_on_workouts else 2)
+        db.refresh(connection)
+        assert connection.status == ConnectionStatus.ACTIVE
+        params = result["providers_synced"]["withings"]["params"]
+        if denied_on_workouts:
+            assert params["workouts"] == {"success": False, "error_code": "withings_access_denied"}
+        tasks = params["data_247"]["tasks"]
+        assert set(tasks) == {"measures", "activity", "sleep", "intraday_activity"}
+        assert {(task["status"], task["error_code"]) for task in tasks.values()} == {
+            ("failed", "withings_access_denied")
+        }
+        outcomes = record.call_args.args[1]
+        assert {o.data_type for o in outcomes if o.error_code == "withings_access_denied"} == (
+            set(tasks) | {"workouts"} if denied_on_workouts else set(tasks)
+        )
+
+
 def test_a_spent_grant_without_a_linked_profile_revokes_once_per_sync_run(
     db: Session, respx_mock: respx.MockRouter, mocker: MockerFixture
 ) -> None:

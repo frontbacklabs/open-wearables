@@ -20,6 +20,9 @@ sync_run_var: ContextVar[SyncRunContext | None] = ContextVar("sync_run", default
 # Token refreshes that failed in the current sync run, by (provider, user_id); None outside of one.
 failed_refreshes_var: ContextVar[dict[tuple[str, str], Exception] | None] = ContextVar("failed_refreshes", default=None)
 
+# Access denials can apply across data types even when the OAuth grant is valid.
+denied_access_var: ContextVar[set[tuple[str, str]] | None] = ContextVar("denied_access", default=None)
+
 
 def current_sync_payload() -> dict[str, str] | None:
     """The run being ingested, as data events carry it; None outside of one."""
@@ -32,12 +35,14 @@ def sync_run_context(run: SyncRunContext) -> Generator[SyncRunContext]:
     """Mark everything ingested in this block as belonging to one sync run.
 
     Resets on exit, so a worker reusing the thread for the next task does not inherit it.
-    Also scopes ``failed_refreshes_var`` to the run.
+    Also scopes token refresh failures and access denials to the run.
     """
     token = sync_run_var.set(run)
     failures_token = failed_refreshes_var.set({})
+    denied_token = denied_access_var.set(set())
     try:
         yield run
     finally:
+        denied_access_var.reset(denied_token)
         failed_refreshes_var.reset(failures_token)
         sync_run_var.reset(token)

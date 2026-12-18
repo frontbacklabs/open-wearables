@@ -43,6 +43,21 @@ def _workouts() -> WithingsWorkouts:
 # ---------------------------- measures ----------------------------
 
 
+def test_direct_247_sync_stops_after_access_denial(mocker: MockerFixture) -> None:
+    handler = _data_247()
+    mocker.patch.object(handler, "_active_connection_id", return_value=None)
+    fetch = mocker.patch(
+        "app.services.providers.withings.data_247.paginate", side_effect=withings_api_error(277, "getmeas")
+    )
+
+    result = handler.load_and_save_all(MagicMock(spec=Session), str(uuid4()))
+
+    fetch.assert_called_once()
+    assert result.failures == dict.fromkeys(
+        ["measures", "activity", "sleep", "intraday_activity"], "withings_access_denied"
+    )
+
+
 def test_measure_group_scales_values_and_maps_known_types() -> None:
     groups = [
         {
