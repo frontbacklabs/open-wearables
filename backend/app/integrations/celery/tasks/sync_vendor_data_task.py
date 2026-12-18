@@ -449,7 +449,10 @@ def sync_vendor_data(
                                 )
                             )
 
-                    if not is_historical and not hold_cursor:  # fork: api-key-connect (upstream #1780)
+                    # 24/7 handlers can return failures for every task without raising.
+                    final_status = run_status_from(data_type_outcomes)
+                    provider_result.success = final_status != SyncStatus.FAILED
+                    if not is_historical and not hold_cursor and provider_result.success:
                         user_connection_repo.update_last_synced_at(db, connection)
 
                     if shared_token and connection.provider_user_id:
@@ -484,21 +487,17 @@ def sync_vendor_data(
                             )
 
                     result.providers_synced[provider_name] = provider_result
-                    logger.info(
-                        "Successfully synced provider",
-                        provider=provider_name,
-                        task="sync_vendor_data",
-                        user_id=user_id,
-                        effective_start=effective_start,
-                        lookback=format_duration(settings.pull_sync_lookback) if settings.pull_sync_lookback else None,
-                    )
-
-                    final_status = run_status_from(data_type_outcomes)
                     # Before the run's terminal event: a consumer acting on it reads the per-type
                     # outcomes from the history. The run itself was stored when it started.
                     try_record_data_types(run_id, data_type_outcomes, scope=sync_scope)
 
                     if final_status == SyncStatus.FAILED:
+                        logger.warning(
+                            "All provider sync sub-tasks failed",
+                            provider=provider_name,
+                            task="sync_vendor_data",
+                            user_id=user_id,
+                        )
                         _emit_sync_status(
                             emit_sync_failed,
                             user_id,
@@ -512,6 +511,16 @@ def sync_vendor_data(
                             metadata={"is_historical": is_historical, "params": provider_result.params},
                         )
                     else:
+                        logger.info(
+                            "Successfully synced provider",
+                            provider=provider_name,
+                            task="sync_vendor_data",
+                            user_id=user_id,
+                            effective_start=effective_start,
+                            lookback=format_duration(settings.pull_sync_lookback)
+                            if settings.pull_sync_lookback
+                            else None,
+                        )
                         # inserted/updated are run-level totals across all timeseries
                         # types: a single sync (historical included) can have both —
                         # e.g. new days inserted while overlapping days are refreshed.

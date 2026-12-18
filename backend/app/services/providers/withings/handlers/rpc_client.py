@@ -18,6 +18,7 @@ from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.providers.withings import WithingsMeasure
 from app.services.providers.api_client import MAX_RETRIES, RETRY_BASE_DELAY, make_authenticated_request
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
+from app.utils.context import denied_access_var
 from app.utils.exceptions import ProviderAuthRejectedError, ProviderError, ProviderRateLimitError
 from app.utils.structured_logging import get_logger
 
@@ -32,6 +33,15 @@ _AUTHENTICATION_STATUSES = {100, 101, 102, 200, 401}
 
 # Upper bound on pages followed, to contain a pathological never-ending more=1 chain.
 _MAX_PAGES = 200
+
+
+class WithingsAccessDeniedError(ProviderError):
+    """Status 277 can be app-wide and says nothing about the validity of the grant."""
+
+    code = "WITHINGS_ACCESS_DENIED"
+
+    def __init__(self) -> None:
+        super().__init__("withings", "Withings denied access to the endpoint (status=277)", request_rejected=True)
 
 
 class WithingsAPIError(ProviderError):
@@ -52,11 +62,11 @@ class WithingsPaginationError(ProviderError):
         super().__init__("withings", f"Incomplete Withings pagination for action={action}: {reason}")
 
 
-def withings_api_error(
-    withings_status: int | None, action: str
-) -> WithingsAPIError | ProviderRateLimitError | ProviderAuthRejectedError:
+def withings_api_error(withings_status: int | None, action: str) -> ProviderError:
     """The error for a failed envelope: Withings reports a throttle and a rejected token in
     ``status`` on HTTP 200, so they map here rather than in ``api_client``."""
+    if withings_status == 277:
+        return WithingsAccessDeniedError()
     if withings_status == _RATE_LIMIT_STATUS:
         return ProviderRateLimitError(
             "withings", f"Withings API rate limit (status={withings_status}) for action={action}"
@@ -126,7 +136,11 @@ def withings_request(
         withings_status=status,
         user_id=str(user_id),
     )
-    raise withings_api_error(status if isinstance(status, int) else None, action)
+    error = withings_api_error(status if isinstance(status, int) else None, action)
+    denied = denied_access_var.get()
+    if isinstance(error, WithingsAccessDeniedError) and denied is not None:
+        denied.add(("withings", user_id))
+    raise error
 
 
 @dataclass(frozen=True)

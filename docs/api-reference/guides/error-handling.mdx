@@ -126,6 +126,7 @@ An error that needs no code of its own has the name of its HTTP status: `BAD_REQ
 | `PROVIDER_NOT_CONNECTED` | 404 | The user has not connected this provider |
 | `REAUTH_REQUIRED` | 409 | The user's grant is dead and the connection revoked; they must reconnect |
 | `PROVIDER_ERROR` | 502 | The provider's API failed or did not respond |
+| `WITHINGS_ACCESS_DENIED` | 502 | Withings rejected the signature or app's endpoint access (277). Check app permissions with Withings. The connection stays active. |
 | `PROVIDER_AUTH_REJECTED` | 502 | The provider rejected the user's token for this request, often data the user did not consent to; the connection stays active |
 | `PROVIDER_RATE_LIMITED` | 503 | The provider kept rate-limiting the request after retries |
 | `CONFIGURATION_ERROR` | 503 | The deployment is missing a setting the request needs (storage, credentials) |

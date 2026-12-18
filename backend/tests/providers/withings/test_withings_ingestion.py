@@ -43,6 +43,21 @@ def _workouts() -> WithingsWorkouts:
 # ---------------------------- measures ----------------------------
 
 
+def test_direct_247_sync_stops_after_access_denial(mocker: MockerFixture) -> None:
+    handler = _data_247()
+    mocker.patch.object(handler, "_active_connection_id", return_value=None)
+    fetch = mocker.patch(
+        "app.services.providers.withings.handlers.rpc_client.make_authenticated_request", return_value={"status": 277}
+    )
+
+    result = handler.load_and_save_all(MagicMock(spec=Session), str(uuid4()))
+
+    fetch.assert_called_once()
+    assert result.failures == dict.fromkeys(
+        ["measures", "activity", "sleep", "intraday_activity"], "withings_access_denied"
+    )
+
+
 def test_measure_group_scales_values_and_maps_known_types() -> None:
     groups = [
         {
@@ -429,6 +444,31 @@ _WINDOW = (datetime(2020, 7, 7, tzinfo=timezone.utc), datetime(2020, 7, 8, tzinf
 def _save_one_night(mock_paginate: MagicMock) -> None:
     mock_paginate.return_value = PaginatedResult(rows=[SLEEP_ROW], envelope={})
     _data_247().save_sleep(MagicMock(spec=Session), str(uuid4()), *_WINDOW)
+
+
+def test_sleep_detail_denial_keeps_summary_and_stops_intraday(mocker: MockerFixture) -> None:
+    handler = _data_247()
+    mocker.patch.object(handler, "_active_connection_id", return_value=None)
+    mocker.patch.object(handler, "save_measures", return_value=0)
+    mocker.patch.object(handler, "_fetch_activity_rows", return_value=[])
+    intraday = mocker.patch.object(handler, "save_intraday_activity")
+    module = "app.services.providers.withings.data_247"
+    mocker.patch(f"{module}.timeseries_service", autospec=True)
+    event = mocker.patch(f"{module}.event_record_service", autospec=True)
+    event.create_or_merge_sleep.return_value.id = uuid4()
+    request = mocker.patch(
+        "app.services.providers.withings.handlers.rpc_client.make_authenticated_request",
+        side_effect=[{"status": 0, "body": {"series": [SLEEP_ROW]}}, {"status": 277}],
+    )
+
+    result = handler.load_and_save_all(MagicMock(spec=Session), str(uuid4()), *_WINDOW)
+
+    event.create_or_merge_sleep.assert_called_once()
+    assert request.call_count == 2
+    assert result.outcomes["sleep"].rows_written == 1
+    assert result.outcomes["sleep"].status == "partial"
+    assert result.failures == {"sleep": "withings_access_denied", "intraday_activity": "withings_access_denied"}
+    intraday.assert_not_called()
 
 
 def test_sleep_row_stores_the_hypnogram(mocker: MockerFixture) -> None:
