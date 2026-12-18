@@ -32,7 +32,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
-from sqlalchemy.orm import Query, defer  # fork-provider: coros, eight_sleep, orion_sleep, throne
+from sqlalchemy.orm import Query
 from sqlalchemy.schema import CreateTable
 
 from app.database import DbSession
@@ -62,7 +62,6 @@ from app.repositories.repositories import (
     utc_bucket_start,
 )
 from app.repositories.sample_owners import (  # fork-provider: coros, eight_sleep, orion_sleep, throne
-    HAS_LEGACY_ID,
     OWNER_PROVIDERS,
     write_staged_owners,
 )
@@ -250,13 +249,12 @@ class WorkoutWindow(NamedTuple):
 
 
 class StoredWindow(NamedTuple):
-    """A writer app's samples of one type in [start, end), less the one with external_id."""
+    """A writer app's samples of one type in [start, end), less the ones spanning exactly that window."""
 
     source_app_id: str | None
     series_type_definition_id: int
     start: datetime
     end: datetime
-    external_id: str | None
 
 
 class Coverage(NamedTuple):
@@ -270,13 +268,14 @@ class Coverage(NamedTuple):
 
 # LATERAL so each window is one range of the (source, type, time) index; a plain join filters type and time after it.
 # Matched by writer app: a series can be filed under another device model. A sample with a window counts when it
-# ends inside the series window, give or take the second the series' whole-second window can lose.
+# ends inside the series window, give or take the second the series' whole-second window can lose. A row spanning
+# exactly the window is the series itself (or its copy under another model): it doesn't cover itself.
 _STORED_IN_WINDOWS = text("""
     SELECT stored.covered, stored.instants, stored.total, stored.largest
     FROM unnest(
         CAST(:app_ids AS text[]), CAST(:type_ids AS integer[]), CAST(:starts AS timestamptz[]),
-        CAST(:ends AS timestamptz[]), CAST(:external_ids AS text[])
-    ) WITH ORDINALITY AS w(source_app_id, type_id, start_at, end_at, external_id, pos)
+        CAST(:ends AS timestamptz[])
+    ) WITH ORDINALITY AS w(source_app_id, type_id, start_at, end_at, pos)
     CROSS JOIN LATERAL (
         SELECT count(*) AS covered, count(*) FILTER (WHERE s.window_seconds IS NULL) AS instants,
             coalesce(sum(s.value), 0) AS total, coalesce(max(s.value), 0) AS largest
@@ -288,7 +287,8 @@ _STORED_IN_WINDOWS = text("""
                 s.window_seconds IS NULL
                 OR s.recorded_at + make_interval(secs => s.window_seconds) <= w.end_at + interval '1 second'
             )
-            AND (w.external_id IS NULL OR s.external_id IS DISTINCT FROM w.external_id)
+            AND (s.recorded_at = w.start_at AND s.recorded_at + make_interval(secs => s.window_seconds) = w.end_at)
+                IS NOT TRUE
     ) stored
     ORDER BY w.pos
 """)
@@ -302,13 +302,11 @@ class WindowedSample(NamedTuple):
     zone_offset: str | None
     value: Decimal
     window_seconds: int
-    external_id: str
 
 
 # The source's windowed rows inside the user's Apple workouts, each span once (a workout is often stored twice).
 # OFFSET 0 bounds each lookup by its span; flattened, the planner scans the source. 1-minute margin: a series may
-# start just before its workout. The repair leaves the row out of its own lookup by external id, which every SDK
-# series has.
+# start just before its workout.
 _WINDOWED_IN_WORKOUTS = text("""
     SELECT series.*
     FROM (
@@ -319,15 +317,13 @@ _WINDOWED_IN_WORKOUTS = text("""
           AND er.category = :category AND er.start_datetime < :before
     ) w
     CROSS JOIN LATERAL (
-        SELECT s.series_type_definition_id, s.recorded_at, s.zone_offset, s.value, s.window_seconds,
-            s.external_id
+        SELECT s.series_type_definition_id, s.recorded_at, s.zone_offset, s.value, s.window_seconds
         FROM series_sample s
         WHERE s.data_source_id = :source_id
           AND s.series_type_definition_id = ANY(:types)
           AND s.recorded_at >= w.start_datetime - interval '1 minute'
           AND s.recorded_at < LEAST(w.end_datetime, :before)
           AND s.window_seconds IS NOT NULL
-          AND s.external_id IS NOT NULL
         OFFSET 0
     ) series
 """)
@@ -354,7 +350,7 @@ _DELETE_EMPTIED_DAYS = text("""
       )
 """)
 _RESTORE_REPLACED = text("""
-    UPDATE series_sample s SET value = k.value, window_seconds = NULL, external_id = NULL
+    UPDATE series_sample s SET value = k.value, window_seconds = NULL
     FROM unnest(CAST(:type_ids AS int[]), CAST(:times AS timestamptz[]), CAST(:values AS numeric[]))
         AS k(type_id, recorded_at, value)
     WHERE s.data_source_id = :source_id AND s.series_type_definition_id = k.type_id AND s.recorded_at = k.recorded_at
@@ -408,7 +404,15 @@ class DataPointSeriesRepository(
         data_source = self.data_source_repo.ensure_for_creator(db_session, creator)
 
         creation_data = creator.model_dump(
-            exclude={*DATA_SOURCE_FIELDS, "series_type", "data_source_id", "period", "session", "is_daily_total"}
+            exclude={
+                *DATA_SOURCE_FIELDS,
+                "series_type",
+                "data_source_id",
+                "period",
+                "session",
+                "is_daily_total",
+                "count",
+            }
         )
 
         # Set the proper values
@@ -416,12 +420,6 @@ class DataPointSeriesRepository(
         creation_data["series_type_definition_id"] = get_series_type_id(creator.series_type)
         creation_data["value"] = round(creator.value, SERIES_VALUE_SCALE)
 
-        # Mirror the fork owner for old images until #2190.  # fork-provider: coros, eight_sleep, orion_sleep, throne
-        owner = creator.owner_id if creator.owner_id is not None else getattr(creator, "external_id", None)
-        if HAS_LEGACY_ID:
-            creation_data["external_id"] = owner
-        else:
-            creation_data.pop("external_id", None)
         creation = self.model(**creation_data)
         if creator.period is not None or creator.session is not None:
             # A day or session value lives in the aggregate tables only.
@@ -431,7 +429,7 @@ class DataPointSeriesRepository(
         db_session.add(creation)
         mark_dirty_days(db_session, [(data_source.id, local_date(creator.recorded_at, creator.zone_offset))])
         fork = data_source.provider in OWNER_PROVIDERS  # fork-provider: coros, eight_sleep, orion_sleep, throne
-        return self.try_commit(db_session, creation, owner if fork else None, fork=fork)
+        return self.try_commit(db_session, creation, creator.owner_id if fork else None)
 
     def bulk_create(self, db_session: DbSession, creators: list[TimeSeriesSampleCreate]) -> WriteCounts:
         """Bulk create data point samples.
@@ -460,14 +458,13 @@ class DataPointSeriesRepository(
         sample_rows, _ = self._staging_rows(
             [c for c in creators if c.period is None and c.session is None], identity_to_source_id
         )
-        # Mirror fork conflicts without reading the old ID.  # fork-provider: coros, eight_sleep, orion_sleep, throne
-        owned = [source for source, (_, provider) in owners.items() if provider in OWNER_PROVIDERS]
         counts = (
-            self._insert_data_points(db_session, sample_rows, _spans_by_source_and_type(sample_rows), owned)
+            self._insert_data_points(db_session, sample_rows, _spans_by_source_and_type(sample_rows))
             if sample_rows
             else WriteCounts(0, 0)
         )
         if sample_rows:  # fork-provider: coros, eight_sleep, orion_sleep, throne
+            owned = [source for source, (_, provider) in owners.items() if provider in OWNER_PROVIDERS]
             write_staged_owners(db_session, owned)
         self._mirror_aggregates(db_session, creators, identity_to_source_id)
         mark_dirty_days(
@@ -493,8 +490,8 @@ class DataPointSeriesRepository(
         return counts
 
     def stored_in_windows(self, db_session: DbSession, user_id: str, windows: Sequence[StoredWindow]) -> list[Coverage]:
-        """Each window's Coverage among the user's samples, in order. A sample with the window's external_id is left
-        out: a re-sent sample doesn't cover itself."""
+        """Each window's Coverage among the user's samples, in order. A sample spanning exactly the window is left out:
+        a series doesn't cover itself."""
         if not windows:
             return []
         # The planner prices a big batch high and JIT-compiles it, which costs more than running it.
@@ -507,7 +504,6 @@ class DataPointSeriesRepository(
                 "type_ids": [window.series_type_definition_id for window in windows],
                 "starts": [window.start for window in windows],
                 "ends": [window.end for window in windows],
-                "external_ids": [window.external_id for window in windows],
             },
         ).all()
         return [Coverage(row.covered, row.instants, row.total, row.largest) for row in rows]
@@ -515,7 +511,7 @@ class DataPointSeriesRepository(
     def windowed_in_apple_workouts(
         self, db_session: DbSession, source_id: UUID, user_id: str, type_ids: Collection[int], before: datetime
     ) -> list[WindowedSample]:
-        """The source's samples of these types with a window and an external id, inside the user's Apple workouts
+        """The source's samples of these types with a window, inside the user's Apple workouts
         that started before ``before``; each once."""
         rows = db_session.execute(
             _WINDOWED_IN_WORKOUTS,
@@ -534,7 +530,7 @@ class DataPointSeriesRepository(
     def restore_replaced(
         self, db_session: DbSession, source_id: UUID, replaced: Collection[tuple[int, datetime, Decimal]]
     ) -> None:
-        """Turn each (type, time) row of the source back into the sample it replaced, with no window or external id."""
+        """Turn each (type, time) row of the source back into the sample it replaced, with no window."""
         if replaced:
             type_ids, times, values = zip(*replaced, strict=True)
             db_session.execute(
@@ -683,10 +679,7 @@ class DataPointSeriesRepository(
                 owners[source_id] = (creator.user_id, self.data_source_repo.provider_of(creator).value)
             rows.append(
                 self._StagingRow(
-                    # Dual write.  # fork-provider: coros, eight_sleep, orion_sleep, throne
-                    owner_id=creator.owner_id
-                    if creator.owner_id is not None
-                    else getattr(creator, "external_id", None),
+                    owner_id=creator.owner_id,  # fork-provider: coros, eight_sleep, orion_sleep, throne
                     data_source_id=source_id,
                     recorded_at=creator.recorded_at,
                     zone_offset=creator.zone_offset,
@@ -708,7 +701,6 @@ class DataPointSeriesRepository(
         db_session: DbSession,
         rows: list["DataPointSeriesRepository._StagingRow"],
         spans: dict[tuple[UUID, int], "_StagedSpan"],
-        owned: list[UUID],  # fork-provider: coros, eight_sleep, orion_sleep, throne
     ) -> WriteCounts:
         """Batch insert data points via COPY into a staging table + one merge statement.
 
@@ -744,38 +736,20 @@ class DataPointSeriesRepository(
                 for row in rows:
                     copy.write_row(row)
 
-            # Stage only after #2190.  # fork-provider: coros, eight_sleep, orion_sleep, throne
+            # Only the link table stores owner_id.  # fork-provider: coros, eight_sleep, orion_sleep, throne
             columns = ", ".join(name for name in self._StagingRow._fields if name != "owner_id")
-            legacy_target = "external_id, " if HAS_LEGACY_ID else ""
-            legacy_source = "owner_id, " if HAS_LEGACY_ID else ""
-            legacy_update = "external_id = excluded.external_id," if HAS_LEGACY_ID else ""
-            legacy_changed = ""
-            params = None
-            if HAS_LEGACY_ID:
-                # Owner-only changes and clears must reach the mirror even when all measurements match.
-                # Keep the existing comparison for non-fork rows, including in mixed batches.
-                changed = "series_sample.external_id IS DISTINCT FROM excluded.external_id"
-                if owned and {source for source, _ in spans}.issubset(owned):
-                    legacy_changed = "OR TRUE"
-                elif owned:
-                    legacy_changed = f"OR CASE WHEN excluded.data_source_id = ANY(%s) THEN TRUE ELSE {changed} END"
-                    params = (owned,)
-                else:
-                    legacy_changed = f"OR {changed}"
             cursor.execute(
                 f"""
                     WITH merged AS (
-                        INSERT INTO series_sample ({legacy_target}{columns})
-                        SELECT {legacy_source}{columns} FROM series_sample_staging
+                        INSERT INTO series_sample ({columns})
+                        SELECT {columns} FROM series_sample_staging
                         ORDER BY data_source_id, series_type_definition_id, recorded_at
                         ON CONFLICT (data_source_id, series_type_definition_id, recorded_at)
                         DO UPDATE SET
-                            {legacy_update}
                             value = excluded.value,
                             zone_offset = excluded.zone_offset,
                             window_seconds = excluded.window_seconds
                         WHERE series_sample.value IS DISTINCT FROM excluded.value
-                           {legacy_changed}
                            OR series_sample.zone_offset IS DISTINCT FROM excluded.zone_offset
                            OR series_sample.window_seconds IS DISTINCT FROM excluded.window_seconds
                         RETURNING (xmax = 0) AS was_insert, series_type_definition_id
@@ -783,8 +757,7 @@ class DataPointSeriesRepository(
                     SELECT series_type_definition_id, count(*) FILTER (WHERE was_insert) AS inserted
                     FROM merged
                     GROUP BY series_type_definition_id
-                """,
-                params,
+                """
             )
             inserted_by_type_id = dict(cursor.fetchall())
 
@@ -806,9 +779,7 @@ class DataPointSeriesRepository(
         inserted = sum(inserted_by_type_id.values())
         return WriteCounts(inserted, len(rows) - inserted, by_type)
 
-    def try_commit(
-        self, db_session: DbSession, creation: SeriesSample, owner: str | None = None, *, fork: bool = False
-    ) -> SeriesSample:
+    def try_commit(self, db_session: DbSession, creation: SeriesSample, owner: str | None = None) -> SeriesSample:
         try:
             if owner is not None:  # fork-provider: coros, eight_sleep, orion_sleep, throne
                 db_session.flush()
@@ -821,20 +792,15 @@ class DataPointSeriesRepository(
                     )
                 )
             db_session.commit()
-            # Avoid implicit mirror reads.  # fork-provider: coros, eight_sleep, orion_sleep, throne
-            fields = [c.key for c in self.model.__table__.c if c.key != "external_id"] if fork else None
-            db_session.refresh(creation, attribute_names=fields)
+            db_session.refresh(creation)
             return creation
         except SQLAIntegrityError as e:
             if isinstance(e.orig, UniqueViolation):
                 db_session.rollback()
 
                 # Query for existing record using the unique constraint fields
-                # fork-provider: coros, eight_sleep, orion_sleep, throne
-                options = [defer(self.model.external_id)] if fork and HAS_LEGACY_ID else []
                 existing = (
                     db_session.query(self.model)
-                    .options(*options)
                     .filter(
                         self.model.data_source_id == creation.data_source_id,
                         self.model.series_type_definition_id == creation.series_type_definition_id,

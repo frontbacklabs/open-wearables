@@ -82,7 +82,8 @@ class TimeSeriesSampleBase(BaseModel):
 class TimeSeriesSampleCreate(TimeSeriesSampleBase):
     # Internal session attribution.  # fork-provider: coros, eight_sleep, orion_sleep, throne
     owner_id: str | None = Field(None, exclude=True)
-    external_id: str | None = None
+    # HealthKit's count of a series sample; read at ingest, not stored.
+    count: int | None = None
     provider: str | None = None
     user_connection_id: UUID | None = None
     software_version: str | None = None

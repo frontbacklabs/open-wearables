@@ -176,7 +176,6 @@ class Withings247Data(Base247DataTemplate):
             action="measure_timezone_invalid",
             user_id=str(user_id),
         )
-        external_id = str(group.grpid) if group.grpid is not None else None
         samples: list[TimeSeriesSampleCreate] = []
         for measure in group.measures:
             series_type = MEASURE_TYPE_MAP.get(measure.type)
@@ -192,7 +191,6 @@ class Withings247Data(Base247DataTemplate):
                     source=self.provider_name,
                     provider=self.provider_name,
                     user_connection_id=user_connection_id,
-                    external_id=external_id,
                     recorded_at=ts,
                     zone_offset=zone_offset,
                     value=value,
@@ -283,7 +281,6 @@ class Withings247Data(Base247DataTemplate):
                         source=self.provider_name,
                         provider=self.provider_name,
                         user_connection_id=user_connection_id,
-                        external_id=f"activity:{activity.date}:{series_type.value}",
                         recorded_at=ts,
                         zone_offset=zone_offset,
                         value=Decimal(str(value)),
@@ -301,7 +298,6 @@ class Withings247Data(Base247DataTemplate):
                             source=self.provider_name,
                             provider=self.provider_name,
                             user_connection_id=user_connection_id,
-                            external_id=f"activity:{activity.date}:{SeriesType.basal_energy.value}",
                             recorded_at=ts,
                             zone_offset=zone_offset,
                             value=passive_calories,
@@ -417,7 +413,6 @@ class Withings247Data(Base247DataTemplate):
                         source=self.provider_name,
                         provider=self.provider_name,
                         user_connection_id=user_connection_id,
-                        external_id=f"intraday:{epoch}:{series_type.value}",
                         recorded_at=recorded_at,
                         zone_offset=zone_offset,
                         value=Decimal(str(value)),

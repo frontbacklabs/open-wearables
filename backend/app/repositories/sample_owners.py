@@ -10,7 +10,6 @@ from app.schemas.enums import ProviderName
 
 OWNER_PROVIDERS = {"eight_sleep", "orion_sleep", "coros", "throne"}
 _DELETE_BATCH_SIZE = 250_000
-HAS_LEGACY_ID = "external_id" in SeriesSample.__table__.c
 # Lock samples in bulk merge order, then their links. PostgreSQL rechecks only
 # locked rows after waiting, so an unlocked join can return the previous owner.
 SAMPLE_ORDER = (SeriesSample.data_source_id, SeriesSample.series_type_definition_id, SeriesSample.recorded_at)
