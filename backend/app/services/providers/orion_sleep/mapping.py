@@ -57,9 +57,12 @@ def map_day(raw: dict[str, Any]) -> Night:
                 if at >= end:
                     break
                 if series == SeriesType.sleeping_breathing_disturbances:
-                    # OW counts events. Never interpret the day-level seconds as a count.
+                    # Count runs only. The day-level value is a duration in seconds.
                     if value in (True, False):
-                        session.samples.append((at, series, int(value and not previous)))
+                        if session.breathing_disturbance_onsets is None:
+                            session.breathing_disturbance_onsets = 0
+                        if value and not previous:
+                            session.breathing_disturbance_onsets += 1
                         previous = bool(value)
                 elif isinstance(value, (int, float)):
                     session.samples.append((at, series, value))

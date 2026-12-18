@@ -268,6 +268,15 @@ fork divergence.
     rounding are the per-night RHR contract Ren's wearable ingest reads as a
     fallback. Upstream has no sleep-summary field for it today; keep it through
     merges and upstream the shape rather than dropping it in a sync.
+35. **Sleep summary breathing disturbances.** (Backend Engineer, FRO-7491; spec Ontology Designer P21)
+    On sync, keep the fork-only `SleepSummary.avg_breathing_disturbances`, its
+    `_SLEEP_PHYSIOLOGY` entry in `event_record_repository.py`, and Orion's
+    per-session rate in `orion_sleep/mapping.py` and `mcp_common/sleep.py` over
+    upstream. Ren needs events per asleep hour on the wake day, weighted by main
+    sleep length excluding naps. Epoch flags split nights across dates and mix
+    counts with Apple rates. Apple's per-night sample placement is unverified and
+    if its `startDate` precedes the OW sleep start, matching for this series must
+    move to midpoint/overlap. Candidate for upstreaming.
 13. **Google Health webhook degenerate intervals.** `GoogleWebhookHandler._window`
     widens any window under one second (`end < start + 1s`) to ±1 min around the
     instant, and `physical_interval` in `google_health/helpers.py` lifts the

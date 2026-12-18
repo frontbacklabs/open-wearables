@@ -7,9 +7,9 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.models import EventRecordAggregate
+from app.models import EventRecordAggregate, SeriesSample
 from app.repositories import AggregateRepository
-from app.schemas.enums import ComputedBy, HealthScoreCategory, ProviderName, SeriesType
+from app.schemas.enums import ComputedBy, HealthScoreCategory, ProviderName, SeriesType, get_series_type_id
 from tests.factories import (
     ApiKeyFactory,
     DataPointSeriesFactory,
@@ -199,6 +199,45 @@ class TestSleepSummaryEndpoint:
         assert sleep_data["avg_heart_rate_bpm"] is not None
         assert 58 <= sleep_data["avg_heart_rate_bpm"] <= 59
 
+    @pytest.mark.parametrize(("split", "expected"), [(False, 2.0), (True, 2.75)])
+    def test_breathing_disturbances_on_wake_day(
+        self, client: TestClient, db: Session, split: bool, expected: float
+    ) -> None:
+        user = UserFactory()
+        mapping = DataSourceFactory(user=user, provider=ProviderName.APPLE)
+        start = datetime(2025, 12, 25, 22, tzinfo=timezone.utc)
+        sessions = [(start, 6, 2, False)]
+        if split:
+            sessions.extend([(start + timedelta(hours=7), 2, 5, False), (start + timedelta(hours=16), 1, 20, True)])
+        for at, hours, rate, nap in sessions:
+            record = EventRecordFactory(
+                mapping=mapping,
+                category="sleep",
+                start_datetime=at,
+                end_datetime=at + timedelta(hours=hours),
+                duration_seconds=hours * 3600,
+                zone_offset="+00:00",
+            )
+            SleepDetailsFactory(event_record=record, sleep_total_duration_minutes=hours * 60, is_nap=nap)
+            db.add(
+                SeriesSample(
+                    data_source_id=mapping.id,
+                    recorded_at=at + timedelta(minutes=15),
+                    series_type_definition_id=get_series_type_id(SeriesType.sleeping_breathing_disturbances),
+                    value=rate,
+                )
+            )
+        db.flush()
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/sleep",
+            headers=api_key_headers(ApiKeyFactory().plain_key),
+            params={"start_date": "2025-12-25T00:00:00Z", "end_date": "2025-12-27T00:00:00Z"},
+        )
+        assert response.status_code == 200
+        (summary,) = response.json()["data"]
+        assert summary["date"] == "2025-12-26"
+        assert summary["avg_breathing_disturbances"] == expected
+
     def test_get_sleep_summary_no_physiological_data(self, client: TestClient, db: Session) -> None:
         """Test sleep summary handles missing physiological data gracefully."""
         user = UserFactory()
@@ -233,6 +272,7 @@ class TestSleepSummaryEndpoint:
         assert sleep_data["avg_hrv_sdnn_ms"] is None
         assert sleep_data["avg_hrv_rmssd_ms"] is None
         assert sleep_data["avg_respiratory_rate"] is None
+        assert sleep_data["avg_breathing_disturbances"] is None
         assert sleep_data["avg_spo2_percent"] is None
 
     def test_get_sleep_summary_takes_another_devices_readings_where_the_sleeps_own_has_none(
