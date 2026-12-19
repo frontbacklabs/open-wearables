@@ -7,3 +7,11 @@ class ConnectionStatus(StrEnum):
     ACTIVE = "active"
     REVOKED = "revoked"
     EXPIRED = "expired"
+
+
+# begin fork: withings-plus-required
+class ConnectionSyncIssue(StrEnum):
+    WITHINGS_PLUS_REQUIRED = "withings_plus_required"
+
+
+# end fork: withings-plus-required

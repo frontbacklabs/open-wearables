@@ -88,6 +88,8 @@ Withings' own pages disagree on the free plan's starting cap: the [plans page](h
 <Warning>
 **Some of your users need a paid Withings+ membership.** On the free plan, anyone who created their Withings account after **October 12, 2026** needs an active [Withings+](https://www.withings.com/pages/withings-plus) membership to share data with your app, even if your app was already live. Older accounts are not affected.
 
+When Withings returns status 277 during a data pull, `GET /api/v1/users/{user_id}/connections` reports `"sync_issue": "withings_plus_required"` on the active Withings connection. The field returns to `null` after the user reconnects or a pull completes with at least one successful step and no access denial.
+
 - If the membership lapses, sharing pauses until it is active again.
 - Syncing Withings data through Apple Health or Health Connect does not avoid this: the same requirement applies there.
 - Enterprise and Advanced Biomarkers lift the requirement only for the use cases covered by your agreement. Withings lists Cellular Solutions, SDK and Research partners, so confirm that a Public API integration qualifies before you sign.

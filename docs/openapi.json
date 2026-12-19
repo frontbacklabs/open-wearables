@@ -22673,6 +22673,17 @@
           "status": {
             "$ref": "#/components/schemas/ConnectionStatus"
           },
+          "sync_issue": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sync Issue"
+          },
           "last_synced_at": {
             "anyOf": [
               {

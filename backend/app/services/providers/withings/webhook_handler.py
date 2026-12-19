@@ -22,6 +22,10 @@ from app.services.outgoing_webhooks.events import on_connection_revoked
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.providers.withings.data_247 import Withings247Data
 from app.services.providers.withings.handlers.applis import APPLI_DOMAIN, SUBSCRIBED_APPLIS, Domain
+from app.services.providers.withings.handlers.rpc_client import (
+    WithingsAccessDeniedError,  # fork: withings-plus-required
+)
+from app.services.providers.withings.sync_issue import standalone_pull  # fork: withings-plus-required
 from app.services.providers.withings.workouts import WithingsWorkouts
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.exceptions import WebhookVerificationError
@@ -177,12 +181,28 @@ class WithingsWebhookHandler(BaseWebhookHandler):
         saved = 0
         user_ids: list[str] = []
         per_user: list[tuple[str, int]] = []
+        # begin fork: withings-plus-required
+        denial: WithingsAccessDeniedError | None = None
+        # end fork: withings-plus-required
         for connection in connections:
             user_id = connection.user_id
-            items = self._fetch_domain(db, user_id, domain, start, end)
+            # begin fork: withings-plus-required
+            try:
+                with standalone_pull(db, user_id, self.connection_repo):
+                    items = self._fetch_domain(db, user_id, domain, start, end)
+            except WithingsAccessDeniedError as error:
+                # Each linked profile needs its own pull result before we fail the delivery.
+                denial = error
+                continue
+            # end fork: withings-plus-required
             saved += items
             user_ids.append(str(user_id))
             per_user.append((user_id, items))
+
+        # begin fork: withings-plus-required
+        if denial is not None:
+            raise denial
+        # end fork: withings-plus-required
 
         # Emit only after the complete fan-out succeeds. A retry must not leave
         # terminal events for users processed before a later top-level failure.
