@@ -55,8 +55,9 @@ from app.services.providers.withings.handlers.rpc_client import (
     withings_request,
 )
 from app.services.providers.withings.handlers.timezone import local_day_start, zone_offset_at
+from app.services.providers.withings.sync_issue import record_pull_result  # fork: withings-plus-required
 from app.services.timeseries_service import timeseries_service
-from app.utils.context import denied_access_var
+from app.utils.context import denied_access_var, successful_workouts_var  # fork: withings-plus-required
 from app.utils.structured_logging import get_logger, is_expected_error
 
 logger = get_logger(__name__)
@@ -861,6 +862,16 @@ class Withings247Data(Base247DataTemplate):
                 # usable data arrived. Keep those writes and report a partial result.
                 if key in denied and not run.result.outcomes[name].error_code:
                     run.result.fail(name, WithingsAccessDeniedError())
+
+        # begin fork: withings-plus-required
+        record_pull_result(
+            db,
+            user_id,
+            self.connection_repo,
+            denied=key in denied,
+            succeeded=bool(run.result.synced) or key in (successful_workouts_var.get() or set()),
+        )
+        # end fork: withings-plus-required
 
         run.log_summary()
         return run.result

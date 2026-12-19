@@ -20,7 +20,7 @@ from app.schemas.auth import ConnectionStatus
 from app.schemas.model_crud.credentials import OAuthState, OAuthTokenResponse
 from app.services.providers.api_client import get_valid_token, invalidate_cached_token
 from app.services.providers.oura.strategy import OuraStrategy
-from app.services.providers.withings.handlers.rpc_client import withings_request
+from app.services.providers.withings.handlers.rpc_client import WithingsAccessDeniedError, withings_request
 from app.services.providers.withings.oauth import WithingsOAuth
 from app.services.providers.withings.strategy import WithingsStrategy
 from app.utils.exceptions import ReauthRequiredError
@@ -259,7 +259,9 @@ def test_access_denied_stops_only_the_current_pull(
         respx_mock.post("https://wbsapi.withings.net/v2/measure").respond(
             200, json={"status": 0, "body": {"series": []}}
         )
-    denied = respx_mock.post().respond(200, json={"status": 277, "error": "Access denied"})
+    # begin fork: withings-plus-required
+    denied = respx_mock.post().respond(200, json={"status": 277, "body": {}})
+    # end fork: withings-plus-required
 
     for attempt in (1, 2):
         result = sync_vendor_data(str(connection.user_id), providers=["withings"])
@@ -268,6 +270,13 @@ def test_access_denied_stops_only_the_current_pull(
         assert len(respx_mock.calls) == 1 + attempt * (1 if denied_on_workouts else 2)
         db.refresh(connection)
         assert connection.status == ConnectionStatus.ACTIVE
+        # begin fork: withings-plus-required
+        assert connection.sync_issue == "withings_plus_required"
+        if not denied_on_workouts:
+            request = denied.calls.last.request
+            assert request.url.path == "/measure"
+            assert httpx.QueryParams(request.content.decode())["action"] == "getmeas"
+        # end fork: withings-plus-required
         params = result["providers_synced"]["withings"]["params"]
         if denied_on_workouts:
             assert params["workouts"] == {"success": False, "error_code": "withings_access_denied"}
@@ -343,3 +352,116 @@ def test_providers_without_a_shared_grant_leave_linked_profiles_alone(
     assert a.status == ConnectionStatus.REVOKED
     assert a.access_token == "new-at"
     assert b.status == ConnectionStatus.ACTIVE
+
+
+# begin fork: withings-plus-required
+def test_denial_survives_failed_pull_until_clean_pull(db: Session, respx_mock: respx.MockRouter) -> None:
+    connection = _linked(token_expires_at=_from_now(hours=1))
+    db.commit()
+    data = WithingsStrategy().data_247
+    assert data is not None
+    route = respx_mock.post().respond(200, json={"status": 277, "body": {}})
+    data.load_and_save_all(db, connection.user_id)
+    db.refresh(connection)
+    assert connection.sync_issue == "withings_plus_required"
+    denied_at = connection.updated_at
+
+    data.load_and_save_all(db, connection.user_id)
+    db.refresh(connection)
+    assert connection.updated_at == denied_at
+    route.respond(200, json={"status": 999})
+    assert data.load_and_save_all(db, connection.user_id).all_failed
+    db.refresh(connection)
+    assert connection.sync_issue == "withings_plus_required"
+
+    route.respond(200, json={"status": 0, "body": {}})
+    assert data.load_and_save_all(db, connection.user_id).synced
+    db.refresh(connection)
+    assert connection.sync_issue is None
+    assert connection.status == ConnectionStatus.ACTIVE
+
+
+def test_workouts_alone_can_confirm_recovery(db: Session, respx_mock: respx.MockRouter, mocker: MockerFixture) -> None:
+    module = "app.integrations.celery.tasks.sync_vendor_data_task"
+    mocker.patch(f"{module}.SessionLocal").return_value.__enter__.return_value = db
+    mocker.patch(f"{module}.try_record_data_types")
+    connection = _linked(sync_issue="withings_plus_required", last_synced_at=_ago(hours=1))
+    db.commit()
+    route = respx_mock.post()
+    route.side_effect = [
+        httpx.Response(200, json={"status": 0, "body": {"series": []}}),
+        *[httpx.Response(200, json={"status": 999}) for _ in range(4)],
+    ]
+
+    result = sync_vendor_data(connection.user_id, providers=["withings"])
+
+    tasks = result["providers_synced"]["withings"]["params"]["data_247"]["tasks"]
+    assert all(task["status"] == "failed" for task in tasks.values())
+    db.refresh(connection)
+    assert connection.sync_issue is None
+
+
+def test_standalone_workouts_track_denial(db: Session, respx_mock: respx.MockRouter) -> None:
+    connection = _linked(token_expires_at=_from_now(hours=1))
+    workouts = WithingsStrategy().workouts
+    assert workouts is not None
+    route = respx_mock.post().respond(200, json={"status": 277, "body": {}})
+    with pytest.raises(WithingsAccessDeniedError):
+        workouts.load_data(db, connection.user_id)
+    db.refresh(connection)
+    assert connection.sync_issue == "withings_plus_required"
+
+    route.respond(200, json={"status": 0, "body": {"series": []}})
+    workouts.load_data(db, connection.user_id)
+    db.refresh(connection)
+    assert connection.sync_issue is None
+
+
+def test_webhook_tracks_denial(db: Session, respx_mock: respx.MockRouter, mocker: MockerFixture) -> None:
+    connection = _linked(token_expires_at=_from_now(hours=1))
+    handler = WithingsStrategy().webhooks
+    assert handler is not None
+    mocker.patch.object(handler, "_live_sync_mode_allows_webhook", return_value=True)
+    payload = {"userid": WITHINGS_USER_ID, "appli": 1, "startdate": 100, "enddate": 200}
+    route = respx_mock.post().respond(200, json={"status": 277, "body": {}})
+    with pytest.raises(WithingsAccessDeniedError):
+        handler.process_payload(db, payload, "trace")
+    db.refresh(connection)
+    assert connection.sync_issue == "withings_plus_required"
+
+    route.respond(200, json={"status": 0, "body": {"measuregrps": []}})
+    handler.process_payload(db, payload, "trace")
+    db.refresh(connection)
+    assert connection.sync_issue is None
+
+
+def test_reconnect_clears_sync_issue(db: Session) -> None:
+    connection = _linked(sync_issue="withings_plus_required")
+    _oauth()._save_connection(
+        db,
+        connection.user_id,
+        OAuthTokenResponse(access_token="new-at", token_type="Bearer", refresh_token="new-rt", expires_in=10800),
+        {"user_id": WITHINGS_USER_ID},
+        OAuthState(user_id=connection.user_id, provider="withings"),
+    )
+    db.refresh(connection)
+    assert connection.access_token == "new-at"
+    assert connection.sync_issue is None
+
+
+def test_sync_issue_commit_failure_preserves_denial_result(
+    db: Session, respx_mock: respx.MockRouter, mocker: MockerFixture
+) -> None:
+    connection = _linked(token_expires_at=_from_now(hours=1))
+    db.commit()
+    data = WithingsStrategy().data_247
+    assert data is not None
+    respx_mock.post().respond(200, json={"status": 277, "body": {}})
+    mocker.patch.object(db, "commit", side_effect=RuntimeError("write failed"))
+    result = data.load_and_save_all(db, connection.user_id)
+    assert result.failures["measures"] == "withings_access_denied"
+    db.refresh(connection)
+    assert connection.sync_issue is None
+
+
+# end fork: withings-plus-required

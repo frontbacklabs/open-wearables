@@ -446,7 +446,12 @@ def _save_one_night(mock_paginate: MagicMock) -> None:
     _data_247().save_sleep(MagicMock(spec=Session), str(uuid4()), *_WINDOW)
 
 
-def test_sleep_detail_denial_keeps_summary_and_stops_intraday(mocker: MockerFixture) -> None:
+# begin fork: withings-plus-required
+def test_sleep_detail_denial_keeps_summary_and_stops_intraday(db: Session, mocker: MockerFixture) -> None:
+    from tests.factories import UserConnectionFactory
+
+    connection = UserConnectionFactory(provider="withings")
+    # end fork: withings-plus-required
     handler = _data_247()
     mocker.patch.object(handler, "_active_connection_id", return_value=None)
     mocker.patch.object(handler, "save_measures", return_value=0)
@@ -461,7 +466,11 @@ def test_sleep_detail_denial_keeps_summary_and_stops_intraday(mocker: MockerFixt
         side_effect=[{"status": 0, "body": {"series": [SLEEP_ROW]}}, {"status": 277}],
     )
 
-    result = handler.load_and_save_all(MagicMock(spec=Session), str(uuid4()), *_WINDOW)
+    # begin fork: withings-plus-required
+    result = handler.load_and_save_all(db, connection.user_id, *_WINDOW)
+    db.refresh(connection)
+    assert connection.sync_issue == "withings_plus_required"
+    # end fork: withings-plus-required
 
     event.create_or_merge_sleep.assert_called_once()
     assert request.call_count == 2

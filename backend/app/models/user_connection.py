@@ -45,5 +45,8 @@ class UserConnection(BaseDbModel):
 
     # Metadata
     status: Mapped[ConnectionStatus]
+    # begin fork: withings-plus-required
+    sync_issue: Mapped[str_64 | None]
+    # end fork: withings-plus-required
     last_synced_at: Mapped[datetime | None]
     updated_at: Mapped[datetime]

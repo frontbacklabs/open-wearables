@@ -23,6 +23,11 @@ failed_refreshes_var: ContextVar[dict[tuple[str, str], Exception] | None] = Cont
 # Access denials can apply across data types even when the OAuth grant is valid.
 denied_access_var: ContextVar[set[tuple[str, str]] | None] = ContextVar("denied_access", default=None)
 
+# begin fork: withings-plus-required
+# Defer recovery until the rest of the pull has had a chance to report a denial.
+successful_workouts_var: ContextVar[set[tuple[str, str]] | None] = ContextVar("successful_workouts", default=None)
+# end fork: withings-plus-required
+
 
 def current_sync_payload() -> dict[str, str] | None:
     """The run being ingested, as data events carry it; None outside of one."""
@@ -40,9 +45,15 @@ def sync_run_context(run: SyncRunContext) -> Generator[SyncRunContext]:
     token = sync_run_var.set(run)
     failures_token = failed_refreshes_var.set({})
     denied_token = denied_access_var.set(set())
+    # begin fork: withings-plus-required
+    workouts_token = successful_workouts_var.set(set())
+    # end fork: withings-plus-required
     try:
         yield run
     finally:
+        # begin fork: withings-plus-required
+        successful_workouts_var.reset(workouts_token)
+        # end fork: withings-plus-required
         denied_access_var.reset(denied_token)
         failed_refreshes_var.reset(failures_token)
         sync_run_var.reset(token)

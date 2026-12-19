@@ -22,6 +22,7 @@ from app.services.outgoing_webhooks.events import on_connection_revoked
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.providers.withings.data_247 import Withings247Data
 from app.services.providers.withings.handlers.applis import APPLI_DOMAIN, SUBSCRIBED_APPLIS, Domain
+from app.services.providers.withings.sync_issue import standalone_pull  # fork: withings-plus-required
 from app.services.providers.withings.workouts import WithingsWorkouts
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.exceptions import WebhookVerificationError
@@ -179,7 +180,10 @@ class WithingsWebhookHandler(BaseWebhookHandler):
         per_user: list[tuple[str, int]] = []
         for connection in connections:
             user_id = connection.user_id
-            items = self._fetch_domain(db, user_id, domain, start, end)
+            # begin fork: withings-plus-required
+            with standalone_pull(db, user_id, self.connection_repo):
+                items = self._fetch_domain(db, user_id, domain, start, end)
+            # end fork: withings-plus-required
             saved += items
             user_ids.append(str(user_id))
             per_user.append((user_id, items))

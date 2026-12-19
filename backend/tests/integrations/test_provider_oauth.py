@@ -6,6 +6,7 @@ Tests complete OAuth authorization flows for Garmin, Polar, and Suunto providers
 
 from typing import Any
 
+import pytest
 import respx
 from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
@@ -257,6 +258,20 @@ class TestOAuthProviderManagement:
 
 class TestConnectionManagement:
     """Tests for user connection management."""
+
+    # begin fork: withings-plus-required
+    @pytest.mark.parametrize("issue", [None, "withings_plus_required"])
+    def test_withings_sync_issue(self, client: TestClient, db: Session, issue: str | None) -> None:
+        from tests.factories import ApiKeyFactory
+
+        user = UserFactory()
+        key = ApiKeyFactory(developer=DeveloperFactory())
+        UserConnectionFactory(user=user, provider="withings", sync_issue=issue)
+        response = client.get(f"/api/v1/users/{user.id}/connections", headers=api_key_headers(key.plain_key))
+        assert response.status_code == 200
+        assert response.json()[0]["sync_issue"] == issue
+
+    # end fork: withings-plus-required
 
     def test_list_user_connections(
         self,

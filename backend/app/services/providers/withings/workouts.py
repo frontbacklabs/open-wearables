@@ -19,6 +19,8 @@ from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.providers.withings.coverage import WORKOUT_ENERGY_SERIES
 from app.services.providers.withings.handlers.rpc_client import paginate
 from app.services.providers.withings.handlers.timezone import zone_offset_at
+from app.services.providers.withings.sync_issue import standalone_pull  # fork: withings-plus-required
+from app.utils.context import successful_workouts_var  # fork: withings-plus-required
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -51,20 +53,23 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
         # the extra local day per edge is deduplicated by the upsert.
         start_ymd = self._shift_ymd(start_ymd, -1)
         end_ymd = self._shift_ymd(end_ymd, +1)
-        return paginate(
-            db=db,
-            user_id=user_id,
-            connection_repo=self.connection_repo,
-            oauth=self.oauth,
-            service_path=WORKOUTS.service_path,
-            action=WORKOUTS.action,
-            params={
-                "startdateymd": start_ymd,
-                "enddateymd": end_ymd,
-                "data_fields": ",".join(WORKOUTS.data_fields),
-            },
-            list_key=WORKOUTS.list_key,
-        ).rows
+        # begin fork: withings-plus-required
+        with standalone_pull(db, user_id, self.connection_repo):
+            return paginate(
+                db=db,
+                user_id=user_id,
+                connection_repo=self.connection_repo,
+                oauth=self.oauth,
+                service_path=WORKOUTS.service_path,
+                action=WORKOUTS.action,
+                params={
+                    "startdateymd": start_ymd,
+                    "enddateymd": end_ymd,
+                    "data_fields": ",".join(WORKOUTS.data_fields),
+                },
+                list_key=WORKOUTS.list_key,
+            ).rows
+        # end fork: withings-plus-required
 
     @staticmethod
     def _to_ymd(value: Any) -> str | None:
@@ -222,4 +227,8 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                 skipped=skipped,
                 failed=failed,
             )
+        # begin fork: withings-plus-required
+        if (successful := successful_workouts_var.get()) is not None:
+            successful.add((self.provider_name, user_id))
+        # end fork: withings-plus-required
         return processed

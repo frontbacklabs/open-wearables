@@ -11,6 +11,7 @@ from app.database import DbSession
 from app.models import UserConnection
 from app.repositories.repositories import CrudRepository
 from app.schemas.auth import ConnectionStatus
+from app.schemas.auth.connection_status import ConnectionSyncIssue  # fork: withings-plus-required
 from app.schemas.enums import SdkConnectionOutcome
 from app.schemas.model_crud.user_management import (
     UserConnectionCreate,
@@ -500,6 +501,26 @@ class UserConnectionRepository(
     def reload_tokens(self, db_session: DbSession, connection: UserConnection) -> None:
         """Re-read the token columns another worker may have written, keeping unflushed changes to the rest."""
         db_session.refresh(connection, attribute_names=["access_token", "refresh_token", "token_expires_at"])
+
+    # begin fork: withings-plus-required
+    def set_sync_issue(self, db: DbSession, user_id: str, provider: str, value: ConnectionSyncIssue | None) -> None:
+        """Best-effort metadata update after the pull or OAuth grant has been saved."""
+        try:
+            db.execute(
+                update(UserConnection)
+                .where(
+                    UserConnection.user_id == user_id,
+                    UserConnection.provider == provider,
+                    UserConnection.sync_issue.is_distinct_from(value),
+                )
+                .values(sync_issue=value, updated_at=datetime.now(timezone.utc))
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Failed to update connection sync issue", provider=provider, user_id=user_id)
+
+    # end fork: withings-plus-required
 
     def update_last_synced_at(self, db_session: DbSession, connection: UserConnection) -> UserConnection:
         """Update the last synced timestamp."""

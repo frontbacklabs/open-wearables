@@ -144,6 +144,9 @@ class WithingsOAuth(BaseOAuthTemplate):
         super()._save_connection(
             db, user_id, token_response, user_info, oauth_state, exchange_started_at=exchange_started_at
         )
+        # begin fork: withings-plus-required
+        self.connection_repo.set_sync_issue(db, user_id, self.provider_name, None)
+        # end fork: withings-plus-required
         # Withings defaults to pull, so an unset override means no subscriptions.
         if ProviderSettingsRepository().get_live_sync_mode(db, self.provider_name) != LiveSyncMode.WEBHOOK:
             return

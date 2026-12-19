@@ -53,6 +53,9 @@ class UserConnectionRead(UserConnectionBase):
 
     id: UUID
     status: ConnectionStatus
+    # begin fork: withings-plus-required
+    sync_issue: str | None = None
+    # end fork: withings-plus-required
     last_synced_at: datetime | None
     created_at: datetime
     updated_at: datetime

@@ -524,3 +524,8 @@ fork divergence.
     `handlers/rpc_client.py` and the run-scoped `denied_access_var` check in
     `data_247.py` so an app-wide denial fails remaining types without repeated
     calls or revoking valid grants. Candidate for upstreaming.
+39. **Withings+ required (FRO-8236).** Preserve `UserConnection.sync_issue`,
+    `UserConnectionRead`, and `UserConnectionRepository.set_sync_issue` across
+    Withings pulls, webhook fetches and OAuth reconnects. Without these, status
+    277 leaves an active connection with no durable explanation when live runs
+    are ephemeral. Candidate for upstreaming.
