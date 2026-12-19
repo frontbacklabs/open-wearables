@@ -825,6 +825,9 @@ phases:
             {"name":"DB_ASYNC_MAX_OVERFLOW","value":"0"},
             {"name":"OUTGOING_WEBHOOKS_ENABLED","value":$outgoing_webhooks_enabled},
             {"name":"SVIX_SERVER_URL","value":$svix_server_url},
+            # FRO-8646: Opt out of upstream anonymous telemetry. It sends usage data
+            # outside the company and its exact series_sample count times out on our DB.
+            {"name":"TELEMETRY_ENABLED","value":"false"},
             {"name":"PULL_SYNC_LOOKBACK","value":"2d"}
           ]')"
         # Combined provider secrets are JSON objects; "<arn>:<key>::" resolves a
