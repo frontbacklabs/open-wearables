@@ -358,17 +358,18 @@ def test_providers_without_a_shared_grant_leave_linked_profiles_alone(
 def test_denial_survives_failed_pull_until_clean_pull(db: Session, respx_mock: respx.MockRouter) -> None:
     connection = _linked(token_expires_at=_from_now(hours=1))
     db.commit()
+    grant_time = connection.updated_at
     data = WithingsStrategy().data_247
     assert data is not None
     route = respx_mock.post().respond(200, json={"status": 277, "body": {}})
     data.load_and_save_all(db, connection.user_id)
     db.refresh(connection)
     assert connection.sync_issue == "withings_plus_required"
-    denied_at = connection.updated_at
+    assert connection.updated_at == grant_time
 
     data.load_and_save_all(db, connection.user_id)
     db.refresh(connection)
-    assert connection.updated_at == denied_at
+    assert connection.updated_at == grant_time
     route.respond(200, json={"status": 999})
     assert data.load_and_save_all(db, connection.user_id).all_failed
     db.refresh(connection)
@@ -378,6 +379,7 @@ def test_denial_survives_failed_pull_until_clean_pull(db: Session, respx_mock: r
     assert data.load_and_save_all(db, connection.user_id).synced
     db.refresh(connection)
     assert connection.sync_issue is None
+    assert connection.updated_at == grant_time
     assert connection.status == ConnectionStatus.ACTIVE
 
 

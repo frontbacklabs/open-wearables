@@ -513,7 +513,8 @@ class UserConnectionRepository(
                     UserConnection.provider == provider,
                     UserConnection.sync_issue.is_distinct_from(value),
                 )
-                .values(sync_issue=value, updated_at=datetime.now(timezone.utc))
+                # Linked profiles use updated_at to order grants. An issue never rotates tokens.
+                .values(sync_issue=value)
             )
             db.commit()
         except Exception:
