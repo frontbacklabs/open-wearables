@@ -420,7 +420,7 @@ def test_standalone_workouts_track_denial(db: Session, respx_mock: respx.MockRou
 
 
 def test_webhook_tracks_denial(db: Session, respx_mock: respx.MockRouter, mocker: MockerFixture) -> None:
-    connection = _linked(token_expires_at=_from_now(hours=1))
+    connections = [_linked(token_expires_at=_from_now(hours=1)) for _ in range(2)]
     handler = WithingsStrategy().webhooks
     assert handler is not None
     mocker.patch.object(handler, "_live_sync_mode_allows_webhook", return_value=True)
@@ -428,13 +428,15 @@ def test_webhook_tracks_denial(db: Session, respx_mock: respx.MockRouter, mocker
     route = respx_mock.post().respond(200, json={"status": 277, "body": {}})
     with pytest.raises(WithingsAccessDeniedError):
         handler.process_payload(db, payload, "trace")
-    db.refresh(connection)
-    assert connection.sync_issue == "withings_plus_required"
+    for connection in connections:
+        db.refresh(connection)
+        assert connection.sync_issue == "withings_plus_required"
 
     route.respond(200, json={"status": 0, "body": {"measuregrps": []}})
     handler.process_payload(db, payload, "trace")
-    db.refresh(connection)
-    assert connection.sync_issue is None
+    for connection in connections:
+        db.refresh(connection)
+        assert connection.sync_issue is None
 
 
 def test_reconnect_clears_sync_issue(db: Session) -> None:
