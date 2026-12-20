@@ -507,7 +507,11 @@ fork divergence.
     the same user's still-live direct SDK child and a fresh access token. Otherwise
     iOS suspension can strand a device after rotation, or a stolen spent token alone
     could recover a live one. Never log the key or hash. Set
-    `SDK_REFRESH_TOKEN_REUSE_GRACE_SECONDS=0` to disable retries (default 120).
+    `SDK_REFRESH_TOKEN_REUSE_GRACE_SECONDS=0` to disable retries (default 21600 = 6 h).
+    The window is 6 h because iOS retries after suspension on the next background
+    wake or foreground launch (tens of minutes to hours), so do not shorten it
+    below observed gaps or make it unbounded (an abandoned chain would stay
+    redeemable forever). (Backend Engineer, FRO-7633; approved by Ryan on FRO-7633)
     Candidate for upstreaming.
 
 36. **Refresh diagnostics.** Preserve `RefreshTokenService`'s `refresh_token_rejected`

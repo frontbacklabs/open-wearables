@@ -15,7 +15,7 @@ from jose import jwt
 from sqlalchemy.orm import Session
 from starlette.testclient import TestClient
 
-from app.config import settings
+from app.config import Settings, settings
 from app.models import RefreshToken
 from app.schemas.auth import SDKTokenOrigin
 from app.services import refresh_token_service
@@ -341,6 +341,34 @@ class TestSDKRefreshRetry:
     key = "Retry_Secret-0123456789"
     headers = {"Idempotency-Key": key}
 
+    def test_default_reuse_grace_seconds(self) -> None:
+        assert Settings.model_fields["sdk_refresh_token_reuse_grace_seconds"].default == 21600
+
+    def test_six_hour_retry_window(self, client: TestClient, db: Session, api_v1_prefix: str) -> None:
+        parent_id = refresh_token_service.create_sdk_refresh_token(db, UserFactory.create().id, SDKTokenOrigin.ADMIN)
+        url = f"{api_v1_prefix}/token/refresh"
+        body = {"refresh_token": parent_id}
+        first = client.post(url, json=body, headers=self.headers)
+        assert first.status_code == 200
+        parent = db.get(RefreshToken, parent_id)
+        assert parent is not None
+        assert parent.revoked_at is not None
+        rotated_at = parent.revoked_at
+
+        parent.revoked_at = rotated_at - timedelta(hours=5, minutes=59)
+        db.commit()
+        retry = client.post(url, json=body, headers=self.headers)
+        assert retry.status_code == 200
+        assert retry.json()["refresh_token"] == first.json()["refresh_token"]
+
+        parent.revoked_at = rotated_at - timedelta(hours=6, seconds=1)
+        db.commit()
+        expired = client.post(url, json=body, headers=self.headers)
+        assert expired.status_code == 401
+        assert expired.content == (
+            b'{"title":"Unauthorized","status":401,"detail":"Invalid or revoked refresh token","code":"UNAUTHORIZED"}'
+        )
+
     def test_recover_lost_response(
         self, client: TestClient, db: Session, api_v1_prefix: str, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -423,6 +451,7 @@ class TestSDKRefreshRetry:
             assert parent is not None
             assert parent.revoked_at is not None
             if case == "expired":
+                monkeypatch.setattr(settings, "sdk_refresh_token_reuse_grace_seconds", 120)
                 parent.revoked_at -= timedelta(seconds=121)
                 db.commit()
             elif case == "disabled":
