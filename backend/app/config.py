@@ -128,7 +128,9 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
     developer_refresh_token_expire_days: int = 30
-    sdk_refresh_token_reuse_grace_seconds: int = 120
+    # 6 h covers 27/28 iOS suspend-to-retry gaps (31 min–2.2 h, MAS ALB logs 12-08..12-17).
+    # Set to 0 to disable retries.
+    sdk_refresh_token_reuse_grace_seconds: int = 21600
     token_lifetime: int = 3600
     login_max_failed_attempts: int = 10
     login_lockout_seconds: int = 900
