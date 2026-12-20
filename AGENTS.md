@@ -533,3 +533,4 @@ fork divergence.
     Withings pulls, webhook fetches and OAuth reconnects. Without these, status
     277 leaves an active connection with no durable explanation when live runs
     are ephemeral. Candidate for upstreaming.
+40. Upstream anonymous telemetry is off in our deployment (TELEMETRY_ENABLED=false in buildspec SHARED_ENVIRONMENT): it sends usage data to openwearables.io and its exact series_sample count exceeds our statement_timeout (Backend Engineer, FRO-8646).

@@ -8,9 +8,12 @@ from unittest.mock import patch
 import httpx
 import pytest
 import respx
+from celery import Celery
+from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
 from app.config import Settings, settings
+from app.integrations.celery.core import create_celery
 from app.integrations.redis_client import get_redis_client
 from app.models import ProviderSetting
 from app.schemas.auth import ConnectionStatus, LiveSyncMode
@@ -174,6 +177,12 @@ class TestEndpointUsagePayload:
 
 
 class TestOptOutSettings:
+    def test_disabled_telemetry_omits_beat_ping(self, mocker: MockerFixture) -> None:
+        mocker.patch("app.integrations.celery.core.settings", Settings(telemetry_enabled=False))
+        with Celery(set_as_current=False) as app:
+            mocker.patch("app.integrations.celery.core.current_celery_app", app)
+            assert "send-telemetry-ping" not in create_celery().conf.beat_schedule
+
     @pytest.mark.parametrize("value", ["1", "true", "YES", " on "])
     def test_do_not_track_disables_telemetry(self, value: str) -> None:
         with patch.dict(os.environ, {"DO_NOT_TRACK": value}):
@@ -191,11 +200,13 @@ class TestSendPing:
         """The telemetry collector, accepting pings."""
         return respx_mock.post(settings.telemetry_endpoint_url).respond(202)
 
-    def test_disabled_via_settings_sends_nothing(self, db: Session, telemetry_api: respx.Route) -> None:
-        with patch.object(settings, "telemetry_enabled", False):
-            result = telemetry_service.send_ping(db, event="daily")
+    def test_disabled_via_settings_sends_nothing(self, mocker: MockerFixture, telemetry_api: respx.Route) -> None:
+        mocker.patch("app.services.telemetry_service.settings", Settings(telemetry_enabled=False))
+        db = mocker.Mock(spec_set=Session)
+        result = telemetry_service.send_ping(db, event="daily")
 
         assert result == "disabled"
+        assert db.mock_calls == []
         assert not telemetry_api.called
 
     def test_daily_ping_not_due_within_24_hours(self, db: Session, telemetry_api: respx.Route) -> None:
