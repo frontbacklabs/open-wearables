@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import Engine, delete, event, text
 from sqlalchemy.orm import Session
 
-from app.models import DataSource, SampleOwner, SeriesSample, User
+from app.models import DataSource, ProviderPriority, SampleOwner, SeriesSample, User
 from app.repositories import sample_owners
 from app.repositories.archival_repository import DataPointSeriesArchiveRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
@@ -73,6 +73,9 @@ def test_reassignment_after_adoption(
 
     end = START + timedelta(hours=4)
     with Session(engine) as db, ThreadPoolExecutor(max_workers=1) as pool:
+        # Source creation also commits a global priority outside the user cascade.
+        slug = ProviderName.COROS if provider == "sleep" else ProviderName.THRONE
+        had_priority = db.query(ProviderPriority).filter_by(provider=slug).first() is not None
         try:
             db.add(User(id=user_id))
             db.commit()
@@ -114,6 +117,8 @@ def test_reassignment_after_adoption(
         finally:
             db.rollback()
             db.execute(delete(User).where(User.id == user_id))
+            if not had_priority:
+                db.execute(delete(ProviderPriority).where(ProviderPriority.provider == slug))
             db.commit()
 
 
