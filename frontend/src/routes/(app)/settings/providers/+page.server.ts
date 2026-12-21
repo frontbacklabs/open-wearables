@@ -1,7 +1,7 @@
-import { attempt, jsonField } from '$lib/server/form';
-import { requireToken } from '$lib/server/guard';
-import { forgetProviders } from '$lib/server/providers';
-import { listProviderSettings, saveProviderSettings } from '$lib/server/settings';
+import { attempt, jsonField } from '#lib/server/form.ts';
+import { requireToken } from '#lib/server/guard.ts';
+import { forgetProviders } from '#lib/server/providers.ts';
+import { listProviderSettings, saveProviderSettings } from '#lib/server/settings.ts';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ locals }) => {

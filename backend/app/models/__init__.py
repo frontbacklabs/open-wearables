@@ -1,4 +1,5 @@
 from .api_key import ApiKey
+from .app_registration import AppRegistration
 from .application import Application
 from .archival_setting import ArchivalSetting
 from .data_migration import DataMigration
@@ -11,13 +12,16 @@ from .event_record import EventRecord
 from .event_record_aggregate import EventRecordAggregate
 from .event_record_detail import DetailType, EventRecordDetail
 from .health_score import HealthScore
+from .instance_settings import InstanceSettings
 from .invitation import Invitation
+from .legal_acceptance import LegalAcceptance
 from .meal_details import MealDetails
 from .menstrual_cycle_details import MenstrualCycleDetails
 from .personal_record import PersonalRecord
 from .provider_priority import ProviderPriority
 from .provider_setting import ProviderSetting
 from .refresh_token import RefreshToken
+from .reproductive_health_details import ReproductiveHealthDetails
 from .series_aggregate import SeriesAggregate
 from .series_sample import SeriesSample
 from .series_sample_backup import SeriesSampleBackup
@@ -59,6 +63,7 @@ __all__ = [
     "EventRecordDetail",
     "MealDetails",
     "MenstrualCycleDetails",
+    "ReproductiveHealthDetails",
     "SleepDetails",
     "WorkoutDetails",
     "PersonalRecord",
@@ -73,4 +78,7 @@ __all__ = [
     "DetailType",
     "DETAIL_MODELS",
     "TelemetryState",
+    "InstanceSettings",
+    "AppRegistration",
+    "LegalAcceptance",
 ]

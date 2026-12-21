@@ -1,10 +1,10 @@
 <script lang="ts">
-	import ProviderLogo from '$lib/components/providers/ProviderLogo.svelte';
-	import Alert from '$lib/components/ui/Alert.svelte';
-	import Badge from '$lib/components/ui/Badge.svelte';
-	import Switch from '$lib/components/ui/Switch.svelte';
-	import { TINY } from '$lib/components/ui/typography';
-	import type { ProviderSetting } from '$lib/settings/types';
+	import ProviderLogo from '#lib/components/providers/ProviderLogo.svelte';
+	import Alert from '#lib/components/ui/Alert.svelte';
+	import Badge from '#lib/components/ui/Badge.svelte';
+	import Switch from '#lib/components/ui/Switch.svelte';
+	import { TINY } from '#lib/components/ui/typography.ts';
+	import type { ProviderSetting } from '#lib/settings/types.ts';
 
 	let {
 		provider,
