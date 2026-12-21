@@ -13,8 +13,17 @@ from sqlalchemy.dialects.postgresql import insert
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
 from app.integrations.rollup_queue import source_deleted_before
-from app.models import DataSource, EventRecordAggregate, HealthScore, SeriesAggregate, SeriesSample, SleepDetails
+from app.models import (
+    DataSource,
+    EventRecordAggregate,
+    HealthScore,
+    SampleOwner,
+    SeriesAggregate,
+    SeriesSample,
+    SleepDetails,
+)
 from app.repositories.archival_repository import ArchivalSettingRepository
+from app.repositories.sample_owners import SAMPLE_KEY, adopt_legacy_samples
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.schemas.enums import (
     ComputedBy,
@@ -253,7 +262,7 @@ class SleepData(Base247DataTemplate):
             session_dates[str(stored.id)] = session.start.date()
             outside_bounds.append(
                 and_(
-                    SeriesSample.external_id == str(stored.id),
+                    SampleOwner.owner_id == str(stored.id),
                     or_(
                         SeriesSample.recorded_at < record.start_datetime,
                         SeriesSample.recorded_at >= record.end_datetime,
@@ -276,7 +285,7 @@ class SleepData(Base247DataTemplate):
                     TimeSeriesSampleCreate(
                         user_id=user_id,
                         source=provider,
-                        external_id=str(stored.id),
+                        owner_id=str(stored.id),
                         recorded_at=timestamp,
                         zone_offset=offset_of(timestamp.astimezone(night.zone or session.start.tzinfo)),
                         series_type=series,
@@ -342,17 +351,19 @@ class SleepData(Base247DataTemplate):
         if outside_bounds:
             # Event writes above may commit. Keep the old grid until all of them
             # finish so replacement and insertion roll back together.
+            adopt_legacy_samples(db, user_id, provider)
             removed = db.execute(
                 delete(SeriesSample)
                 .where(
-                    SeriesSample.data_source_id.in_(sources),
+                    SAMPLE_KEY,
+                    SampleOwner.data_source_id.in_(sources),
                     or_(
                         *outside_bounds,
-                        tuple_(SeriesSample.external_id, SeriesSample.series_type_definition_id).in_(replacements),
+                        tuple_(SampleOwner.owner_id, SeriesSample.series_type_definition_id).in_(replacements),
                     ),
                 )
                 .returning(
-                    SeriesSample.external_id,
+                    SampleOwner.owner_id,
                     SeriesSample.data_source_id,
                     SeriesSample.series_type_definition_id,
                     SeriesSample.recorded_at,

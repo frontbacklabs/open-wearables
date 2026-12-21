@@ -45,6 +45,7 @@ from app.models import (
     EventRecord,
     EventRecordAggregate,
     ProviderPriority,
+    SampleOwner,  # fork-provider: coros, eight_sleep, orion_sleep, throne
     SeriesAggregate,
     SeriesSample,
 )
@@ -59,6 +60,11 @@ from app.repositories.repositories import (
     source_filter_conditions,
     timeline_key_column,
     utc_bucket_start,
+)
+from app.repositories.sample_owners import (  # fork-provider: coros, eight_sleep, orion_sleep, throne
+    HAS_LEGACY_ID,
+    OWNER_PROVIDERS,
+    write_staged_owners,
 )
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.repositories.series_reconcile_repository import NOT_RECONCILED_SOURCE
@@ -410,6 +416,12 @@ class DataPointSeriesRepository(
         creation_data["series_type_definition_id"] = get_series_type_id(creator.series_type)
         creation_data["value"] = round(creator.value, SERIES_VALUE_SCALE)
 
+        # Mirror the fork owner for old images until #2190.  # fork-provider: coros, eight_sleep, orion_sleep, throne
+        owner = creator.owner_id if creator.owner_id is not None else getattr(creator, "external_id", None)
+        if HAS_LEGACY_ID:
+            creation_data["external_id"] = owner
+        else:
+            creation_data.pop("external_id", None)
         creation = self.model(**creation_data)
         if creator.period is not None or creator.session is not None:
             # A day or session value lives in the aggregate tables only.
@@ -418,7 +430,9 @@ class DataPointSeriesRepository(
             return creation
         db_session.add(creation)
         mark_dirty_days(db_session, [(data_source.id, local_date(creator.recorded_at, creator.zone_offset))])
-        return self.try_commit(db_session, creation)
+        if data_source.provider not in OWNER_PROVIDERS:  # fork-provider: coros, eight_sleep, orion_sleep, throne
+            owner = None
+        return self.try_commit(db_session, creation, owner)
 
     def bulk_create(self, db_session: DbSession, creators: list[TimeSeriesSampleCreate]) -> WriteCounts:
         """Bulk create data point samples.
@@ -452,6 +466,8 @@ class DataPointSeriesRepository(
             if sample_rows
             else WriteCounts(0, 0)
         )
+        if sample_rows:  # fork-provider: coros, eight_sleep, orion_sleep, throne
+            write_staged_owners(db_session, owners)
         self._mirror_aggregates(db_session, creators, identity_to_source_id)
         mark_dirty_days(
             db_session,
@@ -639,7 +655,7 @@ class DataPointSeriesRepository(
     class _StagingRow(NamedTuple):
         """One row as loaded into series_sample_staging via COPY, in column order."""
 
-        external_id: str | None
+        owner_id: str | None  # fork-provider: coros, eight_sleep, orion_sleep, throne
         data_source_id: UUID
         recorded_at: datetime
         zone_offset: str | None
@@ -666,7 +682,10 @@ class DataPointSeriesRepository(
                 owners[source_id] = (creator.user_id, self.data_source_repo.provider_of(creator).value)
             rows.append(
                 self._StagingRow(
-                    external_id=creator.external_id,
+                    # Dual write.  # fork-provider: coros, eight_sleep, orion_sleep, throne
+                    owner_id=creator.owner_id
+                    if creator.owner_id is not None
+                    else getattr(creator, "external_id", None),
                     data_source_id=source_id,
                     recorded_at=creator.recorded_at,
                     zone_offset=creator.zone_offset,
@@ -708,7 +727,8 @@ class DataPointSeriesRepository(
             staging_table = Table(
                 "series_sample_staging",
                 MetaData(),
-                *(Column(name, model_columns[name].type) for name in self._StagingRow._fields),
+                Column("owner_id", String()),  # fork-provider: coros, eight_sleep, orion_sleep, throne
+                *(Column(name, model_columns[name].type) for name in self._StagingRow._fields if name != "owner_id"),
                 prefixes=["TEMPORARY"],
                 postgresql_on_commit="DELETE ROWS",
             )
@@ -722,20 +742,28 @@ class DataPointSeriesRepository(
                 for row in rows:
                     copy.write_row(row)
 
+            # Stage only after #2190.  # fork-provider: coros, eight_sleep, orion_sleep, throne
+            columns = ", ".join(name for name in self._StagingRow._fields if name != "owner_id")
+            legacy_target = "external_id, " if HAS_LEGACY_ID else ""
+            legacy_source = "owner_id, " if HAS_LEGACY_ID else ""
+            legacy_update = "external_id = excluded.external_id," if HAS_LEGACY_ID else ""
+            legacy_changed = (
+                "OR series_sample.external_id IS DISTINCT FROM excluded.external_id" if HAS_LEGACY_ID else ""
+            )
             cursor.execute(
                 f"""
                     WITH merged AS (
-                        INSERT INTO series_sample ({self._COPY_COLUMNS_SQL})
-                        SELECT {self._COPY_COLUMNS_SQL} FROM series_sample_staging
+                        INSERT INTO series_sample ({legacy_target}{columns})
+                        SELECT {legacy_source}{columns} FROM series_sample_staging
                         ORDER BY data_source_id, series_type_definition_id, recorded_at
                         ON CONFLICT (data_source_id, series_type_definition_id, recorded_at)
                         DO UPDATE SET
-                            external_id = excluded.external_id,
+                            {legacy_update}
                             value = excluded.value,
                             zone_offset = excluded.zone_offset,
                             window_seconds = excluded.window_seconds
                         WHERE series_sample.value IS DISTINCT FROM excluded.value
-                           OR series_sample.external_id IS DISTINCT FROM excluded.external_id
+                           {legacy_changed}
                            OR series_sample.zone_offset IS DISTINCT FROM excluded.zone_offset
                            OR series_sample.window_seconds IS DISTINCT FROM excluded.window_seconds
                         RETURNING (xmax = 0) AS was_insert, series_type_definition_id
@@ -765,8 +793,18 @@ class DataPointSeriesRepository(
         inserted = sum(inserted_by_type_id.values())
         return WriteCounts(inserted, len(rows) - inserted, by_type)
 
-    def try_commit(self, db_session: DbSession, creation: SeriesSample) -> SeriesSample:
+    def try_commit(self, db_session: DbSession, creation: SeriesSample, owner: str | None = None) -> SeriesSample:
         try:
+            if owner is not None:  # fork-provider: coros, eight_sleep, orion_sleep, throne
+                db_session.flush()
+                db_session.add(
+                    SampleOwner(
+                        data_source_id=creation.data_source_id,
+                        series_type_definition_id=creation.series_type_definition_id,
+                        recorded_at=creation.recorded_at,
+                        owner_id=owner,
+                    )
+                )
             db_session.commit()
             db_session.refresh(creation)
             return creation
