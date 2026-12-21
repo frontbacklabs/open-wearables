@@ -538,7 +538,12 @@ fork divergence.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
     `f09130aa1201`. Its composite FK follows sample rekeys and cascades all
-    deletes. Keep `TimeSeriesSampleCreate.owner_id` in
+    deletes. Preserve `delete_samples_before_cascade` in
+    `repositories/sample_owners.py` and its calls in `UserService.delete`
+    and `DataSourceRepository.delete_user_provider_data`. Even unlinked samples
+    incur FK trigger work, so a single large cascade can exceed the 15 s
+    statement timeout. Keep the batches in the parent deletion transaction
+    while the per-row FK exists. Keep `TimeSeriesSampleCreate.owner_id` in
     `schemas/model_crud/activities/data_point_series.py`, the single and
     staged writes in `repositories/data_point_series_repository.py`
     (`create`, `try_commit`, `bulk_create`, `_StagingRow`, `_staging_rows`,

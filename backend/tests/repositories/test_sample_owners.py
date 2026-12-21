@@ -1,15 +1,19 @@
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, SampleOwner, SeriesSample
+from app.repositories import sample_owners
 from app.repositories.archival_repository import DataPointSeriesArchiveRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
+from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.sample_owners import HAS_LEGACY_ID
 from app.schemas.enums import ProviderName, SeriesType
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
+from app.services.user_service import user_service
 from scripts.data_migrations.merge_duplicate_data_sources import merge_duplicate_data_sources
 from tests.factories import DataSourceFactory, UserFactory
 
@@ -72,3 +76,38 @@ def test_link_follows_merged_source(db: Session) -> None:
     assert merge_duplicate_data_sources(db, dry_run=False)["merged_sources"] == 1
     assert db.query(SampleOwner.data_source_id).scalar() == target.id
     assert db.query(SampleOwner.owner_id).scalar() == "a"
+
+
+@pytest.mark.parametrize("path", ["account", "provider"])
+def test_purge_batches_before_parent_cascade(db: Session, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    monkeypatch.setattr(sample_owners, "_DELETE_BATCH_SIZE", 2)
+    user_id = UserFactory().id
+    other_id = UserFactory().id
+    rows = [
+        sample(user_id).model_copy(update={"recorded_at": START + timedelta(seconds=i), "owner_id": None})
+        for i in range(1, 5)
+    ]
+    rows.extend([sample(user_id), sample(other_id), sample(user_id).model_copy(update={"source": "throne"})])
+    DataPointSeriesRepository(SeriesSample).bulk_create(db, rows)
+    db.commit()
+    batches: list[int] = []
+
+    @event.listens_for(db.connection(), "after_cursor_execute")
+    def record_batch(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if statement.strip().startswith("DELETE FROM series_sample "):
+            batches.append(cursor.rowcount)
+
+    if path == "account":
+        user_service.delete(db, user_id)
+        assert sorted(batches) == [1, 1, 2, 2]
+    else:
+        assert DataSourceRepository().delete_user_provider_data(db, user_id, ProviderName.COROS) == 1
+        assert batches == [2, 2, 1]
+    expected = {(other_id, ProviderName.COROS)}
+    if path == "provider":
+        expected.add((user_id, ProviderName.THRONE))
+    for model in (SeriesSample, SampleOwner):
+        assert (
+            set(db.query(DataSource.user_id, DataSource.provider).join(model, model.data_source_id == DataSource.id))
+            == expected
+        )

@@ -2,19 +2,44 @@
 
 from uuid import UUID
 
-from sqlalchemy import and_, text
+from sqlalchemy import and_, select, text
 
 from app.database import DbSession
-from app.models import SampleOwner, SeriesSample
+from app.models import DataSource, SampleOwner, SeriesSample
 from app.repositories.legacy_sample_owners import copy_legacy_owners
+from app.schemas.enums import ProviderName
 
 OWNER_PROVIDERS = {"eight_sleep", "orion_sleep", "coros", "throne"}
+_DELETE_BATCH_SIZE = 250_000
 HAS_LEGACY_ID = "external_id" in SeriesSample.__table__.c
 SAMPLE_KEY = and_(
     SampleOwner.data_source_id == SeriesSample.data_source_id,
     SampleOwner.series_type_definition_id == SeriesSample.series_type_definition_id,
     SampleOwner.recorded_at == SeriesSample.recorded_at,
 )
+
+
+def delete_samples_before_cascade(db: DbSession, user_id: str, provider: ProviderName | None = None) -> None:
+    """Bound the per-row owner FK work under the statement timeout, even for unlinked samples.
+
+    Lock sources in a stable order so they cannot change owners during the purge.
+    Keep every batch in the parent's transaction. The final cascade catches stragglers.
+    """
+    sources = select(DataSource.id).where(DataSource.user_id == user_id)
+    if provider is not None:
+        sources = sources.where(DataSource.provider == provider)
+    # Only use physical row addresses within the statement that selected them.
+    batch = text("""
+        DELETE FROM series_sample WHERE ctid = ANY(ARRAY(
+            SELECT ctid FROM series_sample WHERE data_source_id = :source
+            ORDER BY series_type_definition_id, recorded_at LIMIT :batch_size
+        ))
+    """)
+    for source in db.scalars(sources.order_by(DataSource.id).with_for_update()):
+        while True:
+            result = db.connection().execute(batch, {"source": source, "batch_size": _DELETE_BATCH_SIZE})
+            if result.rowcount < _DELETE_BATCH_SIZE:
+                break
 
 
 def adopt_legacy_samples(db: DbSession, user_id: str, provider: str) -> None:
