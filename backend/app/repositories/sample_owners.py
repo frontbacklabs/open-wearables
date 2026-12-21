@@ -6,21 +6,19 @@ from sqlalchemy import and_, select, text
 
 from app.database import DbSession
 from app.models import DataSource, SampleOwner, SeriesSample
-from app.repositories.legacy_sample_owners import copy_legacy_owners
 from app.schemas.enums import ProviderName
 
 OWNER_PROVIDERS = {"eight_sleep", "orion_sleep", "coros", "throne"}
 _DELETE_BATCH_SIZE = 250_000
 HAS_LEGACY_ID = "external_id" in SeriesSample.__table__.c
+# Lock samples in bulk merge order, then their links. PostgreSQL rechecks only
+# locked rows after waiting, so an unlocked join can return the previous owner.
+SAMPLE_ORDER = (SeriesSample.data_source_id, SeriesSample.series_type_definition_id, SeriesSample.recorded_at)
 SAMPLE_KEY = and_(
     SampleOwner.data_source_id == SeriesSample.data_source_id,
     SampleOwner.series_type_definition_id == SeriesSample.series_type_definition_id,
     SampleOwner.recorded_at == SeriesSample.recorded_at,
 )
-if HAS_LEGACY_ID:
-    # Adoption leaves matching samples unlocked. Recheck ownership on the target
-    # row so DELETE and SELECT FOR UPDATE also see a legacy reassignment after waiting.
-    SAMPLE_KEY = and_(SAMPLE_KEY, SeriesSample.external_id == SampleOwner.owner_id)
 
 
 def delete_samples_before_cascade(db: DbSession, user_id: str, provider: ProviderName | None = None) -> None:
@@ -46,14 +44,8 @@ def delete_samples_before_cascade(db: DbSession, user_id: str, provider: Provide
                 break
 
 
-def adopt_legacy_samples(db: DbSession, user_id: str, provider: str) -> None:
-    if HAS_LEGACY_ID:
-        copy_legacy_owners(db.connection(), user_id=user_id, provider=provider)
-
-
-def write_staged_owners(db: DbSession, sources: dict[UUID, tuple[str, str]]) -> None:
+def write_staged_owners(db: DbSession, owned: list[UUID]) -> None:
     """Use the same deduplicated rows, including unchanged conflicts and ownerless rewrites."""
-    owned = [source for source, (_, provider) in sources.items() if provider in OWNER_PROVIDERS]
     if not owned:
         return
     db.execute(

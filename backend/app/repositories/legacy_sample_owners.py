@@ -1,7 +1,7 @@
-"""Frozen bridge for migration f09130aa1201 and the final pre-#2190 copy.
+"""Only migrations f09130aa1201 and f09153aa1201 may call this frozen bridge.
 
-Run only while external_id is authoritative. After link-only writes begin even
-a missing link may be intentional, so never replay this copy against stale IDs.
+Never rerun the copy once code stops writing external_id. Even a missing
+link may be intentional after link-only writes begin.
 """
 
 from sqlalchemy import Connection, inspect, text
@@ -11,7 +11,13 @@ from sqlalchemy import Connection, inspect, text
 _COPY = text("""
     WITH changed AS MATERIALIZED (
         SELECT s.*
-        FROM data_source d
+        FROM (
+            SELECT id FROM data_source
+            WHERE provider IN ('eight_sleep', 'orion_sleep', 'coros', 'throne')
+              AND (CAST(:user_id AS text) IS NULL OR user_id = :user_id)
+              AND (CAST(:provider AS text) IS NULL OR provider = :provider)
+            ORDER BY id OFFSET 0
+        ) d
         CROSS JOIN LATERAL (
             SELECT s.data_source_id, s.series_type_definition_id, s.recorded_at, s.external_id
             FROM series_sample s
@@ -20,9 +26,6 @@ _COPY = text("""
             ORDER BY s.series_type_definition_id, s.recorded_at
             OFFSET 0 FOR UPDATE OF s
         ) s
-        WHERE d.provider IN ('eight_sleep', 'orion_sleep', 'coros', 'throne')
-          AND (CAST(:user_id AS text) IS NULL OR d.user_id = :user_id)
-          AND (CAST(:provider AS text) IS NULL OR d.provider = :provider)
     ), cleared AS (
         DELETE FROM sample_owner o USING changed c
         WHERE c.external_id IS NULL AND o.data_source_id = c.data_source_id

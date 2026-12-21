@@ -7,13 +7,14 @@ from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import delete, text, tuple_
+from sqlalchemy.orm import load_only
 
 from app.constants.series_types.throne import THRONE_SCORE_SERIES, THRONE_SERIES
 from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days, source_deleted_before
 from app.models import DataSource, SampleOwner, SeriesSample, UserConnection
 from app.repositories.archival_repository import ArchivalSettingRepository
-from app.repositories.sample_owners import SAMPLE_KEY, adopt_legacy_samples
+from app.repositories.sample_owners import SAMPLE_KEY, SAMPLE_ORDER
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ComputedBy, PeriodKind, SeriesType
@@ -239,7 +240,6 @@ class Throne247Data(Base247DataTemplate):
         """Delete only after a complete read: dropped session ids and newly-null scores."""
         expected = self._expected_ids(sessions)
         type_ids = sorted(expected)
-        adopt_legacy_samples(db, user_id, self.provider_name)
         rows = (
             db.query(SeriesSample, SampleOwner.owner_id)
             .join(SampleOwner, SAMPLE_KEY)
@@ -251,7 +251,9 @@ class Throne247Data(Base247DataTemplate):
                 SeriesSample.recorded_at > start,
                 SeriesSample.recorded_at < end,
             )
-            .with_for_update(of=SeriesSample)
+            .options(load_only(*SAMPLE_ORDER, SeriesSample.zone_offset))
+            .order_by(*SAMPLE_ORDER)
+            .with_for_update(of=(SeriesSample, SampleOwner))
             .all()
         )
         stale_rows = [row for row, owner in rows if owner not in expected.get(row.series_type_definition_id, set())]

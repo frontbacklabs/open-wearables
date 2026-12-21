@@ -32,7 +32,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
-from sqlalchemy.orm import Query
+from sqlalchemy.orm import Query, defer  # fork-provider: coros, eight_sleep, orion_sleep, throne
 from sqlalchemy.schema import CreateTable
 
 from app.database import DbSession
@@ -430,9 +430,8 @@ class DataPointSeriesRepository(
             return creation
         db_session.add(creation)
         mark_dirty_days(db_session, [(data_source.id, local_date(creator.recorded_at, creator.zone_offset))])
-        if data_source.provider not in OWNER_PROVIDERS:  # fork-provider: coros, eight_sleep, orion_sleep, throne
-            owner = None
-        return self.try_commit(db_session, creation, owner)
+        fork = data_source.provider in OWNER_PROVIDERS  # fork-provider: coros, eight_sleep, orion_sleep, throne
+        return self.try_commit(db_session, creation, owner if fork else None, fork=fork)
 
     def bulk_create(self, db_session: DbSession, creators: list[TimeSeriesSampleCreate]) -> WriteCounts:
         """Bulk create data point samples.
@@ -461,13 +460,15 @@ class DataPointSeriesRepository(
         sample_rows, _ = self._staging_rows(
             [c for c in creators if c.period is None and c.session is None], identity_to_source_id
         )
+        # Mirror fork conflicts without reading the old ID.  # fork-provider: coros, eight_sleep, orion_sleep, throne
+        owned = [source for source, (_, provider) in owners.items() if provider in OWNER_PROVIDERS]
         counts = (
-            self._insert_data_points(db_session, sample_rows, _spans_by_source_and_type(sample_rows))
+            self._insert_data_points(db_session, sample_rows, _spans_by_source_and_type(sample_rows), owned)
             if sample_rows
             else WriteCounts(0, 0)
         )
         if sample_rows:  # fork-provider: coros, eight_sleep, orion_sleep, throne
-            write_staged_owners(db_session, owners)
+            write_staged_owners(db_session, owned)
         self._mirror_aggregates(db_session, creators, identity_to_source_id)
         mark_dirty_days(
             db_session,
@@ -707,6 +708,7 @@ class DataPointSeriesRepository(
         db_session: DbSession,
         rows: list["DataPointSeriesRepository._StagingRow"],
         spans: dict[tuple[UUID, int], "_StagedSpan"],
+        owned: list[UUID],  # fork-provider: coros, eight_sleep, orion_sleep, throne
     ) -> WriteCounts:
         """Batch insert data points via COPY into a staging table + one merge statement.
 
@@ -747,9 +749,19 @@ class DataPointSeriesRepository(
             legacy_target = "external_id, " if HAS_LEGACY_ID else ""
             legacy_source = "owner_id, " if HAS_LEGACY_ID else ""
             legacy_update = "external_id = excluded.external_id," if HAS_LEGACY_ID else ""
-            legacy_changed = (
-                "OR series_sample.external_id IS DISTINCT FROM excluded.external_id" if HAS_LEGACY_ID else ""
-            )
+            legacy_changed = ""
+            params = None
+            if HAS_LEGACY_ID:
+                # Owner-only changes and clears must reach the mirror even when all measurements match.
+                # Keep the existing comparison for non-fork rows, including in mixed batches.
+                changed = "series_sample.external_id IS DISTINCT FROM excluded.external_id"
+                if owned and {source for source, _ in spans}.issubset(owned):
+                    legacy_changed = "OR TRUE"
+                elif owned:
+                    legacy_changed = f"OR CASE WHEN excluded.data_source_id = ANY(%s) THEN TRUE ELSE {changed} END"
+                    params = (owned,)
+                else:
+                    legacy_changed = f"OR {changed}"
             cursor.execute(
                 f"""
                     WITH merged AS (
@@ -771,7 +783,8 @@ class DataPointSeriesRepository(
                     SELECT series_type_definition_id, count(*) FILTER (WHERE was_insert) AS inserted
                     FROM merged
                     GROUP BY series_type_definition_id
-                """
+                """,
+                params,
             )
             inserted_by_type_id = dict(cursor.fetchall())
 
@@ -793,7 +806,9 @@ class DataPointSeriesRepository(
         inserted = sum(inserted_by_type_id.values())
         return WriteCounts(inserted, len(rows) - inserted, by_type)
 
-    def try_commit(self, db_session: DbSession, creation: SeriesSample, owner: str | None = None) -> SeriesSample:
+    def try_commit(
+        self, db_session: DbSession, creation: SeriesSample, owner: str | None = None, *, fork: bool = False
+    ) -> SeriesSample:
         try:
             if owner is not None:  # fork-provider: coros, eight_sleep, orion_sleep, throne
                 db_session.flush()
@@ -806,15 +821,20 @@ class DataPointSeriesRepository(
                     )
                 )
             db_session.commit()
-            db_session.refresh(creation)
+            # Avoid implicit mirror reads.  # fork-provider: coros, eight_sleep, orion_sleep, throne
+            fields = [c.key for c in self.model.__table__.c if c.key != "external_id"] if fork else None
+            db_session.refresh(creation, attribute_names=fields)
             return creation
         except SQLAIntegrityError as e:
             if isinstance(e.orig, UniqueViolation):
                 db_session.rollback()
 
                 # Query for existing record using the unique constraint fields
+                # fork-provider: coros, eight_sleep, orion_sleep, throne
+                options = [defer(self.model.external_id)] if fork and HAS_LEGACY_ID else []
                 existing = (
                     db_session.query(self.model)
+                    .options(*options)
                     .filter(
                         self.model.data_source_id == creation.data_source_id,
                         self.model.series_type_definition_id == creation.series_type_definition_id,

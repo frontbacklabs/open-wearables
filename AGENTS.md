@@ -554,17 +554,13 @@ fork divergence.
     and `_delete_stale` in `services/providers/throne/data_247.py` (vendor IDs).
     Losing links leaves stale epochs, scores and rollups or deletes another
     session's data on overlap after upstream #2190.
-    While old workers can write, mirror IDs and keep `adopt_legacy_samples`.
-    Preserve the `HAS_LEGACY_ID` owner equality in `SAMPLE_KEY` for sleep's
-    DELETE and Throne's SELECT FOR UPDATE through the dual-write window.
-    An old worker can reassign an unlocked sample after adoption. Recheck
-    before invalidating rollups and keep Throne's row lock through deletion.
-    After they drain, ship a separate final `copy_legacy_owners` from
-    `repositories/legacy_sample_owners.py` before syncing 67de921ac7cd.
-    Retire adoption everywhere while still dual writing, then retire the
-    mirror. Never copy stale IDs over link-only writes. Keep the frozen
-    migration helper for fresh installs. Remove runtime links only when all
-    four providers have equivalent upstream attribution or no longer need it.
+    Migration `f09153aa1201` ships the final `copy_legacy_owners`. Adoption
+    is gone. Lock both sample and link in sample key order during cleanup
+    to recheck reassignment after a wait. Keep `series_sample.external_id`
+    write-only for rollback until #2190. Once writes stop, never replay
+    the copy and roll back only to images that read links. Keep the frozen
+    helper for fresh installs. Remove runtime links only when all four
+    providers have equivalent upstream attribution or no longer need it.
 42. **Svix outage retries (Backend Engineer, FRO-9161).** Keep `send` in
     `backend/app/services/outgoing_webhooks/svix.py` propagating transport failures.
     Upstream drops events during Svix restarts. Preserve `emit_webhook_event` and

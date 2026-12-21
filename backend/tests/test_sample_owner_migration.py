@@ -16,6 +16,7 @@ pytestmark = pytest.mark.timeout(90)
 
 BASE = "c186fe1b9042"
 LINKS = "f09130aa1201"
+FINAL = "f09153aa1201"
 
 
 def test_upgrade_copy_retry_and_missing_column(migration_database_url: str) -> None:
@@ -48,17 +49,39 @@ def test_upgrade_copy_retry_and_missing_column(migration_database_url: str) -> N
         assert conn.execute(owners).all() == before
         conn.execute(text("UPDATE series_sample SET external_id = 'new' WHERE external_id = 'throne'"))
         conn.execute(text("UPDATE series_sample SET external_id = NULL WHERE external_id = 'coros'"))
+        conn.execute(
+            text("""
+            INSERT INTO series_sample (data_source_id, series_type_definition_id, recorded_at, value, external_id)
+            SELECT id, 1, now() + interval '1 day', 62, provider || '-late' FROM data_source
+        """)
+        )
+    _alembic(url, "upgrade", FINAL)
+    with engine.begin() as conn:
+        final = conn.execute(owners).all()
+        assert [row.owner_id for row in final] == [
+            "coros-late",
+            "eight_sleep",
+            "eight_sleep-late",
+            "new",
+            "orion_sleep",
+            "orion_sleep-late",
+            "throne-late",
+        ]
         copy_legacy_owners(conn)
-        assert conn.scalars(owners).all() == ["eight_sleep", "new", "orion_sleep"]
+        assert conn.execute(owners).all() == final
+    _alembic(url, "downgrade", LINKS)
+    _alembic(url, "upgrade", FINAL)
+    with engine.begin() as conn:
+        assert conn.execute(owners).all() == final
     _alembic(url, "downgrade", BASE)
     assert not inspect(engine).has_table("sample_owner")
     _alembic(url, "upgrade", LINKS)
     with engine.begin() as conn:
-        assert conn.scalars(owners).all() == ["eight_sleep", "new", "orion_sleep"]
+        assert conn.scalars(owners).all() == [row.owner_id for row in final]
     _alembic(url, "downgrade", BASE)
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE series_sample DROP COLUMN external_id"))
-    _alembic(url, "upgrade", LINKS)
+    _alembic(url, "upgrade", FINAL)
     with engine.begin() as conn:
         assert not conn.execute(owners).all()
     engine.dispose()

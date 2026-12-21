@@ -87,17 +87,16 @@ def test_disturbance_rate_replaces_epochs(db: Session, tools: dict[str, Any]) ->
                 )
             )
         db.flush()
-        if not HAS_LEGACY_ID:
-            for row in rates:
-                db.add(
-                    SampleOwner(
-                        data_source_id=source,
-                        series_type_definition_id=DISTURBANCES,
-                        recorded_at=row.recorded_at,
-                        owner_id=str(record.id),
-                    )
+        for row in rates:
+            db.add(
+                SampleOwner(
+                    data_source_id=source,
+                    series_type_definition_id=DISTURBANCES,
+                    recorded_at=row.recorded_at,
+                    owner_id=str(record.id),
                 )
-            db.flush()
+            )
+        db.flush()
         for _ in range(2):
             assert data.load_and_save_all(db, str(user.id), end_time=END).outcomes["sleep"].rows_written == 1
             assert rates.one().recorded_at == record.start_datetime

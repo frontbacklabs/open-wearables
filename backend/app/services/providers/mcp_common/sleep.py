@@ -23,7 +23,7 @@ from app.models import (
     SleepDetails,
 )
 from app.repositories.archival_repository import ArchivalSettingRepository
-from app.repositories.sample_owners import SAMPLE_KEY, adopt_legacy_samples
+from app.repositories.sample_owners import SAMPLE_KEY, SAMPLE_ORDER
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.schemas.enums import (
     ComputedBy,
@@ -351,19 +351,29 @@ class SleepData(Base247DataTemplate):
         if outside_bounds:
             # Event writes above may commit. Keep the old grid until all of them
             # finish so replacement and insertion roll back together.
-            adopt_legacy_samples(db, user_id, provider)
-            removed = db.execute(
-                delete(SeriesSample)
+            stale = (
+                select(*SAMPLE_ORDER, SampleOwner.owner_id)
+                .select_from(SeriesSample)
+                .join(SampleOwner, SAMPLE_KEY)
                 .where(
-                    SAMPLE_KEY,
                     SampleOwner.data_source_id.in_(sources),
                     or_(
                         *outside_bounds,
                         tuple_(SampleOwner.owner_id, SeriesSample.series_type_definition_id).in_(replacements),
                     ),
                 )
+                .order_by(*SAMPLE_ORDER)
+                .with_for_update(of=(SeriesSample, SampleOwner))
+                .subquery()
+            )
+            removed = db.execute(
+                delete(SeriesSample)
+                .where(
+                    tuple_(*SAMPLE_ORDER)
+                    == tuple_(stale.c.data_source_id, stale.c.series_type_definition_id, stale.c.recorded_at)
+                )
                 .returning(
-                    SampleOwner.owner_id,
+                    stale.c.owner_id,
                     SeriesSample.data_source_id,
                     SeriesSample.series_type_definition_id,
                     SeriesSample.recorded_at,
