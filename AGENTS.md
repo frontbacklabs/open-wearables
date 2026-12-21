@@ -535,3 +535,33 @@ fork divergence.
     277 leaves an active connection with no durable explanation when live runs
     are ephemeral. Candidate for upstreaming.
 40. Upstream anonymous telemetry is off in our deployment (TELEMETRY_ENABLED=false in buildspec SHARED_ENVIRONMENT): it sends usage data to openwearables.io and its exact series_sample count exceeds our statement_timeout (Backend Engineer, FRO-8646).
+41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
+    `backend/app/models/sample_owner.py`, its registration and migration
+    `f09130aa1201`. Its composite FK follows sample rekeys and cascades all
+    deletes. Preserve `delete_samples_before_cascade` in
+    `repositories/sample_owners.py` and its calls in `UserService.delete`
+    and `DataSourceRepository.delete_user_provider_data`. Even unlinked samples
+    incur FK trigger work, so a single large cascade can exceed the 15 s
+    statement timeout. Keep the batches in the parent deletion transaction
+    while the per-row FK exists. Keep `TimeSeriesSampleCreate.owner_id` in
+    `schemas/model_crud/activities/data_point_series.py`, the single and
+    staged writes in `repositories/data_point_series_repository.py`
+    (`create`, `try_commit`, `bulk_create`, `_StagingRow`, `_staging_rows`,
+    `_insert_data_points`) and `write_staged_owners` in
+    `repositories/sample_owners.py` in the sample transaction. Preserve
+    `SleepData._save` in `services/providers/mcp_common/sleep.py` for
+    eight_sleep, orion_sleep and coros (event record IDs), and `_sample`
+    and `_delete_stale` in `services/providers/throne/data_247.py` (vendor IDs).
+    Losing links leaves stale epochs, scores and rollups or deletes another
+    session's data on overlap after upstream #2190.
+    While old workers can write, mirror IDs and keep `adopt_legacy_samples`.
+    Preserve the `HAS_LEGACY_ID` owner equality in `SAMPLE_KEY` for sleep's
+    DELETE and Throne's SELECT FOR UPDATE through the dual-write window.
+    An old worker can reassign an unlocked sample after adoption. Recheck
+    before invalidating rollups and keep Throne's row lock through deletion.
+    After they drain, ship a separate final `copy_legacy_owners` from
+    `repositories/legacy_sample_owners.py` before syncing 67de921ac7cd.
+    Retire adoption everywhere while still dual writing, then retire the
+    mirror. Never copy stale IDs over link-only writes. Keep the frozen
+    migration helper for fresh installs. Remove runtime links only when all
+    four providers have equivalent upstream attribution or no longer need it.
