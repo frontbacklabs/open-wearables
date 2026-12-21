@@ -4,11 +4,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from sqlalchemy import create_engine, inspect, text
 
 from app.repositories.legacy_sample_owners import copy_legacy_owners
 from tests.test_workout_jsonb_index_migration import BACKEND_DIR, _alembic
 from tests.test_workout_jsonb_index_migration import migration_database_url as migration_database_url
+
+# Both tests start fresh interpreters and build a complete PostgreSQL schema.
+pytestmark = pytest.mark.timeout(90)
 
 BASE = "c186fe1b9042"
 LINKS = "f09130aa1201"
