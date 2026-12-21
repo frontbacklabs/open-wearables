@@ -6,7 +6,16 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import Session
 
-from app.models import EventRecord, EventRecordAggregate, HealthScore, SeriesAggregate, SeriesSample, SleepDetails
+from app.models import (
+    EventRecord,
+    EventRecordAggregate,
+    HealthScore,
+    SampleOwner,
+    SeriesAggregate,
+    SeriesSample,
+    SleepDetails,
+)
+from app.repositories.sample_owners import HAS_LEGACY_ID
 from app.schemas.enums import ComputedBy, PeriodKind, SeriesType, get_series_type_id
 from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource
 from app.services.providers.mcp_common.client import MCPClient
@@ -71,13 +80,24 @@ def test_disturbance_rate_replaces_epochs(db: Session, tools: dict[str, Any]) ->
             db.add(
                 SeriesSample(
                     data_source_id=source,
-                    external_id=str(record.id),
+                    **({"external_id": str(record.id)} if HAS_LEGACY_ID else {}),
                     series_type_definition_id=DISTURBANCES,
                     recorded_at=record.start_datetime + timedelta(seconds=30 * i),
                     value=value,
                 )
             )
         db.flush()
+        if not HAS_LEGACY_ID:
+            for row in rates:
+                db.add(
+                    SampleOwner(
+                        data_source_id=source,
+                        series_type_definition_id=DISTURBANCES,
+                        recorded_at=row.recorded_at,
+                        owner_id=str(record.id),
+                    )
+                )
+            db.flush()
         for _ in range(2):
             assert data.load_and_save_all(db, str(user.id), end_time=END).outcomes["sleep"].rows_written == 1
             assert rates.one().recorded_at == record.start_datetime
@@ -180,6 +200,7 @@ def test_failed_replacement_keeps_prior_epochs(db: Session, tools: dict[str, Any
         ):
             result = data.load_and_save_all(db, str(user.id), end_time=END)
         assert result.all_failed
+        assert db.query(SampleOwner).count() == 2
         assert db.query(SeriesSample).count() == 2
 
 
