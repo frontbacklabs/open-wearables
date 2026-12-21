@@ -8,7 +8,8 @@ import redis as redis_lib
 from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
-from app.models import DataSource, SeriesAggregate, SeriesSample, User, UserConnection
+from app.models import DataSource, SampleOwner, SeriesAggregate, SeriesSample, User, UserConnection
+from app.repositories.sample_owners import HAS_LEGACY_ID, SAMPLE_KEY
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ComputedBy, PeriodKind, SeriesType
 from app.schemas.enums.series_types import get_series_type_id
@@ -36,9 +37,10 @@ def connection_for(db: Session, user: User, token: str = TEST_TOKEN) -> UserConn
 
 def rows(db: Session, user_id: str) -> list[tuple[str, int, float, str]]:
     return [
-        (row.external_id, row.series_type_definition_id, float(row.value), source.source)
-        for row, source in (
-            db.query(SeriesSample, DataSource)
+        (owner, row.series_type_definition_id, float(row.value), source.source)
+        for row, source, owner in (
+            db.query(SeriesSample, DataSource, SampleOwner.owner_id)
+            .join(SampleOwner, SAMPLE_KEY)
             .join(DataSource, SeriesSample.data_source_id == DataSource.id)
             .filter(DataSource.user_id == user_id, DataSource.provider == "throne")
             .all()
@@ -144,7 +146,12 @@ def test_complete_reread_deletes_dropped_sessions_and_nulled_scores(db: Session,
     wire_strategy(strategy, handler, [])
     run_sync(db, strategy, user)
     assert len(rows(db, user.id)) == 12
+    if HAS_LEGACY_ID:
+        # Simulate a dropped session inserted by a legacy worker.
+        db.query(SampleOwner).filter_by(owner_id="drop").delete()
+        db.commit()
     run_sync(db, strategy, user)
+    assert db.query(SeriesSample).count() == db.query(SampleOwner).count() == 3
 
     written = rows(db, user.id)
     assert {row[0] for row in written} == {"keep"}
@@ -399,7 +406,7 @@ def test_composite_key_stale_delete_preserves_other_providers_and_frozen_rollups
             series_type_definition_id=gut_type_id,
             recorded_at=other_recorded_at,
             value=Decimal("88.0"),
-            external_id="fresh-drop",
+            **({"external_id": "fresh-drop"} if HAS_LEGACY_ID else {}),
         )
     )
     for day_num in (5, 12):

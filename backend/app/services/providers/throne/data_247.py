@@ -11,8 +11,9 @@ from sqlalchemy import delete, text, tuple_
 from app.constants.series_types.throne import THRONE_SCORE_SERIES, THRONE_SERIES
 from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days, source_deleted_before
-from app.models import DataSource, SeriesSample, UserConnection
+from app.models import DataSource, SampleOwner, SeriesSample, UserConnection
 from app.repositories.archival_repository import ArchivalSettingRepository
+from app.repositories.sample_owners import SAMPLE_KEY, adopt_legacy_samples
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ComputedBy, PeriodKind, SeriesType
@@ -142,7 +143,7 @@ class Throne247Data(Base247DataTemplate):
             user_id=user_id,
             provider=self.provider_name,
             user_connection_id=connection.id,
-            external_id=session.id,
+            owner_id=session.id,
             recorded_at=session.start_time,
             value=value,
             series_type=series_type,
@@ -238,20 +239,22 @@ class Throne247Data(Base247DataTemplate):
         """Delete only after a complete read: dropped session ids and newly-null scores."""
         expected = self._expected_ids(sessions)
         type_ids = sorted(expected)
+        adopt_legacy_samples(db, user_id, self.provider_name)
         rows = (
-            db.query(SeriesSample)
+            db.query(SeriesSample, SampleOwner.owner_id)
+            .join(SampleOwner, SAMPLE_KEY)
             .join(DataSource, SeriesSample.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
                 DataSource.provider == self.provider_name,
                 SeriesSample.series_type_definition_id.in_(type_ids),
-                SeriesSample.external_id.isnot(None),
                 SeriesSample.recorded_at > start,
                 SeriesSample.recorded_at < end,
             )
+            .with_for_update(of=SeriesSample)
             .all()
         )
-        stale_rows = [row for row in rows if row.external_id not in expected.get(row.series_type_definition_id, set())]
+        stale_rows = [row for row, owner in rows if owner not in expected.get(row.series_type_definition_id, set())]
         if stale_rows:
             self._delete_stale_day_rollups(db, stale_rows)
             stale_keys = [(row.data_source_id, row.series_type_definition_id, row.recorded_at) for row in stale_rows]

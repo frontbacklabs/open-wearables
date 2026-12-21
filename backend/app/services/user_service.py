@@ -8,6 +8,9 @@ from app.database import DbSession
 from app.integrations.celery.tasks.delete_user_webhook_payloads_task import delete_user_webhook_payloads
 from app.integrations.celery.tasks.release_app_seat_task import release_app_seat
 from app.models import User
+from app.repositories.sample_owners import (
+    delete_samples_before_cascade,  # fork-provider: coros, eight_sleep, orion_sleep, throne
+)
 from app.repositories.user_repository import UserRepository
 from app.schemas.model_crud.user_management import (
     UserConnectionSummary,
@@ -129,6 +132,7 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
             )
 
         user_id = user.id
+        delete_samples_before_cascade(db_session, user_id)  # fork-provider: coros, eight_sleep, orion_sleep, throne
         deleted = self.crud.delete(db_session, user)
         self._schedule_webhook_payload_deletion(user_id)
         self._schedule_app_seat_release(db_session, user_id)
