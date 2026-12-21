@@ -22,6 +22,7 @@ from .provider_priority import ProviderPriority
 from .provider_setting import ProviderSetting
 from .refresh_token import RefreshToken
 from .reproductive_health_details import ReproductiveHealthDetails
+from .sample_owner import SampleOwner  # fork-provider: coros, eight_sleep, orion_sleep, throne
 from .series_aggregate import SeriesAggregate
 from .series_sample import SeriesSample
 from .series_sample_backup import SeriesSampleBackup
@@ -70,6 +71,7 @@ __all__ = [
     "SeriesSample",
     "SeriesSampleBackup",
     "DataTypeCoverage",
+    "SampleOwner",  # fork-provider: coros, eight_sleep, orion_sleep, throne
     "SeriesAggregate",
     "SeriesTypeDefinition",
     "SyncRun",
