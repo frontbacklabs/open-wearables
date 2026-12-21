@@ -233,13 +233,8 @@ def send(
                 payload_retention_period=settings.outgoing_webhook_payload_retention_days,
             ),
         )
-    except httpx.ConnectError:
-        logger.warning(
-            "Svix server unreachable — dropping event (no retry)",
-            event_type=event_type,
-            app_id=app_id,
-        )
-        return True  # type: ignore[return-value]  # truthy = don't count as failure  # ty:ignore[invalid-explicit-return]
+    except httpx.TransportError:
+        raise
     except HttpError as exc:
         if exc.status_code == 409:
             # Svix deduplication: the same event_id was already delivered.

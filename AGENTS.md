@@ -535,3 +535,11 @@ fork divergence.
     277 leaves an active connection with no durable explanation when live runs
     are ephemeral. Candidate for upstreaming.
 40. Upstream anonymous telemetry is off in our deployment (TELEMETRY_ENABLED=false in buildspec SHARED_ENVIRONMENT): it sends usage data to openwearables.io and its exact series_sample count exceeds our statement_timeout (Backend Engineer, FRO-8646).
+41. **Svix outage retries (Backend Engineer, FRO-9161).** Keep `send` in
+    `backend/app/services/outgoing_webhooks/svix.py` propagating transport failures.
+    Upstream drops events during Svix restarts. Preserve `emit_webhook_event` and
+    `EMIT_RETRY_DELAYS_SECONDS` in `backend/app/integrations/celery/tasks/emit_webhook_event_task.py`
+    so retries reuse the queued event ID across developers and mixed failures.
+    Keep `_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS` in `backend/app/services/user_service.py`
+    longer than the retry window so late deliveries cannot repopulate purged health
+    data during normal retries. Candidate for upstreaming.
