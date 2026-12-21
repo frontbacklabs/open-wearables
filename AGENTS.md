@@ -24,7 +24,7 @@ open-wearables/
 
 | Backend | Frontend | MCP |
 |---------|----------|-----|
-| Python 3.14+ | SvelteKit 2 + Svelte 5 + TypeScript | Python 3.13+ |
+| Python 3.14+ | SvelteKit 3 + Svelte 5 + TypeScript | Python 3.13+ |
 | FastAPI | Bun | FastMCP |
 | SQLAlchemy 2.0 | Tailwind CSS v4 | httpx |
 | PostgreSQL | | |
@@ -180,7 +180,11 @@ fork divergence.
    on Firebase UIDs. Several upstream tests assume UUID ids; align them to the fork
    contract (`str(uuid4())` / `fake_firebase_uid()`) rather than widening the model —
    #44 rewrote the polar/strava/import/multipart/user cases this way. Tests that
-   cannot be aligned stay expected-fail.
+   cannot be aligned stay expected-fail. Keep the migration-scoped
+   `_firebase_legal_acceptance` listener in `backend/migrations/env.py`.
+   Upstream 3c9e8b1f4d27 creates a UUID foreign key to the fork's varchar
+   user ID inline. Without the listener PostgreSQL rejects the CREATE before
+   any later revision can run.
 2. **ECR base images.** `backend/Dockerfile` (and worker/beat) use
    `public.ecr.aws/docker/library/python`, not upstream's Docker Hub base.
    `frontend/Dockerfile` uses ECR `node:22-alpine` + `npm i -g bun@1.4`. Take upstream's
@@ -248,20 +252,15 @@ fork divergence.
     reintroduces duplicates, stale values, and stale aggregates. Candidate for
     upstreaming; until then keep it through merges. The provider-setup doc note
     naming this deployment's `PULL_SYNC_LOOKBACK=2d` is fork-side too.
-11. **Google Health webhook sync status.** `google_health` stays in
-    `_SYNC_LOG_PROVIDERS` and `_emit_webhook_sync_status` keeps its per-item
-    `results` fan-out; the webhook handler keeps user-attributed failure
-    results, per-notification commit with unconditional rollback (a failed
-    query can leave the transaction aborted while `is_active` stays true),
-    and the stable `"Google webhook notification failed"` message. The cursor
-    stamp is `advance_last_synced_at` bound to the fetch's *start* via
-    `GREATEST` — `last_synced_at` is the pull-sync cursor, so stamping
-    wall-clock now after the fetch would claim coverage for provider data
-    that landed mid-fetch and was never read. Without them, webhook-fetched
-    data lands silently — no `sync.completed`, so no downstream refresh —
-    and a failed delivery never becomes a FAILED sync run. Upstream has the
-    same emit gap; this is a candidate for upstreaming, after which this
-    rule can drop.
+11. **Google Health webhook sync status.** Upstream #2081 handles per-item
+    attribution and dispatch. Keep the coalesced-item skip in
+    `webhook_push_task.py` so only the fetch emits a run. In
+    `google_health/webhook_handler.py`, keep the per-notification commit,
+    unconditional rollback before resolving failure context (an aborted
+    transaction can still report is_active), user-attributed fetch failures
+    and stable "Google webhook notification failed" log message. Keep
+    `advance_last_synced_at` bound to fetch start via GREATEST or a pull
+    can skip data that landed during the fetch. Candidate for upstreaming.
 
 12. **Sleep summary resting heart rate.** `SleepSummary.resting_heart_rate_bpm`,
     the `resting_hr` entry in `_SLEEP_PHYSIOLOGY`, and the summaries-service
@@ -366,6 +365,8 @@ fork divergence.
     upstream sync can restore them — keep them deleted on merge rather than
     re-adopting them. The only workflows that survive on the fork are the
     test-only `ci.yml` (rule 18) and the fork-added `paperclip-merge-hook.yml`.
+    Keep upstream #2202's `pr-guidelines.yml` absent too. Its linked-issue
+    and template checks would add a non-test gate.
     The merge hook is fork-only automation: besides merge notifications it sends
     Paperclip readiness signals for open/reopened/synchronized/ready-for-review
     PRs, submitted reviews, Devin Review commit statuses, CI completion, and

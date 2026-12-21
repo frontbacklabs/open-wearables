@@ -119,15 +119,21 @@ def _emit_webhook_sync_status(provider_name: str, result: Any) -> None:
     return per-item ``results``; buffered items are reported by the coalesced
     fetch instead, and other items may belong to different users.
     """
-    try:
-        if provider_name not in _SYNC_LOG_PROVIDERS or not isinstance(result, dict):
-            return
-        items = result.get("results")
-        if isinstance(items, list):
-            for item in items:
-                _emit_webhook_sync_status(provider_name, item)
-            return
+    if provider_name not in _SYNC_LOG_PROVIDERS or not isinstance(result, dict):
+        return
+    results = result.get("results")
+    if isinstance(results, list):
+        for item in results:
+            _emit_webhook_result(provider_name, item)
+        return
+    _emit_webhook_result(provider_name, result)
 
+
+def _emit_webhook_result(provider_name: str, result: Any) -> None:
+    """Record one webhook delivery result in the sync log (best-effort, never raises)."""
+    try:
+        if not isinstance(result, dict):
+            return
         raw_user_id = result.get("user_id")
         if not raw_user_id:
             return

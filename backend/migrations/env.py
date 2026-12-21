@@ -1,7 +1,7 @@
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import UUID, Connection, String, Table, engine_from_config, event, pool
 
 from app.config import settings
 from app.database import BaseDbModel
@@ -67,7 +67,18 @@ def run_migrations_online() -> None:
             context.run_migrations()
 
 
-if context.is_offline_mode():
-    run_migrations_offline()
-else:
-    run_migrations_online()
+def _firebase_legal_acceptance(table: Table, connection: Connection, **kwargs: object) -> None:
+    # Upstream 3c9e8b1f4d27 creates the FK inline. A later revision is too
+    # late to match the fork's VARCHAR user.id, so adapt only this CREATE.
+    if table.name == "legal_acceptance" and isinstance(table.c.user_id.type, UUID):
+        table.c.user_id.type = String(255)
+
+
+event.listen(Table, "before_create", _firebase_legal_acceptance)
+try:
+    if context.is_offline_mode():
+        run_migrations_offline()
+    else:
+        run_migrations_online()
+finally:
+    event.remove(Table, "before_create", _firebase_legal_acceptance)
