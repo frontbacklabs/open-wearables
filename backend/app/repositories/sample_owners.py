@@ -17,6 +17,10 @@ SAMPLE_KEY = and_(
     SampleOwner.series_type_definition_id == SeriesSample.series_type_definition_id,
     SampleOwner.recorded_at == SeriesSample.recorded_at,
 )
+if HAS_LEGACY_ID:
+    # Adoption leaves matching samples unlocked. Recheck ownership on the target
+    # row so DELETE and SELECT FOR UPDATE also see a legacy reassignment after waiting.
+    SAMPLE_KEY = and_(SAMPLE_KEY, SeriesSample.external_id == SampleOwner.owner_id)
 
 
 def delete_samples_before_cascade(db: DbSession, user_id: str, provider: ProviderName | None = None) -> None:

@@ -555,6 +555,10 @@ fork divergence.
     Losing links leaves stale epochs, scores and rollups or deletes another
     session's data on overlap after upstream #2190.
     While old workers can write, mirror IDs and keep `adopt_legacy_samples`.
+    Preserve the `HAS_LEGACY_ID` owner equality in `SAMPLE_KEY` for sleep's
+    DELETE and Throne's SELECT FOR UPDATE through the dual-write window.
+    An old worker can reassign an unlocked sample after adoption. Recheck
+    before invalidating rollups and keep Throne's row lock through deletion.
     After they drain, ship a separate final `copy_legacy_owners` from
     `repositories/legacy_sample_owners.py` before syncing 67de921ac7cd.
     Retire adoption everywhere while still dual writing, then retire the

@@ -1,11 +1,15 @@
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Event
+from time import monotonic, sleep
 from typing import Any
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import Engine, delete, event, text
 from sqlalchemy.orm import Session
 
-from app.models import DataSource, SampleOwner, SeriesSample
+from app.models import DataSource, SampleOwner, SeriesSample, User
 from app.repositories import sample_owners
 from app.repositories.archival_repository import DataPointSeriesArchiveRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
@@ -13,11 +17,104 @@ from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.sample_owners import HAS_LEGACY_ID
 from app.schemas.enums import ProviderName, SeriesType
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
+from app.schemas.providers.throne import SessionSummary
+from app.services.providers.coros.strategy import CorosStrategy
+from app.services.providers.mcp_common import sleep as sleep_provider
+from app.services.providers.throne import data_247 as throne_provider
+from app.services.providers.throne.strategy import ThroneStrategy
 from app.services.user_service import user_service
 from scripts.data_migrations.merge_duplicate_data_sources import merge_duplicate_data_sources
 from tests.factories import DataSourceFactory, UserFactory
+from tests.providers.throne.conftest import session_json
 
 START = datetime(2026, 2, 1, tzinfo=UTC)
+
+
+@pytest.mark.skipif(not HAS_LEGACY_ID, reason="Only legacy workers can change external_id independently")
+@pytest.mark.parametrize("provider", ["sleep", "throne"])
+@pytest.mark.parametrize("timing", ["committed", "waiting"])
+def test_reassignment_after_adoption(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, provider: str, timing: str
+) -> None:
+    # The db fixture wraps commits in savepoints. Use independent real transactions here.
+    user_id = f"race-{uuid4()}"
+    new_owner = str(uuid4())
+    updated = Event()
+    worker: Future[None] | None = None
+
+    def reassign(cleanup_pid: int) -> None:
+        with engine.begin() as conn:
+            result = conn.execute(
+                text("""
+                    UPDATE series_sample SET external_id = :owner
+                    WHERE data_source_id IN (SELECT id FROM data_source WHERE user_id = :user)
+                """),
+                {"owner": new_owner, "user": user_id},
+            )
+            assert result.rowcount == 1
+            updated.set()
+            if timing == "waiting":
+                # Commit only when PostgreSQL confirms cleanup is waiting on this worker.
+                blocked = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))")
+                deadline = monotonic() + 4
+                while not conn.scalar(blocked, {"pid": cleanup_pid}):
+                    assert monotonic() < deadline, "cleanup never waited on the reassigned sample"
+                    sleep(0.01)
+
+    def adopt_then_reassign(db: Session, uid: str, slug: str) -> None:
+        nonlocal worker
+        sample_owners.adopt_legacy_samples(db, uid, slug)
+        assert db.scalar(text("SHOW transaction_isolation")) == "read committed"
+        worker = pool.submit(reassign, db.scalar(text("SELECT pg_backend_pid()")))
+        if timing == "committed":
+            worker.result(timeout=5)
+        else:
+            assert updated.wait(timeout=5)
+
+    end = START + timedelta(hours=4)
+    with Session(engine) as db, ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            db.add(User(id=user_id))
+            db.commit()
+            if provider == "sleep":
+                data = CorosStrategy().data_247
+                night = sleep_provider.Night(START.date(), None, [sleep_provider.Session("old", START, end)])
+                session = night.sessions[0]
+                session.samples = [(START + timedelta(hours=3), SeriesType.heart_rate, 60)]
+                data._save(db, user_id, [night])
+                db.commit()
+                monkeypatch.setattr(sleep_provider, "adopt_legacy_samples", adopt_then_reassign)
+                session.end = START + timedelta(hours=2)
+                session.samples = []
+                data._save(db, user_id, [night])
+            else:
+                current = SessionSummary.model_validate(session_json(new_owner, start="2026-02-01T01:00:00"))
+                reading = TimeSeriesSampleCreate(
+                    user_id=user_id,
+                    source="throne",
+                    series_type=SeriesType.throne_gut_health_score,
+                    recorded_at=current.start_time,
+                    value=60,
+                    owner_id="old",
+                )
+                DataPointSeriesRepository(SeriesSample).bulk_create(db, [reading])
+                db.commit()
+                monkeypatch.setattr(throne_provider, "adopt_legacy_samples", adopt_then_reassign)
+                ThroneStrategy().data_247._delete_stale(db, user_id, [current], START, end)
+            assert worker is not None
+            worker.result(timeout=5)
+            db.commit()
+            assert db.execute(
+                text("""
+                SELECT external_id, value FROM series_sample JOIN data_source ON data_source.id = data_source_id
+                WHERE user_id = :user
+            """),
+                {"user": user_id},
+            ).all() == [(new_owner, 60)]
+        finally:
+            db.rollback()
+            db.execute(delete(User).where(User.id == user_id))
+            db.commit()
 
 
 def sample(user_id: str) -> TimeSeriesSampleCreate:
