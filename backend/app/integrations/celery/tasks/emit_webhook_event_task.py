@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
 from celery import shared_task
 
 from app.constants.celery_tasks import CeleryTask
@@ -18,12 +19,13 @@ from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
 
+EMIT_RETRY_DELAYS_SECONDS = (5, 10, 20, 40, 80)
+
 
 @shared_task(
     name=CeleryTask.EMIT_WEBHOOK_EVENT,
     bind=True,
-    max_retries=2,
-    default_retry_delay=5,
+    max_retries=len(EMIT_RETRY_DELAYS_SECONDS),
     acks_late=True,
 )
 def emit_webhook_event(
@@ -59,13 +61,25 @@ def emit_webhook_event(
     errors: list[str] = []
     for dev in developers:
         svix_service.ensure_application(str(dev.id), dev.email)
-        result = svix_service.send(
-            event_type,
-            str(dev.id),
-            payload,
-            channels=channels,
-            idempotency_key=idempotency_key,
-        )
+        try:
+            result = svix_service.send(
+                event_type,
+                str(dev.id),
+                payload,
+                channels=channels,
+                idempotency_key=idempotency_key,
+            )
+        except httpx.TransportError:
+            # Every developer shares this server. Retry the whole broadcast with
+            # the original event_id so Svix deduplicates earlier accepts.
+            if self.request.retries >= self.max_retries:
+                logger.error(
+                    "Svix unreachable — webhook event dropped after retries", alert=True, event_type=event_type
+                )
+                raise
+            delay = EMIT_RETRY_DELAYS_SECONDS[self.request.retries]
+            logger.warning("Svix unreachable — retrying webhook event", event_type=event_type, countdown=delay)
+            raise self.retry(countdown=delay)
         if result is not None:
             sent += 1
         else:
@@ -82,6 +96,8 @@ def emit_webhook_event(
             event_type=event_type,
             failed_count=len(errors),
         )
-        raise self.retry(exc=exc)
+        if self.request.retries >= self.max_retries:
+            raise exc
+        raise self.retry(exc=exc, countdown=EMIT_RETRY_DELAYS_SECONDS[self.request.retries])
 
     return {"event_type": event_type, "sent": sent, "errors": errors}

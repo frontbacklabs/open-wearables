@@ -14,6 +14,7 @@ from typing import Any
 from unittest.mock import DEFAULT, MagicMock, create_autospec, patch
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from kombu.exceptions import EncodeError
@@ -31,6 +32,7 @@ from svix.api import (
     MessageOut,
     Svix,
 )
+from svix.api.errors.http_error import HttpError
 
 from app.integrations.celery.tasks.emit_webhook_event_task import emit_webhook_event
 from app.models import Developer
@@ -357,6 +359,104 @@ class TestWebhookEmit:
 
 
 class TestEmitWebhookEventTask:
+    @pytest.fixture
+    def developers(self, mocker: MockerFixture) -> list[Developer]:
+        service = mocker.patch("app.integrations.celery.tasks.emit_webhook_event_task.developer_service", autospec=True)
+        developers = [Developer(id=uuid4(), email="dev1@test.com")]
+        service.crud.get_all.return_value = developers
+        return developers
+
+    @staticmethod
+    def _emit() -> Any:
+        # Celery's eager apply follows real retry signatures without sleeping.
+        return emit_webhook_event.apply(
+            args=["workout.created", {"type": "workout.created", "data": {}}],
+            kwargs={"channels": ["user.synthetic"], "idempotency_key": "workout.created.test"},
+            throw=False,
+        )
+
+    @pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ConnectTimeout])
+    def test_send_propagates_transport_error(self, mock_client: MagicMock, failure: type[httpx.TransportError]) -> None:
+        mock_client.message.create.side_effect = failure("offline")
+        with pytest.raises(failure):
+            svix_service.send("workout.created", "app_1", {})
+
+    def test_recovers_without_alerting(
+        self, developers: list[Developer], mock_client: MagicMock, mocker: MockerFixture
+    ) -> None:
+        logger = mocker.patch("app.integrations.celery.tasks.emit_webhook_event_task.logger")
+        sdk_logger = mocker.patch.object(svix_service, "logger")
+        mock_client.message.create.side_effect = [
+            httpx.ConnectError("offline"),
+            httpx.ConnectTimeout("timeout"),
+            _message("msg_1"),
+        ]
+        assert self._emit().get()["sent"] == 1
+        assert mock_client.message.create.call_count == 3
+        for call in mock_client.message.create.call_args_list:
+            message = call.args[1]
+            assert message.event_id == "workout.created.test"
+            assert message.payload == {"type": "workout.created", "data": {}}
+            assert message.channels == ["user.synthetic"]
+        assert logger.warning.call_count == 2
+        for call in logger.warning.call_args_list:
+            assert set(call.kwargs) == {"event_type", "countdown"}
+        logger.error.assert_not_called()
+        sdk_logger.error.assert_not_called()
+
+    def test_lost_response_then_duplicate(self, developers: list[Developer], mock_client: MagicMock) -> None:
+        mock_client.message.create.side_effect = [
+            httpx.ReadError("response lost"),
+            HttpError.init_exception({"code": "duplicate", "detail": "duplicate"}, 409),
+        ]
+        assert self._emit().get()["sent"] == 1
+        assert mock_client.message.create.call_count == 2
+        assert all(
+            call.args[1].event_id == "workout.created.test" for call in mock_client.message.create.call_args_list
+        )
+
+    def test_replays_partial_broadcast(self, developers: list[Developer], mock_client: MagicMock) -> None:
+        developers.append(Developer(id=uuid4(), email="dev2@test.com"))
+        mock_client.message.create.side_effect = [
+            _message("msg_1"),
+            httpx.ConnectError("offline"),
+            HttpError.init_exception({"code": "duplicate", "detail": "duplicate"}, 409),
+            _message("msg_2"),
+        ]
+        assert self._emit().get()["sent"] == 2
+        calls = mock_client.message.create.call_args_list
+        assert [call.args[0] for call in calls] == [str(dev.id) for dev in developers] * 2
+        assert all(call.args[1].event_id == "workout.created.test" for call in calls)
+
+    @pytest.mark.parametrize("unavailable_count", [1, 2])
+    def test_mixed_failures_share_retry_budget(
+        self, developers: list[Developer], mock_client: MagicMock, unavailable_count: int
+    ) -> None:
+        unavailable = HttpError.init_exception({"code": "unavailable", "detail": "unavailable"}, 503)
+        mock_client.message.create.side_effect = [
+            httpx.ConnectError("offline"),
+            *([unavailable] * unavailable_count),
+            _message("msg_1"),
+        ]
+        assert self._emit().get()["sent"] == 1
+        assert mock_client.message.create.call_count == unavailable_count + 2
+
+    def test_exhaustion_stops_at_first_developer_and_alerts_once(
+        self, developers: list[Developer], mock_client: MagicMock, mocker: MockerFixture
+    ) -> None:
+        developers.append(Developer(id=uuid4(), email="dev2@test.com"))
+        logger = mocker.patch("app.integrations.celery.tasks.emit_webhook_event_task.logger")
+        retry = mocker.spy(emit_webhook_event, "retry")
+        mock_client.message.create.side_effect = httpx.ConnectError("offline")
+        result = self._emit()
+        assert result.failed()
+        assert isinstance(result.result, httpx.ConnectError)
+        assert [call.kwargs["countdown"] for call in retry.call_args_list] == [5, 10, 20, 40, 80]
+        assert [call.args[0] for call in mock_client.message.create.call_args_list] == [str(developers[0].id)] * 6
+        logger.error.assert_called_once_with(
+            "Svix unreachable — webhook event dropped after retries", alert=True, event_type="workout.created"
+        )
+
     def test_sends_to_all_developers(self, mocker: MockerFixture) -> None:
         mock_dev_service = mocker.patch(
             "app.integrations.celery.tasks.emit_webhook_event_task.developer_service", autospec=True

@@ -565,3 +565,11 @@ fork divergence.
     mirror. Never copy stale IDs over link-only writes. Keep the frozen
     migration helper for fresh installs. Remove runtime links only when all
     four providers have equivalent upstream attribution or no longer need it.
+42. **Svix outage retries (Backend Engineer, FRO-9161).** Keep `send` in
+    `backend/app/services/outgoing_webhooks/svix.py` propagating transport failures.
+    Upstream drops events during Svix restarts. Preserve `emit_webhook_event` and
+    `EMIT_RETRY_DELAYS_SECONDS` in `backend/app/integrations/celery/tasks/emit_webhook_event_task.py`
+    so retries reuse the queued event ID across developers and mixed failures.
+    Keep `_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS` in `backend/app/services/user_service.py`
+    longer than the retry window so late deliveries cannot repopulate purged health
+    data during normal retries. Candidate for upstreaming.

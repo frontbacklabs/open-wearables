@@ -9,14 +9,32 @@ import pytest
 from celery.exceptions import Retry
 from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
-from svix.api import BulkExpungeContentsOut, BulkExpungeStatus, ListResponseMessageOut, Message, MessageOut, Svix
+from svix.api import (
+    BulkExpungeContentsOut,
+    BulkExpungeStatus,
+    ListResponseMessageOut,
+    Message,
+    MessageOut,
+    Svix,
+    SvixOptions,
+)
 from svix.api.errors.http_error import HttpError
 
 from app.integrations.celery.tasks.delete_user_webhook_payloads_task import delete_user_webhook_payloads
+from app.integrations.celery.tasks.emit_webhook_event_task import EMIT_RETRY_DELAYS_SECONDS
 from app.models import Developer
 from app.services import user_service
 from app.services.outgoing_webhooks import svix as svix_service
+from app.services.user_service import _WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS
 from tests.factories import UserFactory
+
+
+def test_payload_deletion_outlasts_emit_retries() -> None:
+    options = SvixOptions()
+    call_seconds = options.timeout * (1 + len(options.retry_schedule)) + sum(options.retry_schedule)
+    # One developer, both ensure_application and send on every attempt.
+    window = sum(EMIT_RETRY_DELAYS_SECONDS) + (1 + len(EMIT_RETRY_DELAYS_SECONDS)) * 2 * call_seconds
+    assert window < _WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS < 3600
 
 
 def _http_error(status_code: int) -> HttpError:

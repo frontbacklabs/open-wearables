@@ -36,9 +36,10 @@ from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
 
-# Delay before deleting the webhook payloads of a deleted user, covering emit tasks already
-# queued (emit_webhook_event retries twice, 5 s apart).
-_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS = 60
+# Let queued emits finish before purging health data. For one developer, budget 155 s of
+# backoff plus 6 attempts at both ensure_application and send (4 x 15 s + 0.35 s per call).
+# 900 s covers ~879 s and stays below Redis's default 3600 s visibility timeout.
+_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS = 900
 
 
 class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdateInternal]):
