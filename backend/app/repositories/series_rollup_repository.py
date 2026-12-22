@@ -8,7 +8,6 @@ from app.constants.sdk_providers import SDK_PROVIDERS
 from app.database import DbSession
 from app.models import DataSource, EventRecordAggregate, SeriesAggregate
 from app.repositories.aggregate_repository import AggregateRepository
-from app.repositories.coros_sources import frozen_before as coros_frozen_before  # fork-provider: coros
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.local_day import OFFSET_REACH, every_series_type_sql, sample_day_sql, utc_midnight
 from app.schemas.enums import (
@@ -132,12 +131,6 @@ class SeriesRollupRepository:
         so a day cannot regain a summary of samples it lost.
         """
         sleep_sources = self._lock_mutable_source(db_session, source_id)  # fork-provider: coros
-        # fork-provider: coros — retention deletes sources sequentially, freezing the whole night on first deletion.
-        if len(sleep_sources) > 1:
-            sleep_cutoff = max(frozen_before or date.min, coros_frozen_before(db_session, sleep_sources))
-        else:
-            sleep_cutoff = frozen_before
-        # end fork-provider: coros
         changed: set[date] = set()
         for run in _runs(sorted(set(days))):
             lo = utc_midnight(run[0]) - OFFSET_REACH
@@ -146,7 +139,9 @@ class SeriesRollupRepository:
             # fork-provider: coros — a partial replay can leave one night spread over multiple models.
             if len(sleep_sources) > 1:
                 changed.update(
-                    self._roll_up_sessions(db_session, sleep_sources, lo, hi, sleep_cutoff, [EventCategory.SLEEP.value])
+                    self._roll_up_sessions(
+                        db_session, sleep_sources, lo, hi, frozen_before, [EventCategory.SLEEP.value]
+                    )
                 )
                 categories = [EventCategory.WORKOUT.value]
             else:
@@ -259,12 +254,29 @@ class SeriesRollupRepository:
         if not sessions:
             return set()
         rows: dict[bool, list[dict]] = {True: [], False: []}
+        # fork-provider: coros — retention removes one source at a time. Only protect metrics
+        # whose previous rollup included more readings than survive for this night.
+        prior_counts = {}
+        if len(source_ids) > 1:
+            aggregate = EventRecordAggregate
+            prior_counts = {
+                (record, metric): count
+                for record, metric, count in db_session.execute(
+                    select(aggregate.record_id, aggregate.series_type_definition_id, aggregate.count).where(
+                        aggregate.record_id.in_(sessions.keys()),
+                        aggregate.computed_by == ComputedBy.OPEN_WEARABLES,
+                    )
+                )
+            }
+        # end fork-provider: coros
         # The planner prices a batch of sessions high enough to JIT-compile it; compilation costs
         # far more than the short index ranges the query actually reads.
         db_session.execute(text("SET LOCAL jit = off"))
         for row in db_session.execute(
             _SESSION_STATS, {"record_ids": list(sessions), "source_ids": source_ids}
         ):  # fork-provider: coros
+            if row.count < prior_counts.get((row.record_id, row.series_type_definition_id), 0):  # fork-provider: coros
+                continue
             rows[not sessions[row.record_id].frozen].append(
                 {
                     "record_id": row.record_id,

@@ -367,3 +367,26 @@ def test_partial_sleep_replay_keeps_all_readings(
     assert response.status_code == 200
     (summary,) = response.json()["data"]
     assert summary["avg_heart_rate_bpm"] == 70
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_complete_sleep_correction_survives_unrelated_retention(
+    db: Session, mocker: MockerFixture, unavailable: bool
+) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, ONE, overnight=True)
+    sync(db, mocker, user.id, NONE, day=DAY + timedelta(days=5))
+    watch = db.query(DataSource).filter_by(device_model=WATCH).one()
+    repo = SeriesRollupRepository()
+    repo.roll_up(db, watch.id, [DAY.date()])
+    db.commit()
+    db.query(SeriesSample).filter_by(recorded_at=DAY.replace(hour=5)).update({"value": 76})
+    mocker.patch(
+        "app.integrations.rollup_queue.source_deleted_before",
+        side_effect=ConnectionError
+        if unavailable
+        else lambda source: None if source == watch.id else DAY.date() + timedelta(days=6),
+    )
+    repo.roll_up(db, watch.id, [DAY.date()])
+    db.commit()
+    assert db.query(EventRecordAggregate).one().avg == 76
