@@ -30,11 +30,14 @@ from app.models import (
 )
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import AggregationMethod, ComputedBy, PeriodKind, ProviderName
+from app.schemas.model_crud.credentials import OAuthState, OAuthTokenResponse
+from app.services.outgoing_webhooks.events import schedule_webhook_payload_deletion
 from app.services.providers import api_client
 from app.services.providers.coros.strategy import CorosStrategy
+from app.services.providers.factory import ProviderFactory
 from app.services.providers.mcp_common.client import MCPClient
 from app.services.user_connection_service import user_connection_service
-from app.utils.exceptions import ProviderError, ProviderTokenUnavailableError
+from app.utils.exceptions import ProviderError, ProviderTokenUnavailableError, ReauthRequiredError
 from tests.factories import (
     ApiKeyFactory,
     DataPointSeriesFactory,
@@ -64,7 +67,13 @@ def configure(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def seed(status: ConnectionStatus = ConnectionStatus.ACTIVE, provider: str = "coros") -> UserConnection:
     user = UserFactory()
-    connection = UserConnectionFactory(user=user, provider=provider, status=status, refresh_token="original")
+    connection = UserConnectionFactory(
+        user=user,
+        provider=provider,
+        status=status,
+        refresh_token="original",
+        oauth_client_id="fixture" if provider == "coros" else None,
+    )
     DataPointSeriesFactory(data_source=DataSourceFactory(user=user, provider=provider))
     return connection
 
@@ -424,3 +433,130 @@ def test_raw_capture_disabled(db: Session, monkeypatch: pytest.MonkeyPatch, mock
     store = mocker.patch("app.services.providers.mcp_common.client.store_raw_payload")
     assert client.call("read") == {"ok": True}
     store.assert_not_called()
+
+
+@pytest.mark.parametrize("stored", [None, "previous"])
+@pytest.mark.parametrize("path", ["sweep", "sync"])
+def test_unbound_grant(db: Session, mocker: MockerFixture, path: str, stored: str | None) -> None:
+    conn = seed()
+    conn.oauth_client_id = stored
+    conn.token_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    db.commit()
+    tokens = conn.access_token, conn.refresh_token, conn.token_expires_at
+    post = mocker.patch("httpx.post", return_value=httpx.Response(400, json={"error": "invalid_grant"}))
+    if path == "sweep":
+        sweep(db)
+        post.assert_not_called()
+    else:
+        strategy = CorosStrategy()
+        assert strategy.oauth
+        with pytest.raises(ProviderError) as exc:
+            api_client.get_valid_token(db, conn.user_id, "coros", strategy.connection_repo, strategy.oauth)
+        assert type(exc.value) is ProviderError
+        assert not exc.value.request_rejected
+        post.assert_called_once()
+    assert_kept(db, conn)
+    assert (conn.access_token, conn.refresh_token, conn.token_expires_at) == tokens
+    assert conn.oauth_client_id == stored
+
+
+def test_registration_alert(db: Session, mocker: MockerFixture) -> None:
+    for stored in (None, "old", "another"):
+        seed().oauth_client_id = stored
+    post = mocker.patch("httpx.post")
+    warning = mocker.patch.object(sweep_revoked_task.logger, "warning")
+    sweep(db)
+    post.assert_not_called()
+    warning.assert_called_once_with("OAuth registration mismatch", provider="coros", count=3, alert=True)
+
+
+def test_refresh_binds_unknown_client(db: Session, respx_mock: respx.MockRouter) -> None:
+    conn = seed()
+    conn.oauth_client_id = None
+    db.commit()
+    oauth = CorosStrategy().oauth
+    assert oauth
+    token = respx_mock.post(TOKEN).respond(200, json=ROTATED)
+    oauth.refresh_access_token(db, conn.user_id, "original")
+    db.refresh(conn)
+    assert conn.oauth_client_id == "fixture"
+    assert conn.refresh_token == "rotated"
+    token.respond(400, json={"error": "invalid_grant"})
+    with pytest.raises(ReauthRequiredError):
+        oauth.refresh_access_token(db, conn.user_id, "rotated")
+    sweep(db)
+    assert conn.status == ConnectionStatus.REVOKED
+    assert not db.query(SeriesSample).count()
+
+
+@pytest.mark.parametrize("refresh", ["replacement", None])
+def test_connect_and_reauthorize(db: Session, monkeypatch: pytest.MonkeyPatch, refresh: str | None) -> None:
+    user = UserFactory()
+    oauth = CorosStrategy().oauth
+    assert oauth
+    state = OAuthState(user_id=user.id, provider="coros")
+    response = OAuthTokenResponse.model_validate(ROTATED)
+    oauth._save_connection(db, user.id, response, {}, state)
+    conn = db.query(UserConnection).one()
+    assert conn.oauth_client_id == "fixture"
+    monkeypatch.setattr(settings, "coros_client_id", "next")
+    response.refresh_token = refresh
+    oauth._save_connection(db, user.id, response, {}, state)
+    db.refresh(conn)
+    assert conn.oauth_client_id == "next"
+    assert conn.refresh_token == refresh
+
+
+@pytest.mark.parametrize("provider", ["orion_sleep", "eight_sleep"])
+def test_other_mcp_registration(
+    db: Session, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, provider: str
+) -> None:
+    monkeypatch.setattr(settings, provider + "_client_id", "fixture")
+    oauth = ProviderFactory().get_provider(provider).oauth
+    assert oauth
+    user = UserFactory()
+    state = OAuthState(user_id=user.id, provider=provider)
+    oauth._save_connection(db, user.id, OAuthTokenResponse.model_validate(ROTATED), {}, state)
+    conn = db.query(UserConnection).one()
+    assert conn.oauth_client_id is None
+    route = respx_mock.post(oauth.endpoints.token_url).respond(200, json=ROTATED)
+    oauth.refresh_access_token(db, user.id, "rotated")
+    db.refresh(conn)
+    assert conn.oauth_client_id is None
+    route.respond(401, json={"error": "invalid_client"})
+    with pytest.raises(ReauthRequiredError):
+        oauth.refresh_access_token(db, user.id, "rotated")
+    db.refresh(conn)
+    assert conn.status == ConnectionStatus.REVOKED
+
+
+def test_registration_private(client: TestClient, db: Session) -> None:
+    conn = seed()
+    db.commit()
+    response = client.get(
+        f"/api/v1/users/{conn.user_id}/connections", headers=api_key_headers(ApiKeyFactory().plain_key)
+    )
+    assert response.status_code == 200
+    assert response.json()[0]["provider"] == "coros"
+    assert "oauth_client_id" not in response.text
+    assert "fixture" not in response.text
+
+
+def test_disconnect_old_client(client: TestClient, db: Session) -> None:
+    conn = seed()
+    conn.oauth_client_id = "previous"
+    conn.access_token = None
+    db.commit()
+    response = client.delete(
+        f"/api/v1/users/{conn.user_id}/connections/coros", headers=api_key_headers(ApiKeyFactory().plain_key)
+    )
+    assert response.status_code == 204
+    assert not db.query(SeriesSample).count()
+
+
+def test_uuid_task_argument(mocker: MockerFixture) -> None:
+    mocker.patch("app.services.outgoing_webhooks.events.svix_service.is_enabled", return_value=True)
+    send = mocker.patch("app.services.outgoing_webhooks.events.celery_app.send_task")
+    user_id = uuid4()
+    schedule_webhook_payload_deletion(user_id)
+    send.assert_called_once_with(CeleryTask.DELETE_USER_WEBHOOK_PAYLOADS, args=[str(user_id)], countdown=900)

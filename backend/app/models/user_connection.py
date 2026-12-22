@@ -41,6 +41,7 @@ class UserConnection(BaseDbModel):
     access_token: Mapped[str | None]
     refresh_token: Mapped[str | None]
     token_expires_at: Mapped[datetime | None]
+    oauth_client_id: Mapped[str | None]  # fork-provider: coros
     scope: Mapped[str | None]
 
     # Metadata

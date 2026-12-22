@@ -497,6 +497,9 @@ fork divergence.
     `user_connection_service.py`, hourly `sweep_revoked_task.py` and the
     `invalid_grant` check in `mcp_common/oauth.py`. Term 9.5 requires deletion
     within 24 hours. A client credential error must never trigger deletion.
+    Backend Engineer (FRO-9655) — Keep the nullable `user_connection.oauth_client_id`
+    migration and the locked check in `base_oauth.py`. A replacement registration
+    can return `invalid_grant` for a still-authorized user's token.
 
 34. **Provider priority reads.** Keep ProviderPriorityResponse able to return
     ranks above 100. Seeding appends new providers after the configured maximum,

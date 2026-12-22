@@ -61,7 +61,10 @@ capture for COROS, including stress, training load and recovery percentage.
 Disconnecting COROS deletes its stored measurements. An hourly job checks refresh
 tokens by introspection and confirms inactive results with a refresh. Public clients
 refresh after 12 hours since connection or the last refresh. Only an OAuth
-`invalid_grant` refresh rejection triggers automatic revocation. With outgoing webhooks
+`invalid_grant` refresh rejection under the issuing client triggers automatic revocation.
+The sweep skips grants with an unknown or different client ID. Plan for users to
+reconnect when changing registrations, since the new client cannot detect revocation
+of the old grants. With outgoing webhooks
 enabled, cleanup expunges Svix payloads across the user's providers after 15 minutes,
 which can prevent delivery retries.
 

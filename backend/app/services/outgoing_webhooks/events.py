@@ -44,14 +44,14 @@ _SVIX_ID_MAX = 256  # Svix answers 422 for a longer eventId
 _WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS = 900
 
 
-def schedule_webhook_payload_deletion(user_id: str) -> None:
+def schedule_webhook_payload_deletion(user_id: str | UUID) -> None:
     """Allow queued emits to reach Svix before deleting the user's payloads."""
     if not svix_service.is_enabled():
         return
     try:
         celery_app.send_task(
             CeleryTask.DELETE_USER_WEBHOOK_PAYLOADS,
-            args=[user_id],
+            args=[str(user_id)],
             countdown=_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS,
         )
     except Exception:

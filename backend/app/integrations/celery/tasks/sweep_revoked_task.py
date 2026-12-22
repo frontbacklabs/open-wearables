@@ -17,11 +17,19 @@ from app.utils.structured_logging import get_logger
 logger = get_logger(__name__)
 
 
+class _ClientMismatchError(Exception):
+    """The current registration cannot establish revocation for this grant."""
+
+
 def _check_grant(oauth: MCPOAuth, user_id: str) -> None:
     provider = oauth.provider_name
     with SessionLocal() as db:
         connection = oauth.connection_repo.get_active_connection(db, user_id, provider)
-        if not connection or not connection.refresh_token:
+        if not connection:
+            return
+        if connection.oauth_client_id != oauth.credentials.client_id:
+            raise _ClientMismatchError
+        if not connection.refresh_token:
             return
         token = connection.refresh_token
         updated_at = connection.updated_at
@@ -48,13 +56,19 @@ def sweep_revoked() -> None:
         if isinstance(oauth, MCPOAuth) and oauth.credentials.client_id:
             with SessionLocal() as db:
                 active = repo.get_all_active_users(db, [provider.value])
+            skipped = 0
             for user_id in active:
                 try:
                     _check_grant(oauth, user_id)
+                except _ClientMismatchError:
+                    skipped += 1
                 except ReauthRequiredError:
                     pass  # The refresh committed the revocation. Pick it up below.
                 except Exception:
                     logger.warning("Grant check failed", provider=provider.value)
+
+            if skipped:
+                logger.warning("OAuth registration mismatch", provider=provider.value, count=skipped, alert=True)
 
         with SessionLocal() as db:
             revoked = repo.revoked_users_with_data(db, provider.value)
