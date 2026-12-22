@@ -69,6 +69,9 @@ def sync(
     ("page", "model"),
     [
         (ONE, WATCH),
+        ({"total": 1, "data": ONE}, WATCH),
+        ({"total": 2, "data": ONE}, None),
+        ({"totalCount": 2, "data": {"total": 1, **ONE}}, None),
         ({"text": "Bound Devices:\n1. Device Name: APEX 2 Pro\n2. POD 2\n3. COROS Heart Rate Monitor"}, "APEX 2 Pro"),
         ({"data": [{"device_model": "NOMAD"}, {"name": "POD"}]}, "NOMAD"),
         ({"devices": ["APEX 2 Pro 46mm"]}, "APEX 2 Pro 46mm"),

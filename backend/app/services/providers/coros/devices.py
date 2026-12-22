@@ -76,7 +76,7 @@ def _inventory_text(text: str) -> list[str]:
     return names
 
 
-def bound_watch(page: dict[str, Any]) -> str | None:
+def _inventory(page: dict[str, Any]) -> list[Any]:
     inventories = [
         v for k, v in page.items() if _key(k) in {"devices", "devicelist", "bounddevices", "data", "items", "text"}
     ]
@@ -84,15 +84,20 @@ def bound_watch(page: dict[str, Any]) -> str | None:
         raise ValueError
     entries = inventories[0]
     if isinstance(entries, dict) and "data" in page:
-        return bound_watch(entries)
-    if "text" in page:
+        entries = _inventory(entries)
+    elif "text" in page:
         entries = _inventory_text(entries)
     if not isinstance(entries, list):
         raise ValueError
-    if page.get("total", len(entries)) != len(entries):
-        raise ValueError
+    for key, value in page.items():
+        if _key(key) in {"total", "totalcount", "totaldevices"} and (type(value) is not int or value != len(entries)):
+            raise ValueError
+    return entries
+
+
+def bound_watch(page: dict[str, Any]) -> str | None:
     watches = []
-    for entry in entries:
+    for entry in _inventory(page):
         name = _name(entry)
         kind = product_type(name)
         if kind == DeviceType.BIKE_COMPUTER:
