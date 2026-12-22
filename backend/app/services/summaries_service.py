@@ -588,7 +588,10 @@ class SummariesService:
                 (result["activity_date"], result.get("provider"), result["source"], result.get("device_model")), {}
             )
             activity_data = activity_lookup.get(result_key, {})
-            intensity_data = intensity_lookup.get(result_key, {})
+            intensity_key = result_key  # fork-provider: coros
+            if result.get("provider") == "coros":  # fork-provider: coros
+                intensity_key = (result["activity_date"], result["source"], None)  # fork-provider: coros
+            intensity_data = intensity_lookup.get(intensity_key, {})  # fork-provider: coros
 
             # Get elevation from workouts
             elevation_meters = workout_data.get("elevation_meters")

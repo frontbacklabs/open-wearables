@@ -28,9 +28,9 @@ def sync(
     db: Session, mocker: MockerFixture, user_id: str, inventory: object, extra: bool = False, day: datetime = DAY
 ) -> None:
     date = day.date().isoformat()
-    readings = [{"timestamp": f"{date}T10:30:00Z", "heartRate": 74}]
+    readings = [{"timestamp": f"{date}T10:30:00Z", "heartRate": 123}]
     if extra:
-        readings.append({"timestamp": f"{date}T10:31:00Z", "heartRate": 75})
+        readings.append({"timestamp": f"{date}T10:31:00Z", "heartRate": 123})
     naps = [{"start": f"{date}T13:00", "end": f"{date}T13:30"}] if extra else []
     pages = {
         "queryDevices": inventory,
@@ -203,3 +203,20 @@ def test_replacement_nap_stays_in_sleep_summary(db: Session, client: TestClient,
     assert summary["total_duration_minutes"] == 510
     assert summary["nap_count"] == 1
     assert summary["source"]["device"] is None
+
+
+def test_mixed_watch_intensity_minutes(db: Session, client: TestClient, mocker: MockerFixture) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, ONE)
+    sync(db, mocker, user.id, TWO, extra=True)
+    response = client.get(
+        f"/api/v1/users/{user.id}/summaries/activity",
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+        params={"start_date": "2026-10-15T00:00:00Z", "end_date": "2026-10-16T00:00:00Z"},
+    )
+    assert response.status_code == 200
+    (summary,) = response.json()["data"]
+    minutes = summary["intensity_minutes"]
+    assert minutes["light"] + minutes["moderate"] + minutes["vigorous"] == 2
+    assert summary["steps"] == 321
+    assert summary["source"]["device"] == WATCH

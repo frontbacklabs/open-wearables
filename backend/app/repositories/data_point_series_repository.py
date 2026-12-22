@@ -1639,12 +1639,16 @@ class DataPointSeriesRepository(
         # Create minute bucket expression
         minute_trunc = func.date_trunc(literal_column("'minute'"), self.model.recorded_at)
 
+        # fork-provider: coros — bucket across models before averaging so each minute counts once.
+        intensity_model = case((DataSource.provider.is_distinct_from(ProviderName.COROS), DataSource.device_model))
+        # end fork-provider: coros
+
         # Subquery: bucket HR data by minute and get avg HR per minute
         minute_bucket = (
             db_session.query(
                 local_date.label("activity_date"),
                 DataSource.source,
-                DataSource.device_model,
+                intensity_model.label("device_model"),  # fork-provider: coros
                 minute_trunc.label("minute_bucket"),
                 func.avg(self.model.value).label("avg_hr_in_minute"),
             )
@@ -1657,7 +1661,7 @@ class DataPointSeriesRepository(
             .group_by(
                 local_date,
                 DataSource.source,
-                DataSource.device_model,
+                intensity_model,  # fork-provider: coros
                 minute_trunc,
             )
             .subquery()
