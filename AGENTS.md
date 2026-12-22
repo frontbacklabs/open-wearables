@@ -569,4 +569,4 @@ fork divergence.
     Keep `_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS` in `backend/app/services/user_service.py`
     longer than the retry window so late deliveries cannot repopulate purged health
     data during normal retries. Candidate for upstreaming.
-43. **Intensity-minute reads (Backend Engineer, FRO-9520).** Keep `get_daily_intensity_minutes` in `backend/app/repositories/data_point_series_repository.py` running one statement per bounded slice of local days. One statement over a whole page of raw heart rate can exceed the 15 s statement timeout. Candidate for upstreaming.
+43. **Intensity-minute reads (Backend Engineer, FRO-9520).** Keep `get_daily_intensity_minutes` in `backend/app/repositories/data_point_series_repository.py` running one statement per bounded slice of local days. One statement over a whole page of raw heart rate can exceed the 15 s statement timeout. Keep the partial covering index `ix_series_sample_heart_rate_covering` for index-only scans and the literal heart-rate type in `_intensity_minutes_slice` so generic plans can prove the index predicate. Candidate for upstreaming.
