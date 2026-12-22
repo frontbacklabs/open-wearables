@@ -53,8 +53,17 @@ least two seconds apart per user and backs off on HTTP 429. COROS publishes a se
 The MCP integration uses polling only.
 
 Structured responses take precedence over text. Incomplete activity identifiers or
-windows are skipped. A nap total alone cannot establish a session. Stress, training
-load and recovery percentage stay in raw responses when S3 capture is enabled.
+windows are skipped. A nap total alone cannot establish a session. OW skips raw S3
+capture for COROS, including stress, training load and recovery percentage.
+
+## Revocation
+
+Disconnecting COROS deletes its stored measurements. An hourly job checks refresh
+tokens by introspection and confirms inactive results with a refresh. Public clients
+refresh after 12 hours since connection or the last refresh. Only an OAuth
+`invalid_grant` refresh rejection triggers automatic revocation. With outgoing webhooks
+enabled, cleanup expunges Svix payloads across the user's providers after 15 minutes,
+which can prevent delivery retries.
 
 ## Future: Partner API transport
 

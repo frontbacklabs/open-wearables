@@ -17,6 +17,7 @@ from app.models import UserConnection
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import AuthenticationMethod, ConnectionStatus
+from app.schemas.enums.provider import PURGE_ON_REVOKE  # fork-provider: coros
 from app.schemas.model_crud.credentials import (
     OAuthState,
     OAuthTokenResponse,
@@ -157,6 +158,13 @@ class BaseOAuthTemplate(ABC):
         more specific reason than ``refresh_failed``.
         """
         connection = self.connection_repo.get_by_user_and_provider(db, user_id, self.provider_name)
+        # begin fork-provider: coros
+        if self.provider_name in PURGE_ON_REVOKE:
+            # Serialize with reauthorization too, which does not take the Redis refresh lock.
+            connection = self.connection_repo.lock_connection(db, user_id, self.provider_name, ConnectionStatus.ACTIVE)
+            if not connection or connection.refresh_token != refresh_token:
+                raise ProviderError(self.provider_name, "OAuth grant changed during refresh")
+        # end fork-provider: coros
         spent_at = connection.updated_at if connection else None
         # The grant belongs to the account the connection is linked to now: a concurrent
         # re-authorization may move the connection to another account before this refresh returns.
@@ -357,6 +365,10 @@ class BaseOAuthTemplate(ABC):
         connection = self.connection_repo.get_by_user_and_provider(db, user_id, self.provider_name)
         if not connection or connection.status == ConnectionStatus.REVOKED:
             return
+        # begin fork-provider: coros
+        if self.provider_name in PURGE_ON_REVOKE:
+            connection.access_token = connection.refresh_token = connection.token_expires_at = None
+        # end fork-provider: coros
         self.connection_repo.mark_as_revoked(db, connection)
         logger.info(
             "Connection revoked",

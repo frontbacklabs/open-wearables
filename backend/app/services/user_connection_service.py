@@ -6,10 +6,16 @@ from app.models import UserConnection
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.user_connection_repository import UserConnectionRepository
+from app.schemas.auth import ConnectionStatus  # fork-provider: coros
 from app.schemas.enums import ProviderName, SdkConnectionOutcome
+from app.schemas.enums.provider import PURGE_ON_REVOKE  # fork-provider: coros
 from app.schemas.model_crud.user_management import UserConnectionCreate, UserConnectionUpdate
 from app.schemas.responses.upload import ConnectionsCoverage, ProviderConnectionCount
-from app.services.outgoing_webhooks.events import on_connection_created, on_connection_revoked
+from app.services.outgoing_webhooks.events import (  # fork-provider: coros
+    on_connection_created,
+    on_connection_revoked,
+    schedule_webhook_payload_deletion,
+)
 from app.services.providers.api_client import get_valid_token
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.services import AppService
@@ -115,6 +121,27 @@ class UserConnectionService(
 
         ``reason`` reaches the log line and the ``connection.revoked`` webhook.
         """
+        # begin fork-provider: coros
+        self._disconnect(db_session, user_id, provider, oauth, reason)
+        if provider in PURGE_ON_REVOKE:
+            self.purge_revoked_data(db_session, user_id, ProviderName(provider))
+
+    def purge_revoked_data(self, db: DbSession, user_id: str, provider: ProviderName) -> int:
+        """Recheck under the row lock held through the data-source delete commit."""
+        if provider not in PURGE_ON_REVOKE or not self.crud.lock_connection(
+            db, user_id, provider.value, ConnectionStatus.REVOKED
+        ):
+            return 0
+        had_scores = self.data_source_crud.has_provider_scores(db, user_id, provider)
+        deleted = self.data_source_crud.delete_user_provider_data(db, user_id, provider)
+        if deleted or had_scores:
+            schedule_webhook_payload_deletion(user_id)
+        return deleted
+
+    def _disconnect(
+        self, db_session: DbSession, user_id: str, provider: str, oauth: BaseOAuthTemplate | None, reason: str
+    ) -> None:
+        # end fork-provider: coros
         if oauth:
             self.deregister_from_provider(db_session, user_id, provider, oauth)
 
@@ -154,7 +181,11 @@ class UserConnectionService(
         dependent event records, series, details and health scores. Returns the number of
         data_source rows deleted. Safe to call on an already-revoked connection.
         """
-        self.disconnect(db_session, user_id, provider, oauth=oauth)
+        # begin fork-provider: coros
+        self._disconnect(db_session, user_id, provider, oauth, "user_disconnected")
+        if provider in PURGE_ON_REVOKE:
+            return self.purge_revoked_data(db_session, user_id, ProviderName(provider))
+        # end fork-provider: coros
         deleted = self.data_source_crud.delete_user_provider_data(db_session, user_id, ProviderName(provider))
         logger.info("Purged provider data sources", provider=provider, user_id=str(user_id), deleted_count=deleted)
         return deleted

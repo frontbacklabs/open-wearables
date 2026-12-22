@@ -239,6 +239,9 @@ def create_celery() -> Celery:
     )
 
     celery_app.conf.beat_schedule = {
+        # begin fork-provider: coros
+        "sweep-revoked": {"task": CeleryTask.SWEEP_REVOKED, "schedule": 3600.0},
+        # end fork-provider: coros
         "sync-all-users-periodic": {
             "task": CeleryTask.SYNC_ALL_USERS,
             "schedule": float(settings.sync_interval_seconds),
