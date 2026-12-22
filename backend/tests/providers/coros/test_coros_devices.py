@@ -1,7 +1,8 @@
 """Synthetic device responses inferred from the guide, exercised against PostgreSQL."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, call
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -285,3 +286,38 @@ def test_replay_after_zone_change(
     assert summary["steps"] == 321
     assert summary["source"]["device"] == WATCH
     assert db.query(SeriesAggregate).count() == 2
+
+
+def test_replay_corrects_legacy_duplicate_day(db: Session, client: TestClient, mocker: MockerFixture) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, NONE)
+    # Legacy imports keyed by UTC midnight could store the same local date twice.
+    original = db.query(SeriesAggregate).filter_by(sum=321).one()
+    metric = original.series_type_definition_id
+    db.add(
+        SeriesAggregate(
+            id=uuid4(),
+            data_source_id=original.data_source_id,
+            series_type_definition_id=original.series_type_definition_id,
+            period_kind=original.period_kind,
+            period_start=original.period_start + timedelta(hours=2),
+            period_end=original.period_end + timedelta(hours=2),
+            zone_offset="-02:00",
+            computed_by=ComputedBy.PROVIDER,
+            sum=100,
+            count=1,
+        )
+    )
+    original.sum = 200
+    db.commit()
+    sync(db, mocker, user.id, ONE)
+    response = client.get(
+        f"/api/v1/users/{user.id}/summaries/activity",
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+        params={"start_date": "2026-10-15T00:00:00Z", "end_date": "2026-10-16T00:00:00Z"},
+    )
+    assert response.status_code == 200
+    (summary,) = response.json()["data"]
+    assert summary["steps"] == 321
+    assert summary["source"]["device"] == WATCH
+    assert db.query(SeriesAggregate).filter_by(series_type_definition_id=metric).count() == 1

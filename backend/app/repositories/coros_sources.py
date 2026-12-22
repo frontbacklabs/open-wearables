@@ -59,20 +59,26 @@ def _reconcile_days(db: DbSession, user_id: str, metric: int, group: list[TimeSe
         LOCAL_DAY.in_(dates),
     ]
     stored = db.execute(
-        select(LOCAL_DAY, DataSource.device_model, DataSource.id, SeriesAggregate.zone_offset)
+        select(LOCAL_DAY, DataSource.device_model, SeriesAggregate.id, SeriesAggregate.zone_offset)
         .select_from(SeriesAggregate)
         .join(DataSource, DataSource.id == SeriesAggregate.data_source_id)
         .where(DataSource.user_id == user_id, DataSource.provider == ProviderName.COROS, *filters)
+        # Keep known attribution and match get_day_rows' latest period for legacy duplicates.
+        .order_by(DataSource.device_model.is_(None), SeriesAggregate.period_start.desc(), SeriesAggregate.id)
     )
-    by_date = {day: (model, source_id, offset) for day, model, source_id, offset in stored}
-    unknown = {source_id for model, source_id, _ in by_date.values() if model is None}
+    by_date = {}
+    duplicates = []
+    for day, model, row_id, offset in stored:
+        if day in by_date:
+            duplicates.append(row_id)
+        else:
+            by_date[day] = (model, row_id, offset)
+    if duplicates:
+        db.execute(delete(SeriesAggregate).where(SeriesAggregate.id.in_(duplicates)))
+    unknown = {row_id for model, row_id, _ in by_date.values() if model is None}
     if unknown and group[0].device_model:
         target = DataSourceRepository().ensure_for_creator(db, group[0])
-        db.execute(
-            update(SeriesAggregate)
-            .where(SeriesAggregate.data_source_id.in_(unknown), *filters)
-            .values(data_source_id=target.id)
-        )
+        db.execute(update(SeriesAggregate).where(SeriesAggregate.id.in_(unknown)).values(data_source_id=target.id))
     for sample, day in zip(group, dates, strict=True):
         if day not in by_date:
             continue
