@@ -31,7 +31,8 @@ def sync(
     date = day.date().isoformat()
     readings = [{"timestamp": f"{date}T10:30:00Z", "heartRate": 123}]
     if extra:
-        readings.append({"timestamp": f"{date}T10:31:00Z", "heartRate": 123})
+        readings.append({"timestamp": f"{date}T10:30:30Z", "heartRate": 144})
+        readings.append({"timestamp": f"{date}T10:31:00Z", "heartRate": 144})
     naps = [{"start": f"{date}T13:00", "end": f"{date}T13:30"}] if extra else []
     pages = {
         "queryDevices": inventory,
@@ -119,7 +120,7 @@ def test_new_reading_does_not_inherit_previous_watch(db: Session, mocker: Mocker
     sync(db, mocker, user.id, ONE)
     sync(db, mocker, user.id, TWO, extra=True)
     readings = db.query(DataSource.device_model).join(SeriesSample).order_by(SeriesSample.recorded_at)
-    assert readings.all() == [(WATCH,), (None,)]
+    assert readings.all() == [(WATCH,), (None,), (None,)]
 
 
 @pytest.mark.parametrize("tool", ["queryDevices", "queryActivityDetail"])
@@ -218,6 +219,7 @@ def test_mixed_watch_intensity_minutes(db: Session, client: TestClient, mocker: 
     )
     assert response.status_code == 200
     (summary,) = response.json()["data"]
+    assert summary["heart_rate"] == {"min_bpm": 123, "max_bpm": 144, "avg_bpm": 137}
     minutes = summary["intensity_minutes"]
     assert minutes["light"] + minutes["moderate"] + minutes["vigorous"] == 2
     assert summary["steps"] == 321
@@ -244,7 +246,7 @@ def test_archived_rollup_survives_partial_replay(db: Session, mocker: MockerFixt
     )
     sync(db, mocker, user.id, ONE)
     aggregate = db.query(SeriesAggregate).filter_by(computed_by=ComputedBy.OPEN_WEARABLES).one()
-    assert aggregate.count == 2
+    assert aggregate.count == 3
     assert db.query(SeriesSample).one().data_source_id == aggregate.data_source_id
 
 
