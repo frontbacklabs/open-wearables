@@ -230,7 +230,7 @@ def test_mixed_watch_intensity_minutes(db: Session, client: TestClient, mocker: 
     minutes = summary["intensity_minutes"]
     assert minutes["light"] + minutes["moderate"] + minutes["vigorous"] == 2
     assert summary["steps"] == 321
-    assert summary["source"]["device"] == WATCH
+    assert summary["source"]["device"] is None
 
 
 @pytest.mark.parametrize("boundary", ["global", "source"])

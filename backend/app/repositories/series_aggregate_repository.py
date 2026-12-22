@@ -648,12 +648,10 @@ def daily_activity(
     sum_keys = {get_series_type_id(series_type): key for series_type, key in _ACTIVITY_SUMS.items()}
     results: list[ActivityAggregateResult] = []
     for (day, provider, source, device_model, device_type), day_rows in days.items():
-        # fork-provider: coros — credit the daily totals when their attribution is unambiguous.
+        # fork-provider: coros — credit a model only when all metrics on the day agree.
         if provider == ProviderName.COROS:
-            totals = [r for r in day_rows if r.series_type_definition_id != heart_rate_id]
             devices = {
-                (sources[r.data_source_id].device_model, sources[r.data_source_id].device_type)
-                for r in totals or day_rows
+                (sources[r.data_source_id].device_model, sources[r.data_source_id].device_type) for r in day_rows
             }
             if len(devices) == 1:
                 device_model, device_type = devices.pop()
