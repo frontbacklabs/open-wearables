@@ -329,7 +329,9 @@ def test_replay_corrects_legacy_duplicate_day(db: Session, client: TestClient, m
     assert db.query(SeriesAggregate).filter_by(series_type_definition_id=metric).count() == 1
 
 
-@pytest.mark.parametrize("rollup", ["raw", "archived", "late", "shortened"])
+@pytest.mark.parametrize(
+    "rollup", ["raw", "archived", "late", "shortened", "missing_marker", "first_rollup", "fall_back"]
+)
 def test_partial_sleep_replay_keeps_all_readings(
     db: Session, client: TestClient, mocker: MockerFixture, rollup: str
 ) -> None:
@@ -349,12 +351,28 @@ def test_partial_sleep_replay_keeps_all_readings(
     sync(db, mocker, user.id, ONE, overnight=True)
     if rollup != "raw":
         watch = db.query(DataSource).filter_by(device_model=WATCH).one()
-        SeriesRollupRepository().roll_up(db, original.id, [DAY.date()])
+        if rollup == "fall_back":
+            # Local 23:30 falls past the day boundary computed with the earlier offset.
+            db.query(SeriesSample).filter_by(data_source_id=original.id).update({"zone_offset": "-04:30"})
+            db.add(
+                SeriesSample(
+                    data_source_id=original.id,
+                    recorded_at=DAY - timedelta(hours=10),
+                    zone_offset="-03:30",
+                    series_type_definition_id=1,
+                    value=90,
+                )
+            )
+            db.query(EventRecord).one().start_datetime = DAY.replace(hour=3, minute=45)
+            db.commit()
+        SeriesRollupRepository().roll_up(db, original.id, [DAY.date() - timedelta(days=1), DAY.date()])
         if rollup == "shortened":
             db.query(EventRecord).one().start_datetime = DAY.replace(hour=4, minute=30)
             db.commit()
         else:
             db.query(SeriesSample).filter_by(data_source_id=original.id).delete()
+            if rollup == "first_rollup":
+                db.query(EventRecordAggregate).delete()
             if rollup == "late":
                 db.add(
                     SeriesSample(
@@ -364,11 +382,13 @@ def test_partial_sleep_replay_keeps_all_readings(
             db.commit()
             mocker.patch(
                 "app.integrations.rollup_queue.source_deleted_before",
-                side_effect=lambda source: DAY.date() + timedelta(days=1) if source == original.id else None,
+                side_effect=lambda source: (
+                    DAY.date() + timedelta(days=1) if source == original.id and rollup != "missing_marker" else None
+                ),
             )
         SeriesRollupRepository().roll_up(db, watch.id, [DAY.date()])
         db.commit()
-        assert db.query(EventRecordAggregate).one().count == (1 if rollup == "shortened" else 2)
+        assert db.query(EventRecordAggregate).one().count == (1 if rollup in {"shortened", "first_rollup"} else 2)
     response = client.get(
         f"/api/v1/users/{user.id}/summaries/sleep",
         headers=api_key_headers(ApiKeyFactory().plain_key),
@@ -376,7 +396,7 @@ def test_partial_sleep_replay_keeps_all_readings(
     )
     assert response.status_code == 200
     (summary,) = response.json()["data"]
-    assert summary["avg_heart_rate_bpm"] == (60 if rollup == "shortened" else 70)
+    assert summary["avg_heart_rate_bpm"] == (60 if rollup in {"shortened", "first_rollup"} else 70)
 
 
 @pytest.mark.parametrize("unavailable", [False, True])

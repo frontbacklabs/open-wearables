@@ -264,9 +264,8 @@ class SeriesRollupRepository:
         for row in db_session.execute(
             _SESSION_STATS, {"record_ids": list(sessions), "source_ids": source_ids}
         ):  # fork-provider: coros
-            if (row.record_id, row.series_type_definition_id) in archived:  # fork-provider: coros
-                continue
-            rows[not sessions[row.record_id].frozen].append(
+            key = (row.record_id, row.series_type_definition_id)  # fork-provider: coros
+            rows[not sessions[row.record_id].frozen and key not in archived].append(  # fork-provider: coros
                 {
                     "record_id": row.record_id,
                     "series_type_definition_id": row.series_type_definition_id,
@@ -289,19 +288,30 @@ class SeriesRollupRepository:
 # applies to metrics rolled up on a deleted local day that intersects this sleep.
 def _archived_sleep_metrics(db: DbSession, sources: list[UUID], records: list[UUID]) -> set[tuple[UUID, int]]:
     # Let an unavailable watermark abort the batch before retention deletes any samples.
-    cutoffs = {source: day for source in sources if (day := rollup_queue.source_deleted_before(source))}
-    if not cutoffs:
-        return set()
-    query = text("""
+    cutoffs = [rollup_queue.source_deleted_before(source) or date.min for source in sources]
+    # Retention commits the deletion before writing the watermark. Also check for missing
+    # samples on the source's local day. A clock change can move its last reading past
+    # period_end, which uses the first reading's offset for the entire day.
+    query = text(f"""
         SELECT DISTINCT er.id, a.series_type_definition_id
         FROM unnest(CAST(:sources AS uuid[]), CAST(:cutoffs AS date[])) AS deleted(source_id, cutoff)
         JOIN series_aggregate a ON a.data_source_id = deleted.source_id
             AND a.computed_by = 'open_wearables' AND a.period_kind = 'day'
-            AND ((a.period_start AT TIME ZONE 'UTC') + a.zone_offset::interval)::date < deleted.cutoff
-        JOIN event_record er ON a.period_start <= er.end_datetime AND a.period_end > er.start_datetime
-        WHERE er.id = ANY(:records)
+        CROSS JOIN LATERAL (
+            SELECT ((a.period_start AT TIME ZONE 'UTC') + a.zone_offset::interval)::date AS day
+        ) local_day
+        JOIN event_record er ON a.period_start <= er.end_datetime
+            AND a.period_end + interval '2 hours' > er.start_datetime
+        WHERE er.id = ANY(:records) AND (local_day.day < deleted.cutoff OR a.count > (
+            SELECT count(*) FROM series_sample s
+            WHERE s.data_source_id = a.data_source_id
+                AND s.series_type_definition_id = a.series_type_definition_id
+                AND s.recorded_at >= a.period_start - interval '2 hours'
+                AND s.recorded_at < a.period_end + interval '2 hours'
+                AND {sample_day_sql("s")} = local_day.day
+        ))
     """)
-    params = {"sources": list(cutoffs), "cutoffs": list(cutoffs.values()), "records": records}
+    params = {"sources": sources, "cutoffs": cutoffs, "records": records}
     return {(record, metric) for record, metric in db.execute(query, params)}
 
 
