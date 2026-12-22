@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import UniqueConstraint
+from sqlalchemy import Index, UniqueConstraint, text
 from sqlalchemy.orm import Mapped
 
 from app.database import BaseDbModel
@@ -23,6 +23,13 @@ class SeriesSample(BaseDbModel):
             "series_type_definition_id",
             "recorded_at",
             name="uq_series_sample_source_type_time",
+        ),
+        Index(
+            "ix_series_sample_heart_rate_covering",
+            "data_source_id",
+            "recorded_at",
+            postgresql_include=["value", "zone_offset"],
+            postgresql_where=text("series_type_definition_id = 1"),
         ),
     )
     # No primary key in the table: the unique key identifies a row, the ORM maps it as one.

@@ -1662,7 +1662,8 @@ class DataPointSeriesRepository(
         moderate_max: int,
         vigorous_max: int,
     ) -> list[IntensityMinutesResult]:
-        hr_id = get_series_type_id(SeriesType.heart_rate)
+        # Generic prepared plans need the literal to prove the partial index predicate.
+        hr_id = literal(get_series_type_id(SeriesType.heart_rate), literal_execute=True)
 
         local_date = cast(
             self.model.recorded_at + cast(func.coalesce(self.model.zone_offset, "+00:00"), Interval),
