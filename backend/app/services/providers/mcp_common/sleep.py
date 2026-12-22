@@ -27,6 +27,7 @@ from app.repositories.sample_owners import SAMPLE_KEY, SAMPLE_ORDER
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.schemas.enums import (
     ComputedBy,
+    DeviceType,  # fork-provider: coros
     EventCategory,
     HealthScoreCategory,
     PeriodKind,
@@ -198,7 +199,9 @@ class SleepData(Base247DataTemplate):
         for night in nights:
             for session in night.sessions:
                 record, detail = session.records(user_id, self.provider_name, self.display_name)
-                record.device_model = device_model  # fork-provider: coros
+                if device_model:  # fork-provider: coros
+                    record.device_model = device_model  # fork-provider: coros
+                    record.device_type = DeviceType.WATCH  # fork-provider: coros
                 # Confirmed naps cannot be the classifier's main sleep.
                 if session.nap is not True:
                     asleep = detail.sleep_total_duration_minutes

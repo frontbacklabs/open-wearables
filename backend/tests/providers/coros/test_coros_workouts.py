@@ -41,6 +41,10 @@ Calories: 372 kcal"""
         ({"text": "Recording Device: PACE 3\nRecording Device: NOMAD"}, None),
         ({"text": "Linked Gear:\n  Device: PACE 3"}, None),
         ({"text": "Part 1: Device: PACE 3\nPart 2: Device: VERTIX 2"}, None),
+        ({"recordingDevice": "COROS DURA"}, "COROS DURA"),
+        ({"recordingDevice": "PACE 3 SN12345678"}, None),
+        ({"text": "Recording Device: Ryan's PACE 3"}, None),
+        ({"recordingDevice": "PACE 3 (Ryan)"}, None),
         (ProviderError("coros"), None),
         (TimeoutError(), None),
     ],
@@ -77,6 +81,8 @@ def test_workouts(db: Session, client: TestClient, detail: object, expected: str
     assert response.status_code == 200
     (workout,) = response.json()["data"]
     assert workout["source"].get("device") == expected
+    if expected == "COROS DURA":
+        assert workout["source"]["device_type"] == "bike_computer"
     assert record.external_id == "fixture"
     assert record.type == "other"
     assert record.start_datetime == datetime(2026, 10, 3, 6, tzinfo=UTC)

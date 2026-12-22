@@ -489,7 +489,7 @@ fork divergence.
     rule 9, including `services/providers/mcp_common/`, the callback issuer check,
     `scripts/register_mcp_oauth_client.py` and optional buildspec secrets. COROS also
     needs its separate OAuth resource host and read guard because its scope grants
-    writes. Keep COROS recording-watch and single-bound-watch parsing in `coros/devices.py`,
+    writes. Keep COROS recording-device and single-bound-watch parsing in `coros/devices.py`,
     per-reading matching in `coros_sources.reconcile_samples` and event reassignment in
     `EventRecordRepository._refresh_from` to preserve model credit without duplicating totals.
     All three need

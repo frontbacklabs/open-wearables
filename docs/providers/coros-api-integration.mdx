@@ -47,9 +47,10 @@ UTC for unzoned data. Confirm local day boundaries and field units during rollou
 | `queryHeartRateTimeSeries` | Timestamped heart rate in bpm |
 | `querySportRecords`, `queryActivitySummary` | Activity ID, sport, UTC interval, duration, meters, kcal, average and maximum bpm |
 
-The source device comes from the recording watch in `queryActivityDetail` for each workout.
+Only whole COROS product names qualify for source metadata. Each workout uses the
+recording device from `queryActivityDetail`, including the DURA bike computer.
 For sleep, HRV, heart rate and daily totals, one `queryDevices` lookup per pull must identify
-exactly one watch and only known accessories alongside it. Ambiguous or unavailable models
+exactly one watch and only known accessories alongside it. A bound DURA rules out attribution. Ambiguous or unavailable models
 stay null. Replays retain previously known models. Verify both response formats on a real
 account before rollout.
 

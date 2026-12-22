@@ -24,16 +24,19 @@ TWO = {"devices": [WATCH, "VERTIX 2"]}
 NONE = {"devices": []}
 
 
-def sync(db: Session, mocker: MockerFixture, user_id: str, inventory: object, extra: bool = False) -> None:
-    readings = [{"timestamp": "2026-10-15T10:30:00Z", "heartRate": 74}]
+def sync(
+    db: Session, mocker: MockerFixture, user_id: str, inventory: object, extra: bool = False, day: datetime = DAY
+) -> None:
+    date = day.date().isoformat()
+    readings = [{"timestamp": f"{date}T10:30:00Z", "heartRate": 74}]
     if extra:
-        readings.append({"timestamp": "2026-10-15T10:31:00Z", "heartRate": 75})
+        readings.append({"timestamp": f"{date}T10:31:00Z", "heartRate": 75})
     pages = {
         "queryDevices": inventory,
-        "querySleepOverview": {"date": "20261015", "start": "2026-10-15T01:00", "end": "2026-10-15T09:00"},
+        "querySleepOverview": {"date": date, "start": f"{date}T01:00", "end": f"{date}T09:00"},
         "querySleepStages": {"stages": []},
-        "queryDailyHealthData": {"date": "20261015", "steps": 321},
-        "querySleepHrv": {"date": "20261015", "averageHrv": 41},
+        "queryDailyHealthData": {"date": date, "steps": 321},
+        "querySleepHrv": {"date": date, "averageHrv": 41},
         "queryHeartRateTimeSeries": {"samples": readings},
     }
 
@@ -46,7 +49,7 @@ def sync(db: Session, mocker: MockerFixture, user_id: str, inventory: object, ex
     calls = mocker.patch.object(CorosClient, "call", side_effect=respond)
     data = CorosStrategy().data_247
     assert data
-    result = data.load_and_save_all(db, user_id, DAY, DAY)
+    result = data.load_and_save_all(db, user_id, day, day)
     assert not result.failures
     assert calls.call_args_list.count(call("queryDevices")) == 1
     mocker.stop(calls)
@@ -58,6 +61,13 @@ def sync(db: Session, mocker: MockerFixture, user_id: str, inventory: object, ex
         (ONE, WATCH),
         ({"text": "Bound Devices:\n1. Device Name: APEX 2 Pro\n2. POD 2\n3. COROS Heart Rate Monitor"}, "APEX 2 Pro"),
         ({"data": [{"device_model": "NOMAD"}, {"name": "POD"}]}, "NOMAD"),
+        ({"devices": ["APEX 2 Pro 46mm"]}, "APEX 2 Pro 46mm"),
+        ({"devices": ["DURA"]}, None),
+        ({"devices": [WATCH, "COROS DURA"]}, None),
+        ({"devices": [WATCH, "Ryan's PACE 3"]}, None),
+        ({"devices": ["PACE 3 (Ryan)"]}, None),
+        ({"devices": ["PACE 3 SN12345678"]}, None),
+        ({"devices": ["PACE 12345678"]}, None),
         (TWO, None),
         ({"devices": [WATCH, WATCH]}, None),
         (NONE, None),
@@ -116,7 +126,7 @@ def test_required_errors_propagate(mocker: MockerFixture, tool: str, error: type
     client = CorosClient(MagicMock(), "fixture", MagicMock(provider_name="coros"))
     mocker.patch.object(client, "call", side_effect=error("coros"))
     with pytest.raises(error):
-        client.watch_model(tool)
+        client.device_model(tool)
 
 
 def test_garmin_still_distinguishes_unknown_model(db: Session) -> None:
@@ -134,8 +144,8 @@ def test_malformed_page_warns_without_payload(mocker: MockerFixture, tool: str) 
     client.request_id = 1
     mocker.patch.object(client, "_post", return_value={"structuredContent": {"unexpected": WATCH}})
     warning = mocker.patch("app.services.providers.coros.client.logger.warning")
-    assert client.watch_model(tool) is None
-    warning.assert_called_once_with("Optional watch lookup failed", provider="coros", tool=tool)
+    assert client.device_model(tool) is None
+    warning.assert_called_once_with("Optional device lookup failed", provider="coros", tool=tool)
 
 
 @pytest.mark.parametrize("tool", ["queryDevices", "querySleepOverview"])
@@ -150,3 +160,29 @@ def test_auth_rejection_reaches_sync_step(db: Session, mocker: MockerFixture, to
     assert data
     result = data.load_and_save_all(db, UserFactory().id, DAY, DAY)
     assert result.outcomes["sleep"].error_code == "http_401"
+
+
+def test_replacement_keeps_history(db: Session, client: TestClient, mocker: MockerFixture) -> None:
+    user = UserFactory()
+    replacement = {"devices": ["COROS PACE 4"]}
+    sync(db, mocker, user.id, ONE)
+    sync(db, mocker, user.id, replacement)
+    sync(db, mocker, user.id, replacement, day=DAY.replace(day=16))
+    assert db.query(SeriesAggregate).count() == 4
+    assert db.query(SeriesSample).count() == 2
+    assert db.query(EventRecord).count() == 2
+    for model in (WATCH, "COROS PACE 4"):
+        source = db.query(DataSource).filter_by(device_model=model).one()
+        assert db.query(SeriesAggregate).filter_by(data_source_id=source.id).count() == 2
+        assert db.query(SeriesSample).filter_by(data_source_id=source.id).count() == 1
+        assert db.query(EventRecord).filter_by(data_source_id=source.id).count() == 1
+    response = client.get(
+        f"/api/v1/users/{user.id}/summaries/activity",
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+        params={"start_date": "2026-10-15T00:00:00Z", "end_date": "2026-10-17T00:00:00Z"},
+    )
+    assert response.status_code == 200
+    assert sorted((row["date"], row["steps"], row["source"]["device"]) for row in response.json()["data"]) == [
+        ("2026-10-15", 321, WATCH),
+        ("2026-10-16", 321, "COROS PACE 4"),
+    ]

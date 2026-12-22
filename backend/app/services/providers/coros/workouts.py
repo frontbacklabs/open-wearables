@@ -39,7 +39,7 @@ class CorosWorkouts(BaseWorkoutsTemplate):
             seen.add(activity.label_id)
             summary = client.call("queryActivitySummary", labelId=activity.label_id, sportType=activity.sport_type)
             metrics = next(mcp_parse.rows(summary), {})
-            model = client.watch_model("queryActivityDetail", labelId=activity.label_id, sportType=activity.sport_type)
+            model = client.device_model("queryActivityDetail", labelId=activity.label_id, sportType=activity.sport_type)
             result.append(
                 {
                     **row,

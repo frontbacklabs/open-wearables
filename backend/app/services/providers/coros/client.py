@@ -40,14 +40,14 @@ class CorosClient(MCPClient):
     def decode_text(self, content: list[Json]) -> Json:
         return mcp_parse.decode(content)
 
-    def watch_model(self, tool: str, **arguments: Any) -> str | None:
+    def device_model(self, tool: str, **arguments: Any) -> str | None:
         try:
             page = self.call(tool, **arguments)
-            return devices.bound_watch(page) if tool == "queryDevices" else devices.recording_watch(page)
+            return devices.bound_watch(page) if tool == "queryDevices" else devices.recording_model(page)
         except (ProviderAuthRejectedError, ProviderRateLimitError, ProviderConnectionError):
             raise
         except Exception:
-            logger.warning("Optional watch lookup failed", provider="coros", tool=tool)
+            logger.warning("Optional device lookup failed", provider="coros", tool=tool)
             return None
 
     def records(self, tool: str, start: datetime, end: datetime) -> Iterator[Json]:

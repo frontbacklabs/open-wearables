@@ -10,7 +10,7 @@ from app.integrations.rollup_queue import mark_dirty_days
 from app.models import DataSource, SeriesAggregate, SeriesSample
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.series_aggregate_repository import LOCAL_DAY
-from app.schemas.enums import ComputedBy, PeriodKind, ProviderName, get_series_type_id
+from app.schemas.enums import ComputedBy, DeviceType, PeriodKind, ProviderName, get_series_type_id
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
 from app.utils.dates import local_date
 
@@ -24,6 +24,8 @@ def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampl
     model = samples[0].device_model
     by_series: dict[tuple[int, bool], list[TimeSeriesSampleCreate]] = defaultdict(list)
     for sample in samples:
+        if model:
+            sample.device_type = DeviceType.WATCH
         by_series[get_series_type_id(sample.series_type), sample.period is not None].append(sample)
 
     # A daily value and an instantaneous HR sample can share both metric and timestamp.
@@ -79,4 +81,6 @@ def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampl
                 )
                 mark_dirty_days(db, [(unknown_source, day) for day in days])
         for sample, when in zip(group, times, strict=True):
-            sample.device_model = known.get(when, model)
+            if when in known:
+                sample.device_model = known[when]
+                sample.device_type = DeviceType.WATCH

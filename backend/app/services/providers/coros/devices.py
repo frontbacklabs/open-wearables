@@ -3,10 +3,13 @@
 import re
 from typing import Any
 
-from app.services.providers.coros.mapping import Row
+from app.schemas.enums import DeviceType
 
-_WATCH = re.compile(r"(?:COROS +)?(?:PACE|APEX|VERTIX|NOMAD)(?: *\d+S?)?(?: +(?:Pro|Plus|Sport|Edition|\d+mm))*", re.I)
-_ACCESSORY = re.compile(r"(?:COROS +)?(?:POD(?: *\d+)?|Heart[ -]Rate Monitor)", re.I)
+_PRODUCT = re.compile(
+    r"(?:COROS +)?(PACE|APEX|VERTIX|NOMAD|DURA)(?: +[0-9]{1,2}[A-Z]?)?(?: +Pro)?(?: +[0-9]{2}mm)?",
+    re.I | re.ASCII,
+)
+_ACCESSORY = re.compile(r"(?:COROS +)?(?:POD(?: *[0-9]{1,2})?|Heart[ -]Rate Monitor)", re.I | re.ASCII)
 _NAMES = {"name", "model", "devicename", "devicemodel", "modelname"}
 _RECORDERS = {
     "recordingdevice",
@@ -29,6 +32,12 @@ _PARTS = {
     "multisport",
     "sports",
 }
+
+
+def product_type(name: str | None) -> DeviceType | None:
+    if not name or not (match := _PRODUCT.fullmatch(name)):
+        return None
+    return DeviceType.BIKE_COMPUTER if match[1].upper() == "DURA" else DeviceType.WATCH
 
 
 def _key(label: str) -> str:
@@ -67,7 +76,7 @@ def _inventory_text(text: str) -> list[str]:
     return names
 
 
-def bound_watch(page: Row) -> str | None:
+def bound_watch(page: dict[str, Any]) -> str | None:
     inventories = [
         v for k, v in page.items() if _key(k) in {"devices", "devicelist", "bounddevices", "data", "items", "text"}
     ]
@@ -85,7 +94,10 @@ def bound_watch(page: Row) -> str | None:
     watches = []
     for entry in entries:
         name = _name(entry)
-        if _WATCH.fullmatch(name):
+        kind = product_type(name)
+        if kind == DeviceType.BIKE_COMPUTER:
+            return None
+        if kind == DeviceType.WATCH:
             watches.append(name)
         elif not _ACCESSORY.fullmatch(name):
             raise ValueError
@@ -131,9 +143,9 @@ def _recorders(detail: Any) -> list[str]:
     return names
 
 
-def recording_watch(page: Row) -> str | None:
+def recording_model(page: dict[str, Any]) -> str | None:
     names = set(_recorders(page))
     if len(names) != 1:
         return None
     name = names.pop()
-    return name if _WATCH.fullmatch(name) else None
+    return name if product_type(name) else None

@@ -57,7 +57,7 @@ class Coros247Data(SleepData):
         run = self.sync_run(db, user_id)
         model = None
         with run.step("sleep", commit=True) as step:
-            model = CorosClient(db, user_id, self.oauth).watch_model("queryDevices")
+            model = CorosClient(db, user_id, self.oauth).device_model("queryDevices")
             nights = self.process_sleep_data(db, user_id, start, end)
             step.record(self._save(db, user_id, [item["night"] for item in nights if item], device_model=model))
         client = CorosClient(db, user_id, self.oauth)

@@ -15,6 +15,7 @@ from app.schemas.model_crud.activities import CalendarPeriod, EventRecordCreate,
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
 from app.schemas.providers.coros import Activity
 from app.services.providers.coros.coverage import SERIES
+from app.services.providers.coros.devices import product_type
 from app.utils.dates import offset_of
 
 Row = dict[str, Any]
@@ -182,13 +183,16 @@ def workout(row: Row, user_id: str) -> tuple[EventRecordCreate, EventRecordDetai
     if not 0 < elapsed <= 2**31 - 1:
         raise ValueError("Invalid activity duration")
     duration = number(row.get("durationSeconds"), elapsed)
+    model = row.get("_recording_model")
+    device_type = product_type(model)
     record = EventRecordCreate(
         id=uuid4(),
         external_id=activity.label_id,
         user_id=user_id,
         source="coros",
         source_name="COROS",
-        device_model=row.get("_recording_model"),
+        device_model=model if device_type else None,
+        device_type=device_type,
         category=EventCategory.WORKOUT,
         type=get_unified_workout_type(activity.sport_type).value,
         start_datetime=start,
