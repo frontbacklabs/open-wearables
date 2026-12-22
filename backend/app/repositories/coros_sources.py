@@ -1,18 +1,31 @@
 """Match COROS replays before the normal source-keyed sample and daily upserts."""
 
 from collections import defaultdict
+from datetime import date
+from uuid import UUID
 
-from sqlalchemy import DateTime, any_, cast, delete, select, update
+from sqlalchemy import DateTime, all_, any_, cast, delete, select, update
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from app.database import DbSession
-from app.integrations.rollup_queue import mark_dirty_days
+from app.integrations import rollup_queue
 from app.models import DataSource, SeriesAggregate, SeriesSample
+from app.repositories.archival_repository import ArchivalSettingRepository
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.schemas.enums import ComputedBy, DeviceType, PeriodKind, ProviderName, get_series_type_id
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
 from app.utils.dates import local_date
+
+
+def _frozen_before(db: DbSession, source_id: UUID) -> date:
+    # A retention batch may have removed this source's samples before the global cutoff advances.
+    try:
+        partial = rollup_queue.source_deleted_before(source_id)
+    except Exception:
+        # If retention status is unavailable, leave the original attribution intact.
+        return date.max
+    return max(partial or date.min, ArchivalSettingRepository().deleted_before(db) or date.min)
 
 
 def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampleCreate]) -> None:
@@ -42,7 +55,7 @@ def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampl
                 [SeriesAggregate.period_kind == PeriodKind.DAY, SeriesAggregate.computed_by == ComputedBy.PROVIDER]
             )
         stored = db.execute(
-            select(stamp, DataSource.device_model, DataSource.id)
+            select(stamp, DataSource.device_model, DataSource.id, table.zone_offset)
             .select_from(table)
             .join(DataSource, DataSource.id == table.data_source_id)
             .where(
@@ -52,14 +65,23 @@ def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampl
                 *filters,
             )
         )
-        known = {}
+        stored_models = {}
         unknown_source = None
-        for when, previous, source_id in stored:
+        frozen_before = None
+        for when, previous, source_id, offset in stored:
             if previous:
-                known[when] = previous
-            else:
-                unknown_source = source_id
+                stored_models[when] = previous
+                continue
+            if not daily:
+                if frozen_before is None:
+                    frozen_before = _frozen_before(db, source_id)
+                if local_date(when, offset) < frozen_before:
+                    stored_models[when] = None
+                    continue
+            unknown_source = source_id
         if model and unknown_source:
+            if frozen_before and frozen_before > date.min:
+                filters.append(stamp != all_(cast(list(stored_models), ARRAY(DateTime(timezone=True)))))
             target = sources.ensure_for_creator(db, group[0])
             move = (
                 update(table).where(table.data_source_id == unknown_source, *filters).values(data_source_id=target.id)
@@ -79,8 +101,8 @@ def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampl
                         LOCAL_DAY.in_(days),
                     )
                 )
-                mark_dirty_days(db, [(unknown_source, day) for day in days])
+                rollup_queue.mark_dirty_days(db, [(unknown_source, day) for day in days])
         for sample, when in zip(group, times, strict=True):
-            if when in known:
-                sample.device_model = known[when]
-                sample.device_type = DeviceType.WATCH
+            if when in stored_models:
+                sample.device_model = stored_models[when]
+                sample.device_type = DeviceType.WATCH if stored_models[when] else None

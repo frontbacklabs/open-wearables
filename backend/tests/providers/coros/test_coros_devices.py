@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.models import DataSource, EventRecord, SeriesAggregate, SeriesSample
 from app.repositories.data_source_repository import DataSourceRepository
-from app.schemas.enums import ProviderName
+from app.repositories.series_rollup_repository import SeriesRollupRepository
+from app.schemas.enums import ComputedBy, ProviderName
 from app.services.providers.coros.client import CorosClient
 from app.services.providers.coros.strategy import CorosStrategy
 from app.utils.exceptions import ProviderAuthRejectedError, ProviderError, ProviderRateLimitError
@@ -220,3 +221,27 @@ def test_mixed_watch_intensity_minutes(db: Session, client: TestClient, mocker: 
     assert minutes["light"] + minutes["moderate"] + minutes["vigorous"] == 2
     assert summary["steps"] == 321
     assert summary["source"]["device"] == WATCH
+
+
+@pytest.mark.parametrize("boundary", ["global", "source"])
+def test_archived_rollup_survives_partial_replay(db: Session, mocker: MockerFixture, boundary: str) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, NONE, extra=True)
+    source = db.query(DataSource).one()
+    SeriesRollupRepository().roll_up(db, source.id, [DAY.date()])
+    db.query(SeriesSample).delete()
+    db.commit()
+    # A late partial upload arrives before the model becomes known.
+    sync(db, mocker, user.id, NONE)
+    cutoff = DAY.replace(day=16).date()
+    mocker.patch(
+        "app.repositories.archival_repository.ArchivalSettingRepository.deleted_before",
+        return_value=cutoff if boundary == "global" else None,
+    )
+    mocker.patch(
+        "app.integrations.rollup_queue.source_deleted_before", return_value=cutoff if boundary == "source" else None
+    )
+    sync(db, mocker, user.id, ONE)
+    aggregate = db.query(SeriesAggregate).filter_by(computed_by=ComputedBy.OPEN_WEARABLES).one()
+    assert aggregate.count == 2
+    assert db.query(SeriesSample).one().data_source_id == aggregate.data_source_id
