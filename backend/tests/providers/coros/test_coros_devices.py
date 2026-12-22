@@ -329,9 +329,9 @@ def test_replay_corrects_legacy_duplicate_day(db: Session, client: TestClient, m
     assert db.query(SeriesAggregate).filter_by(series_type_definition_id=metric).count() == 1
 
 
-@pytest.mark.parametrize("rollup", [False, True])
+@pytest.mark.parametrize("rollup", ["raw", "archived", "late", "shortened"])
 def test_partial_sleep_replay_keeps_all_readings(
-    db: Session, client: TestClient, mocker: MockerFixture, rollup: bool
+    db: Session, client: TestClient, mocker: MockerFixture, rollup: str
 ) -> None:
     user = UserFactory()
     sync(db, mocker, user.id, NONE, overnight=True)
@@ -347,18 +347,28 @@ def test_partial_sleep_replay_keeps_all_readings(
     )
     db.commit()
     sync(db, mocker, user.id, ONE, overnight=True)
-    if rollup:
+    if rollup != "raw":
         watch = db.query(DataSource).filter_by(device_model=WATCH).one()
         SeriesRollupRepository().roll_up(db, original.id, [DAY.date()])
-        db.query(SeriesSample).filter_by(data_source_id=original.id).delete()
-        db.commit()
-        mocker.patch(
-            "app.integrations.rollup_queue.source_deleted_before",
-            side_effect=lambda source: DAY.date() + timedelta(days=1) if source == original.id else None,
-        )
+        if rollup == "shortened":
+            db.query(EventRecord).one().start_datetime = DAY.replace(hour=4, minute=30)
+            db.commit()
+        else:
+            db.query(SeriesSample).filter_by(data_source_id=original.id).delete()
+            if rollup == "late":
+                db.add(
+                    SeriesSample(
+                        data_source_id=watch.id, recorded_at=DAY.replace(hour=6), series_type_definition_id=1, value=100
+                    )
+                )
+            db.commit()
+            mocker.patch(
+                "app.integrations.rollup_queue.source_deleted_before",
+                side_effect=lambda source: DAY.date() + timedelta(days=1) if source == original.id else None,
+            )
         SeriesRollupRepository().roll_up(db, watch.id, [DAY.date()])
         db.commit()
-        assert db.query(EventRecordAggregate).one().count == 2
+        assert db.query(EventRecordAggregate).one().count == (1 if rollup == "shortened" else 2)
     response = client.get(
         f"/api/v1/users/{user.id}/summaries/sleep",
         headers=api_key_headers(ApiKeyFactory().plain_key),
@@ -366,7 +376,7 @@ def test_partial_sleep_replay_keeps_all_readings(
     )
     assert response.status_code == 200
     (summary,) = response.json()["data"]
-    assert summary["avg_heart_rate_bpm"] == 70
+    assert summary["avg_heart_rate_bpm"] == (60 if rollup == "shortened" else 70)
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
@@ -381,12 +391,14 @@ def test_complete_sleep_correction_survives_unrelated_retention(
     repo.roll_up(db, watch.id, [DAY.date()])
     db.commit()
     db.query(SeriesSample).filter_by(recorded_at=DAY.replace(hour=5)).update({"value": 76})
-    mocker.patch(
-        "app.integrations.rollup_queue.source_deleted_before",
-        side_effect=ConnectionError
-        if unavailable
-        else lambda source: None if source == watch.id else DAY.date() + timedelta(days=6),
-    )
+    db.commit()
+    watermark = mocker.patch("app.integrations.rollup_queue.source_deleted_before")
+    if unavailable:
+        watermark.side_effect = ConnectionError
+        with pytest.raises(ConnectionError):
+            repo.roll_up(db, watch.id, [DAY.date()])
+        db.rollback()
+    watermark.side_effect = lambda source: None if source == watch.id else DAY.date() + timedelta(days=6)
     repo.roll_up(db, watch.id, [DAY.date()])
     db.commit()
     assert db.query(EventRecordAggregate).one().avg == 76

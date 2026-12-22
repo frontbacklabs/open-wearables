@@ -6,6 +6,7 @@ from sqlalchemy import Row, select, text
 
 from app.constants.sdk_providers import SDK_PROVIDERS
 from app.database import DbSession
+from app.integrations import rollup_queue  # fork-provider: coros
 from app.models import DataSource, EventRecordAggregate, SeriesAggregate
 from app.repositories.aggregate_repository import AggregateRepository
 from app.repositories.data_source_repository import DataSourceRepository
@@ -254,28 +255,16 @@ class SeriesRollupRepository:
         if not sessions:
             return set()
         rows: dict[bool, list[dict]] = {True: [], False: []}
-        # fork-provider: coros — retention removes one source at a time. Only protect metrics
-        # whose previous rollup included more readings than survive for this night.
-        prior_counts = {}
-        if len(source_ids) > 1:
-            aggregate = EventRecordAggregate
-            prior_counts = {
-                (record, metric): count
-                for record, metric, count in db_session.execute(
-                    select(aggregate.record_id, aggregate.series_type_definition_id, aggregate.count).where(
-                        aggregate.record_id.in_(sessions.keys()),
-                        aggregate.computed_by == ComputedBy.OPEN_WEARABLES,
-                    )
-                )
-            }
-        # end fork-provider: coros
+        archived = (
+            _archived_sleep_metrics(db_session, source_ids, list(sessions)) if len(source_ids) > 1 else set()
+        )  # fork-provider: coros
         # The planner prices a batch of sessions high enough to JIT-compile it; compilation costs
         # far more than the short index ranges the query actually reads.
         db_session.execute(text("SET LOCAL jit = off"))
         for row in db_session.execute(
             _SESSION_STATS, {"record_ids": list(sessions), "source_ids": source_ids}
         ):  # fork-provider: coros
-            if row.count < prior_counts.get((row.record_id, row.series_type_definition_id), 0):  # fork-provider: coros
+            if (row.record_id, row.series_type_definition_id) in archived:  # fork-provider: coros
                 continue
             rows[not sessions[row.record_id].frozen].append(
                 {
@@ -294,6 +283,29 @@ class SeriesRollupRepository:
     @staticmethod
     def _write(repo: AggregateRepository, db_session: DbSession, rows: dict[bool, list[dict]]) -> list[tuple]:
         return repo.replace(db_session, rows[True]) + repo.insert_missing_keys(db_session, rows[False])
+
+
+# fork-provider: coros — retention deletes sources sequentially. A source cutoff only
+# applies to metrics rolled up on a deleted local day that intersects this sleep.
+def _archived_sleep_metrics(db: DbSession, sources: list[UUID], records: list[UUID]) -> set[tuple[UUID, int]]:
+    # Let an unavailable watermark abort the batch before retention deletes any samples.
+    cutoffs = {source: day for source in sources if (day := rollup_queue.source_deleted_before(source))}
+    if not cutoffs:
+        return set()
+    query = text("""
+        SELECT DISTINCT er.id, a.series_type_definition_id
+        FROM unnest(CAST(:sources AS uuid[]), CAST(:cutoffs AS date[])) AS deleted(source_id, cutoff)
+        JOIN series_aggregate a ON a.data_source_id = deleted.source_id
+            AND a.computed_by = 'open_wearables' AND a.period_kind = 'day'
+            AND ((a.period_start AT TIME ZONE 'UTC') + a.zone_offset::interval)::date < deleted.cutoff
+        JOIN event_record er ON a.period_start <= er.end_datetime AND a.period_end > er.start_datetime
+        WHERE er.id = ANY(:records)
+    """)
+    params = {"sources": list(cutoffs), "cutoffs": list(cutoffs.values()), "records": records}
+    return {(record, metric) for record, metric in db.execute(query, params)}
+
+
+# end fork-provider: coros
 
 
 def _stats(row: Row) -> dict:
