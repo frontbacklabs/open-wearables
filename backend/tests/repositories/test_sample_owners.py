@@ -20,7 +20,6 @@ from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.schemas.providers.throne import SessionSummary
 from app.services.providers.coros.strategy import CorosStrategy
 from app.services.providers.mcp_common import sleep as sleep_provider
-from app.services.providers.throne import data_247 as throne_provider
 from app.services.providers.throne.strategy import ThroneStrategy
 from app.services.user_service import user_service
 from scripts.data_migrations.merge_duplicate_data_sources import merge_duplicate_data_sources
@@ -30,12 +29,9 @@ from tests.providers.throne.conftest import session_json
 START = datetime(2026, 2, 1, tzinfo=UTC)
 
 
-@pytest.mark.skipif(not HAS_LEGACY_ID, reason="Only legacy workers can change external_id independently")
 @pytest.mark.parametrize("provider", ["sleep", "throne"])
-@pytest.mark.parametrize("timing", ["committed", "waiting"])
-def test_reassignment_after_adoption(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, provider: str, timing: str
-) -> None:
+@pytest.mark.parametrize("timing", ["committed", "waiting", "before_link"])
+def test_reassignment_during_cleanup(engine: Engine, provider: str, timing: str) -> None:
     # The db fixture wraps commits in savepoints. Use independent real transactions here.
     user_id = f"race-{uuid4()}"
     new_owner = str(uuid4())
@@ -43,27 +39,30 @@ def test_reassignment_after_adoption(
     worker: Future[None] | None = None
 
     def reassign(cleanup_pid: int) -> None:
-        with engine.begin() as conn:
-            result = conn.execute(
-                text("""
-                    UPDATE series_sample SET external_id = :owner
-                    WHERE data_source_id IN (SELECT id FROM data_source WHERE user_id = :user)
-                """),
-                {"owner": new_owner, "user": user_id},
-            )
-            assert result.rowcount == 1
-            updated.set()
-            if timing == "waiting":
-                # Commit only when PostgreSQL confirms cleanup is waiting on this worker.
+        with Session(engine) as writer, writer.begin():
+
+            def wait_for_cleanup() -> None:
+                updated.set()
+                # Proceed only when PostgreSQL confirms cleanup is waiting on this worker.
                 blocked = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))")
                 deadline = monotonic() + 4
-                while not conn.scalar(blocked, {"pid": cleanup_pid}):
+                while not writer.scalar(blocked, {"pid": cleanup_pid}):
                     assert monotonic() < deadline, "cleanup never waited on the reassigned sample"
                     sleep(0.01)
 
-    def adopt_then_reassign(db: Session, uid: str, slug: str) -> None:
+            if timing == "before_link":
+                # If cleanup locks the link first, resuming the writer here would deadlock.
+                @event.listens_for(writer.connection(), "before_cursor_execute")
+                def pause_before_link(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+                    if "INSERT INTO sample_owner" in statement:
+                        wait_for_cleanup()
+
+            DataPointSeriesRepository(SeriesSample).bulk_create(writer, [replacement])
+            if timing == "waiting":
+                wait_for_cleanup()
+
+    def start_writer() -> None:
         nonlocal worker
-        sample_owners.adopt_legacy_samples(db, uid, slug)
         assert db.scalar(text("SHOW transaction_isolation")) == "read committed"
         worker = pool.submit(reassign, db.scalar(text("SELECT pg_backend_pid()")))
         if timing == "committed":
@@ -86,7 +85,10 @@ def test_reassignment_after_adoption(
                 session.samples = [(START + timedelta(hours=3), SeriesType.heart_rate, 60)]
                 data._save(db, user_id, [night])
                 db.commit()
-                monkeypatch.setattr(sleep_provider, "adopt_legacy_samples", adopt_then_reassign)
+                replacement = sample(user_id).model_copy(
+                    update={"owner_id": new_owner, "recorded_at": START + timedelta(hours=3), "value": 61}
+                )
+                start_writer()
                 session.end = START + timedelta(hours=2)
                 session.samples = []
                 data._save(db, user_id, [night])
@@ -102,18 +104,21 @@ def test_reassignment_after_adoption(
                 )
                 DataPointSeriesRepository(SeriesSample).bulk_create(db, [reading])
                 db.commit()
-                monkeypatch.setattr(throne_provider, "adopt_legacy_samples", adopt_then_reassign)
+                replacement = reading.model_copy(update={"owner_id": new_owner, "value": 61})
+                start_writer()
                 ThroneStrategy().data_247._delete_stale(db, user_id, [current], START, end)
             assert worker is not None
             worker.result(timeout=5)
             db.commit()
             assert db.execute(
                 text("""
-                SELECT external_id, value FROM series_sample JOIN data_source ON data_source.id = data_source_id
+                SELECT owner_id, value FROM series_sample
+                JOIN sample_owner USING (data_source_id, series_type_definition_id, recorded_at)
+                JOIN data_source ON data_source.id = data_source_id
                 WHERE user_id = :user
             """),
                 {"user": user_id},
-            ).all() == [(new_owner, 60)]
+            ).all() == [(new_owner, 61)]
         finally:
             db.rollback()
             db.execute(delete(User).where(User.id == user_id))
@@ -133,6 +138,9 @@ def test_owner_only_conflicts_and_rollback(db: Session) -> None:
     creator = sample(UserFactory().id)
     repo.create(db, creator)
     assert db.query(SampleOwner.owner_id).scalar() == "a"
+    if HAS_LEGACY_ID:
+        assert db.scalar(text("SELECT external_id FROM series_sample")) == "a"
+    assert repo.create(db, creator).value == 50
     changed = creator.model_copy(update={"owner_id": "b"})
     repo.bulk_create(db, [creator, changed])
     assert db.query(SampleOwner.owner_id).scalar() == "b"
@@ -145,10 +153,11 @@ def test_owner_only_conflicts_and_rollback(db: Session) -> None:
     db.rollback()
     assert db.query(SeriesSample.value).scalar() == 50
     assert db.query(SampleOwner.owner_id).scalar() == "b"
-    repo.bulk_create(db, [changed, creator.model_copy(update={"owner_id": None})])
+    other = creator.model_copy(update={"source": "oura", "owner_id": None})
+    repo.bulk_create(db, [changed, creator.model_copy(update={"owner_id": None}), other])
     assert db.query(SampleOwner).count() == 0
     if HAS_LEGACY_ID:
-        assert db.scalar(text("SELECT external_id FROM series_sample")) is None
+        assert db.scalars(text("SELECT external_id FROM series_sample")).all() == [None, None]
 
 
 @pytest.mark.parametrize("path", ["range", "retention", "source"])

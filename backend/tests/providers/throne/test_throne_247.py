@@ -147,8 +147,8 @@ def test_complete_reread_deletes_dropped_sessions_and_nulled_scores(db: Session,
     run_sync(db, strategy, user)
     assert len(rows(db, user.id)) == 12
     if HAS_LEGACY_ID:
-        # Simulate a dropped session inserted by a legacy worker.
-        db.query(SampleOwner).filter_by(owner_id="drop").delete()
+        # Cleanup must follow the link even when the mirror identifies a surviving session.
+        db.query(SeriesSample).filter_by(external_id="drop").update({"external_id": "keep"})
         db.commit()
     run_sync(db, strategy, user)
     assert db.query(SeriesSample).count() == db.query(SampleOwner).count() == 3
