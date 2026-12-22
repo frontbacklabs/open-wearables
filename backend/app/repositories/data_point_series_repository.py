@@ -1626,17 +1626,23 @@ class DataPointSeriesRepository(
         - activity_date, source, device_model
         - light_minutes, moderate_minutes, vigorous_minutes
         """
-        # PostgreSQL casts the endpoints to dates, but the recorded_at guard
-        # uses their exact times. Only cut at intervening UTC midnights so
-        # the widened guard still covers offset samples on both sides.
-        start = as_utc(start_date)
-        end = as_utc(end_date)
-        days = (end.date() - start.date()).days
-        midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        if start_date == end_date:
+            return []
+
+        # Match PostgreSQL's date casts without another query. Keep the exact
+        # outer timestamps for the recorded_at guard and cut at session midnight.
+        raw_conn: PGConnection | None = db_session.connection().connection.driver_connection
+        assert raw_conn is not None, "no DBAPI connection on an active Session"
+        session_tz = raw_conn.info.timezone
+        first = start_date.astimezone(session_tz) if start_date.tzinfo else start_date
+        last = end_date.astimezone(session_tz) if end_date.tzinfo else end_date
+        days = (last.date() - first.date()).days
+        midnight = first.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=session_tz)
+        start = start_date
         aggregates: list[IntensityMinutesResult] = []
         for offset in range(0, days, _INTENSITY_SLICE_DAYS):
             next_offset = offset + _INTENSITY_SLICE_DAYS
-            stop = midnight + timedelta(days=next_offset) if next_offset < days else end
+            stop = midnight + timedelta(days=next_offset) if next_offset < days else end_date
             aggregates.extend(
                 self._intensity_minutes_slice(
                     db_session, user_id, start, stop, light_min, light_max, moderate_max, vigorous_max

@@ -225,3 +225,19 @@ def test_non_midnight_bounds_match_single_statement(db: Session) -> None:
     assert (
         DataPointSeriesRepository(SeriesSample).get_daily_intensity_minutes(db, user.id, start, end, *ZONES) == expected
     )
+
+
+def test_slice_midnight_follows_postgres_timezone(db: Session) -> None:
+    db.connection().exec_driver_sql("SET LOCAL TIME ZONE 'America/Los_Angeles'")
+    user = UserFactory()
+    source = DataSourceFactory(user=user)
+    # Jan 3 19:00 UTC + 14 hours casts to Jan 4 in Los Angeles. Cutting
+    # at Jan 5 00:00 UTC would exclude it from both adjacent slices.
+    DataPointSeriesFactory(
+        data_source=source, recorded_at=START + timedelta(days=2, hours=19), zone_offset="+14:00", value=120
+    )
+    end = START + timedelta(days=5)
+    expected = _single_statement(db, user.id, START, end, *ZONES)
+    assert [r["activity_date"] for r in expected] == [(START + timedelta(days=3)).date()]
+    actual = DataPointSeriesRepository(SeriesSample).get_daily_intensity_minutes(db, user.id, START, end, *ZONES)
+    assert actual == expected
