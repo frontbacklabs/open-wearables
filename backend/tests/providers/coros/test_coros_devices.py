@@ -26,7 +26,13 @@ NONE = {"devices": []}
 
 
 def sync(
-    db: Session, mocker: MockerFixture, user_id: str, inventory: object, extra: bool = False, day: datetime = DAY
+    db: Session,
+    mocker: MockerFixture,
+    user_id: str,
+    inventory: object,
+    extra: bool = False,
+    day: datetime = DAY,
+    timezone: str = "UTC",
 ) -> None:
     date = day.date().isoformat()
     readings = [{"timestamp": f"{date}T10:30:00Z", "heartRate": 123}]
@@ -38,7 +44,7 @@ def sync(
         "queryDevices": inventory,
         "querySleepOverview": {"date": date, "start": f"{date}T01:00", "end": f"{date}T09:00", "naps": naps},
         "querySleepStages": {"stages": []},
-        "queryDailyHealthData": {"date": date, "steps": 321},
+        "queryDailyHealthData": {"date": date, "steps": 321, "timezone": timezone},
         "querySleepHrv": {"date": date, "averageHrv": 41},
         "queryHeartRateTimeSeries": {"samples": readings},
     }
@@ -260,3 +266,22 @@ def test_rollup_takes_replay_lock(db: Session, mocker: MockerFixture) -> None:
     db.commit()
     sync(db, mocker, user.id, ONE)
     assert db.query(SeriesAggregate).filter_by(data_source_id=source.id).count() == 0
+
+
+@pytest.mark.parametrize(("first", "second"), [(NONE, ONE), (ONE, TWO), (ONE, ONE), (ONE, {"devices": ["PACE 4"]})])
+def test_replay_after_zone_change(
+    db: Session, client: TestClient, mocker: MockerFixture, first: dict, second: dict
+) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, first)
+    sync(db, mocker, user.id, second, timezone="America/New_York")
+    response = client.get(
+        f"/api/v1/users/{user.id}/summaries/activity",
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+        params={"start_date": "2026-10-15T00:00:00Z", "end_date": "2026-10-16T00:00:00Z"},
+    )
+    assert response.status_code == 200
+    (summary,) = response.json()["data"]
+    assert summary["steps"] == 321
+    assert summary["source"]["device"] == WATCH
+    assert db.query(SeriesAggregate).count() == 2
