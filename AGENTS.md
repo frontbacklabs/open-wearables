@@ -500,7 +500,6 @@ fork divergence.
     Backend Engineer (FRO-9655) — Keep the nullable `user_connection.oauth_client_id`
     migration and the locked check in `base_oauth.py`. A replacement registration
     can return `invalid_grant` for a still-authorized user's token.
-    Backend Engineer (FRO-9655) — Keep `_filter_by_priority` in `summaries_service.py` from donating COROS groups to other providers, which hides their origin from erasure.
 
 34. **Provider priority reads.** Keep ProviderPriorityResponse able to return
     ranks above 100. Seeding appends new providers after the configured maximum,

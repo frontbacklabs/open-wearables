@@ -27,10 +27,10 @@
         "docs/providers/coros-api-integration.mdx"
       ],
       "footprint": {
-        ".aider.md": 6,
-        ".windsurfrules": 6,
-        "AGENTS.md": 6,
-        "GEMINI.md": 6,
+        ".aider.md": 5,
+        ".windsurfrules": 5,
+        "AGENTS.md": 5,
+        "GEMINI.md": 5,
         "backend/app/config.py": 5,
         "backend/app/constants/celery_tasks.py": 1,
         "backend/app/integrations/celery/core.py": 2,
@@ -47,7 +47,6 @@
         "backend/app/services/providers/api_client.py": 5,
         "backend/app/services/providers/factory.py": 5,
         "backend/app/services/providers/templates/base_oauth.py": 13,
-        "backend/app/services/summaries_service.py": 3,
         "backend/app/services/user_connection_service.py": 7,
         "backend/app/services/user_service.py": 4,
         "backend/config/.env.example": 5,
