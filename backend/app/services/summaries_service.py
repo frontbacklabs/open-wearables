@@ -25,6 +25,7 @@ from app.schemas.enums import (
     SeriesType,
     get_series_type_id,
 )
+from app.schemas.enums.provider import PURGE_ON_REVOKE  # fork-provider: coros
 from app.schemas.model_crud.activities import SleepStage
 from app.schemas.responses.activity import (
     ActivitySummary,
@@ -188,11 +189,21 @@ class SummariesService:
 
             entries_sorted = sorted(entries, key=sort_key)
             winner = dict(entries_sorted[0]) if fill else entries_sorted[0]
+            # begin fork-provider: coros
+            # Filled groups carry only the winner's provider, which determines erasure.
+            winner_provider = winner.get("provider") or winner.get("source")
+            donors = [
+                entry
+                for entry in entries_sorted
+                if (provider := entry.get("provider") or entry.get("source")) == winner_provider
+                or provider not in PURGE_ON_REVOKE
+            ]
             for keys in fill:
                 if all(winner.get(key) is None for key in keys):
-                    donor = next((e for e in entries_sorted if any(e.get(key) is not None for key in keys)), None)
+                    donor = next((e for e in donors if any(e.get(key) is not None for key in keys)), None)
                     if donor is not None:
                         winner.update({key: donor.get(key) for key in keys})
+            # end fork-provider: coros
             filtered.append(winner)
 
         return filtered
