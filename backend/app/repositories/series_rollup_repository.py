@@ -300,18 +300,19 @@ def _archived_sleep_metrics(db: DbSession, sources: list[UUID], records: list[UU
         CROSS JOIN LATERAL (
             SELECT ((a.period_start AT TIME ZONE 'UTC') + a.zone_offset::interval)::date AS day
         ) local_day
-        JOIN event_record er ON a.period_start <= er.end_datetime
-            AND a.period_end + interval '2 hours' > er.start_datetime
+        JOIN event_record er ON local_day.day BETWEEN
+            ((er.start_datetime AT TIME ZONE 'UTC') + coalesce(er.zone_offset, '+00:00')::interval)::date
+            AND ((er.end_datetime AT TIME ZONE 'UTC') + coalesce(er.zone_offset, '+00:00')::interval)::date
         WHERE er.id = ANY(:records) AND (local_day.day < deleted.cutoff OR a.count > (
             SELECT count(*) FROM series_sample s
             WHERE s.data_source_id = a.data_source_id
                 AND s.series_type_definition_id = a.series_type_definition_id
-                AND s.recorded_at >= a.period_start - interval '2 hours'
-                AND s.recorded_at < a.period_end + interval '2 hours'
+                AND s.recorded_at >= (local_day.day::timestamp AT TIME ZONE 'UTC') - :reach
+                AND s.recorded_at < ((local_day.day + 1)::timestamp AT TIME ZONE 'UTC') + :reach
                 AND {sample_day_sql("s")} = local_day.day
         ))
     """)
-    params = {"sources": sources, "cutoffs": cutoffs, "records": records}
+    params = {"sources": sources, "cutoffs": cutoffs, "records": records, "reach": OFFSET_REACH}
     return {(record, metric) for record, metric in db.execute(query, params)}
 
 

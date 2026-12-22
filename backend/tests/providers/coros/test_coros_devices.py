@@ -364,6 +364,7 @@ def test_partial_sleep_replay_keeps_all_readings(
                 )
             )
             db.query(EventRecord).one().start_datetime = DAY.replace(hour=3, minute=45)
+            db.query(EventRecord).one().zone_offset = "-04:30"
             db.commit()
         SeriesRollupRepository().roll_up(db, original.id, [DAY.date() - timedelta(days=1), DAY.date()])
         if rollup == "shortened":
@@ -419,6 +420,49 @@ def test_complete_sleep_correction_survives_unrelated_retention(
             repo.roll_up(db, watch.id, [DAY.date()])
         db.rollback()
     watermark.side_effect = lambda source: None if source == watch.id else DAY.date() + timedelta(days=6)
+    repo.roll_up(db, watch.id, [DAY.date()])
+    db.commit()
+    assert db.query(EventRecordAggregate).one().avg == 76
+
+
+@pytest.mark.parametrize("travel", [False, True])
+def test_current_night_correction_after_midnight(db: Session, mocker: MockerFixture, travel: bool) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, ONE, overnight=True)
+    sync(db, mocker, user.id, NONE, day=DAY + timedelta(days=4))
+    watch = db.query(DataSource).filter_by(device_model=WATCH).one()
+    other = db.query(DataSource).filter_by(device_model=None).one()
+    repo = SeriesRollupRepository()
+    day = DAY if travel else DAY - timedelta(days=1)
+    db.add(
+        SeriesSample(
+            data_source_id=other.id,
+            recorded_at=day.replace(hour=12),
+            series_type_definition_id=1,
+            value=92,
+            zone_offset="+00:00",
+        )
+    )
+    if travel:
+        db.add(
+            SeriesSample(
+                data_source_id=other.id,
+                recorded_at=day + timedelta(hours=28),
+                series_type_definition_id=1,
+                value=84,
+                zone_offset="-06:00",
+            )
+        )
+    db.commit()
+    repo.roll_up(db, other.id, [day.date()])
+    if not travel:
+        db.query(SeriesSample).filter_by(data_source_id=other.id).delete()
+        mocker.patch(
+            "app.integrations.rollup_queue.source_deleted_before",
+            side_effect=lambda source: DAY.date() if source == other.id else None,
+        )
+    db.query(SeriesSample).filter_by(recorded_at=DAY.replace(hour=5)).update({"value": 76})
+    db.commit()
     repo.roll_up(db, watch.id, [DAY.date()])
     db.commit()
     assert db.query(EventRecordAggregate).one().avg == 76
