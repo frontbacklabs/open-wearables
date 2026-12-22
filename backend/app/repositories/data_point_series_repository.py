@@ -230,6 +230,9 @@ _TYPE_IDS_BY_METHOD: dict[AggregationMethod, frozenset[int]] = {
 }
 
 
+# Bound raw heart-rate reads per statement to stay within the statement timeout.
+_INTENSITY_SLICE_DAYS = 4
+
 # Rows per avg HR query; 5 bind parameters each keeps a query far below PostgreSQL's 65535
 _MAX_WINDOW_ROWS = 2000
 _TIE_COUNT_CAP = 10_000
@@ -1623,6 +1626,36 @@ class DataPointSeriesRepository(
         - activity_date, source, device_model
         - light_minutes, moderate_minutes, vigorous_minutes
         """
+        # PostgreSQL casts the endpoints to dates, but the recorded_at guard
+        # uses their exact times. Only cut at intervening UTC midnights so
+        # the widened guard still covers offset samples on both sides.
+        start = as_utc(start_date)
+        end = as_utc(end_date)
+        days = (end.date() - start.date()).days
+        midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        aggregates: list[IntensityMinutesResult] = []
+        for offset in range(0, days, _INTENSITY_SLICE_DAYS):
+            next_offset = offset + _INTENSITY_SLICE_DAYS
+            stop = midnight + timedelta(days=next_offset) if next_offset < days else end
+            aggregates.extend(
+                self._intensity_minutes_slice(
+                    db_session, user_id, start, stop, light_min, light_max, moderate_max, vigorous_max
+                )
+            )
+            start = stop
+        return aggregates
+
+    def _intensity_minutes_slice(
+        self,
+        db_session: DbSession,
+        user_id: str,
+        start_date: datetime,
+        end_date: datetime,
+        light_min: int,
+        light_max: int,
+        moderate_max: int,
+        vigorous_max: int,
+    ) -> list[IntensityMinutesResult]:
         hr_id = get_series_type_id(SeriesType.heart_rate)
 
         local_date = cast(
