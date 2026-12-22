@@ -18,14 +18,14 @@ from app.schemas.model_crud.activities.data_point_series import CalendarPeriod, 
 from app.utils.dates import local_date
 
 
-def _frozen_before(db: DbSession, source_id: UUID) -> date:
+def frozen_before(db: DbSession, source_ids: list[UUID]) -> date:
     # A retention batch may have removed this source's samples before the global cutoff advances.
     try:
-        partial = rollup_queue.source_deleted_before(source_id)
+        partial = max(rollup_queue.source_deleted_before(source_id) or date.min for source_id in source_ids)
     except Exception:
         # If retention status is unavailable, leave the original attribution intact.
         return date.max
-    return max(partial or date.min, ArchivalSettingRepository().deleted_before(db) or date.min)
+    return max(partial, ArchivalSettingRepository().deleted_before(db) or date.min)
 
 
 def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampleCreate]) -> None:
@@ -114,14 +114,14 @@ def _reconcile_points(db: DbSession, user_id: str, metric: int, group: list[Time
     )
     stored_models = {}
     unknown_source = None
-    frozen_before = None
+    cutoff = None
     for when, previous, source_id, offset in stored:
         if previous:
             stored_models[when] = previous
             continue
-        if frozen_before is None:
-            frozen_before = _frozen_before(db, source_id)
-        if local_date(when, offset) < frozen_before:
+        if cutoff is None:
+            cutoff = frozen_before(db, [source_id])
+        if local_date(when, offset) < cutoff:
             stored_models[when] = None
             continue
         unknown_source = source_id

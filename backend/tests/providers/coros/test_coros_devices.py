@@ -349,6 +349,13 @@ def test_partial_sleep_replay_keeps_all_readings(
     sync(db, mocker, user.id, ONE, overnight=True)
     if rollup:
         watch = db.query(DataSource).filter_by(device_model=WATCH).one()
+        SeriesRollupRepository().roll_up(db, original.id, [DAY.date()])
+        db.query(SeriesSample).filter_by(data_source_id=original.id).delete()
+        db.commit()
+        mocker.patch(
+            "app.integrations.rollup_queue.source_deleted_before",
+            side_effect=lambda source: DAY.date() + timedelta(days=1) if source == original.id else None,
+        )
         SeriesRollupRepository().roll_up(db, watch.id, [DAY.date()])
         db.commit()
         assert db.query(EventRecordAggregate).one().count == 2

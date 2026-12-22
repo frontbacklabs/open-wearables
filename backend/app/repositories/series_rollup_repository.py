@@ -8,6 +8,7 @@ from app.constants.sdk_providers import SDK_PROVIDERS
 from app.database import DbSession
 from app.models import DataSource, EventRecordAggregate, SeriesAggregate
 from app.repositories.aggregate_repository import AggregateRepository
+from app.repositories.coros_sources import frozen_before as coros_frozen_before  # fork-provider: coros
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.local_day import OFFSET_REACH, every_series_type_sql, sample_day_sql, utc_midnight
 from app.schemas.enums import (
@@ -131,6 +132,12 @@ class SeriesRollupRepository:
         so a day cannot regain a summary of samples it lost.
         """
         sleep_sources = self._lock_mutable_source(db_session, source_id)  # fork-provider: coros
+        # fork-provider: coros — retention deletes sources sequentially, freezing the whole night on first deletion.
+        if len(sleep_sources) > 1:
+            sleep_cutoff = max(frozen_before or date.min, coros_frozen_before(db_session, sleep_sources))
+        else:
+            sleep_cutoff = frozen_before
+        # end fork-provider: coros
         changed: set[date] = set()
         for run in _runs(sorted(set(days))):
             lo = utc_midnight(run[0]) - OFFSET_REACH
@@ -139,9 +146,7 @@ class SeriesRollupRepository:
             # fork-provider: coros — a partial replay can leave one night spread over multiple models.
             if len(sleep_sources) > 1:
                 changed.update(
-                    self._roll_up_sessions(
-                        db_session, sleep_sources, lo, hi, frozen_before, [EventCategory.SLEEP.value]
-                    )
+                    self._roll_up_sessions(db_session, sleep_sources, lo, hi, sleep_cutoff, [EventCategory.SLEEP.value])
                 )
                 categories = [EventCategory.WORKOUT.value]
             else:
