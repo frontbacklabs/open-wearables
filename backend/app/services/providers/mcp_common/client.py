@@ -9,6 +9,7 @@ import httpx
 from app.config import settings
 from app.database import DbSession
 from app.integrations.redis_client import get_redis_client
+from app.schemas.enums.provider import PURGE_ON_REVOKE  # fork-provider: coros
 from app.services.providers import api_client
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_raw_payload
@@ -87,7 +88,7 @@ class MCPClient:
         except (httpx.HTTPError, ValueError, KeyError, StopIteration, TypeError):
             raise ProviderError(self.provider, "MCP request or response failed") from None
         # The optional "log" backend prints the complete health payload.
-        if settings.raw_payload_storage == "s3":
+        if settings.raw_payload_storage == "s3" and self.provider not in PURGE_ON_REVOKE:  # fork-provider: coros
             store_raw_payload(
                 source="api_response", provider=self.provider, payload=payload, user_id=self.user_id, trace_id=name
             )

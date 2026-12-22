@@ -8,7 +8,7 @@ from sqlalchemy.orm import Query
 from sqlalchemy.orm.exc import MultipleResultsFound
 
 from app.database import DbSession
-from app.models import UserConnection
+from app.models import DataSource, HealthScore, UserConnection  # fork-provider: coros
 from app.repositories.repositories import CrudRepository
 from app.schemas.auth import ConnectionStatus
 from app.schemas.auth.connection_status import ConnectionSyncIssue  # fork: withings-plus-required
@@ -298,6 +298,39 @@ class UserConnectionRepository(
             )
             .all()
         )
+
+    # begin fork-provider: coros
+    def lock_connection(
+        self, db: DbSession, user_id: str, provider: str, status: ConnectionStatus
+    ) -> UserConnection | None:
+        return db.scalar(
+            select(UserConnection)
+            .where(
+                UserConnection.user_id == user_id, UserConnection.provider == provider, UserConnection.status == status
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+    def revoked_users_with_data(self, db: DbSession, provider: str) -> list[str]:
+        # MCP sleep scores can exist without a data source.
+        sources = select(DataSource.id).where(
+            DataSource.user_id == UserConnection.user_id, DataSource.provider == provider
+        )
+        scores = select(HealthScore.id).where(
+            HealthScore.user_id == UserConnection.user_id, HealthScore.provider == provider
+        )
+        return list(
+            db.scalars(
+                select(UserConnection.user_id).where(
+                    UserConnection.provider == provider,
+                    UserConnection.status == ConnectionStatus.REVOKED,
+                    or_(sources.exists(), scores.exists()),
+                )
+            )
+        )
+
+    # end fork-provider: coros
 
     def disconnect(self, db_session: DbSession, user_id: str, provider: str) -> int:
         """Revoke a provider connection and clear its tokens.

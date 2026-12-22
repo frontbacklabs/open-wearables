@@ -25,7 +25,7 @@ from app.integrations.celery.tasks.emit_webhook_event_task import EMIT_RETRY_DEL
 from app.models import Developer
 from app.services import user_service
 from app.services.outgoing_webhooks import svix as svix_service
-from app.services.user_service import _WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS
+from app.services.outgoing_webhooks.events import _WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS  # fork-provider: coros
 from tests.factories import UserFactory
 
 
@@ -210,35 +210,39 @@ class TestDeleteUserWebhookPayloadsTask:
         mock_svix.delete_user_message_payloads.assert_not_called()
 
 
+# begin fork-provider: coros
 class TestUserDeleteSchedulesPayloadDeletion:
     def test_schedules_payload_deletion_after_user_delete(self, mocker: MockerFixture, db: Session) -> None:
-        mock_task = mocker.patch("app.services.user_service.delete_user_webhook_payloads", autospec=True)
+        mock_task = mocker.patch("app.services.outgoing_webhooks.events.celery_app.send_task", autospec=True)
         user = UserFactory()
         user_id = user.id
 
-        with patch("app.services.user_service.svix_service.is_enabled", autospec=True, return_value=True):
+        with patch("app.services.outgoing_webhooks.events.svix_service.is_enabled", autospec=True, return_value=True):
             user_service.delete(db, user_id)
 
         assert user_service.get(db, user_id) is None
-        mock_task.apply_async.assert_called_once()
-        assert mock_task.apply_async.call_args.kwargs["args"] == [str(user_id)]
+        mock_task.assert_called_once()
+        assert mock_task.call_args.kwargs["args"] == [str(user_id)]
 
     def test_delete_succeeds_when_scheduling_fails(self, mocker: MockerFixture, db: Session) -> None:
-        mock_task = mocker.patch("app.services.user_service.delete_user_webhook_payloads", autospec=True)
-        mock_task.apply_async.side_effect = ConnectionError("broker down")
+        mock_task = mocker.patch("app.services.outgoing_webhooks.events.celery_app.send_task", autospec=True)
+        mock_task.side_effect = ConnectionError("broker down")
         user = UserFactory()
         user_id = user.id
 
-        with patch("app.services.user_service.svix_service.is_enabled", autospec=True, return_value=True):
+        with patch("app.services.outgoing_webhooks.events.svix_service.is_enabled", autospec=True, return_value=True):
             user_service.delete(db, user_id)
 
         assert user_service.get(db, user_id) is None
 
     def test_skips_when_svix_disabled(self, mocker: MockerFixture, db: Session) -> None:
-        mock_task = mocker.patch("app.services.user_service.delete_user_webhook_payloads", autospec=True)
+        mock_task = mocker.patch("app.services.outgoing_webhooks.events.celery_app.send_task", autospec=True)
         user = UserFactory()
 
-        with patch("app.services.user_service.svix_service.is_enabled", autospec=True, return_value=False):
+        with patch("app.services.outgoing_webhooks.events.svix_service.is_enabled", autospec=True, return_value=False):
             user_service.delete(db, user.id)
 
-        mock_task.apply_async.assert_not_called()
+        mock_task.assert_not_called()
+
+
+# end fork-provider: coros

@@ -16,6 +16,7 @@ from app.config import settings
 from app.database import DbSession
 from app.integrations.redis_client import get_redis_client
 from app.repositories import UserConnectionRepository
+from app.schemas.enums.provider import PURGE_ON_REVOKE  # fork-provider: coros
 from app.schemas.model_crud.credentials import OAuthTokenResponse
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.utils.context import failed_refreshes_var
@@ -180,6 +181,10 @@ def get_valid_token(
                 # Inside the refresh buffer but not yet expired: keep using the token until it dies.
                 if connection.token_expires_at and connection.token_expires_at > now:
                     return connection.access_token
+                # begin fork-provider: coros
+                if provider_name in PURGE_ON_REVOKE:
+                    raise ProviderTokenUnavailableError(provider_name)
+                # end fork-provider: coros
                 if revoke_on_failure:
                     oauth.revoke_connection(db, user_id, reason="no_refresh_token")
                 raise ReauthRequiredError(provider_name, user_id, "Token expired and no refresh token available")
@@ -241,6 +246,10 @@ def _note_auth_failure(
     db: DbSession, user_id: str, provider_name: str, oauth: BaseOAuthTemplate, *, revoke_on_failure: bool = True
 ) -> None:
     """Raise ReauthRequiredError once the grant has failed for DEAD_GRANT_AFTER, revoking it unless the caller does."""
+    # begin fork-provider: coros
+    if provider_name in PURGE_ON_REVOKE:
+        return  # Endpoint rejections do not establish that the grant was revoked.
+    # end fork-provider: coros
     db.info.setdefault(_AUTH_OK_KEY, set()).discard((user_id, provider_name))
     redis_client = get_redis_client()
     key = _failing_since_key(provider_name, user_id)

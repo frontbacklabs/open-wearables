@@ -25,6 +25,7 @@ class UserConnectionCreate(UserConnectionBase):
     access_token: str | None = None  # Optional for SDK-based providers (e.g., Apple)
     refresh_token: str | None = None
     token_expires_at: datetime | None = None  # Optional for SDK-based providers
+    oauth_client_id: str | None = None  # fork-provider: coros
     status: ConnectionStatus = ConnectionStatus.ACTIVE
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
