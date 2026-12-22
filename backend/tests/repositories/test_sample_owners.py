@@ -14,7 +14,6 @@ from app.repositories import sample_owners
 from app.repositories.archival_repository import DataPointSeriesArchiveRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
 from app.repositories.data_source_repository import DataSourceRepository
-from app.repositories.sample_owners import HAS_LEGACY_ID
 from app.schemas.enums import ProviderName, SeriesType
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.schemas.providers.throne import SessionSummary
@@ -29,9 +28,10 @@ from tests.providers.throne.conftest import session_json
 START = datetime(2026, 2, 1, tzinfo=UTC)
 
 
+@pytest.mark.parametrize("value", [60, 61])
 @pytest.mark.parametrize("provider", ["sleep", "throne"])
 @pytest.mark.parametrize("timing", ["committed", "waiting", "before_link"])
-def test_reassignment_during_cleanup(engine: Engine, provider: str, timing: str) -> None:
+def test_reassignment_during_cleanup(engine: Engine, provider: str, timing: str, value: int) -> None:
     # The db fixture wraps commits in savepoints. Use independent real transactions here.
     user_id = f"race-{uuid4()}"
     new_owner = str(uuid4())
@@ -86,7 +86,12 @@ def test_reassignment_during_cleanup(engine: Engine, provider: str, timing: str)
                 data._save(db, user_id, [night])
                 db.commit()
                 replacement = sample(user_id).model_copy(
-                    update={"owner_id": new_owner, "recorded_at": START + timedelta(hours=3), "value": 61}
+                    update={
+                        "zone_offset": "+00:00",
+                        "owner_id": new_owner,
+                        "recorded_at": START + timedelta(hours=3),
+                        "value": value,
+                    }
                 )
                 start_writer()
                 session.end = START + timedelta(hours=2)
@@ -104,7 +109,7 @@ def test_reassignment_during_cleanup(engine: Engine, provider: str, timing: str)
                 )
                 DataPointSeriesRepository(SeriesSample).bulk_create(db, [reading])
                 db.commit()
-                replacement = reading.model_copy(update={"owner_id": new_owner, "value": 61})
+                replacement = reading.model_copy(update={"owner_id": new_owner, "value": value})
                 start_writer()
                 ThroneStrategy().data_247._delete_stale(db, user_id, [current], START, end)
             assert worker is not None
@@ -118,7 +123,7 @@ def test_reassignment_during_cleanup(engine: Engine, provider: str, timing: str)
                 WHERE user_id = :user
             """),
                 {"user": user_id},
-            ).all() == [(new_owner, 61)]
+            ).all() == [(new_owner, value)]
         finally:
             db.rollback()
             db.execute(delete(User).where(User.id == user_id))
@@ -135,17 +140,13 @@ def sample(user_id: str) -> TimeSeriesSampleCreate:
 
 def test_owner_only_conflicts_and_rollback(db: Session) -> None:
     repo = DataPointSeriesRepository(SeriesSample)
-    creator = sample(UserFactory().id)
+    creator = sample(UserFactory().id).model_copy(update={"count": 3})
     repo.create(db, creator)
     assert db.query(SampleOwner.owner_id).scalar() == "a"
-    if HAS_LEGACY_ID:
-        assert db.scalar(text("SELECT external_id FROM series_sample")) == "a"
     assert repo.create(db, creator).value == 50
     changed = creator.model_copy(update={"owner_id": "b"})
     repo.bulk_create(db, [creator, changed])
     assert db.query(SampleOwner.owner_id).scalar() == "b"
-    if HAS_LEGACY_ID:
-        assert db.scalar(text("SELECT external_id FROM series_sample")) == "b"
     db.commit()
     repo.bulk_create(db, [creator.model_copy(update={"owner_id": None, "value": 60})])
     assert db.query(SampleOwner).count() == 0
@@ -156,8 +157,6 @@ def test_owner_only_conflicts_and_rollback(db: Session) -> None:
     other = creator.model_copy(update={"source": "oura", "owner_id": None})
     repo.bulk_create(db, [changed, creator.model_copy(update={"owner_id": None}), other])
     assert db.query(SampleOwner).count() == 0
-    if HAS_LEGACY_ID:
-        assert db.scalars(text("SELECT external_id FROM series_sample")).all() == [None, None]
 
 
 @pytest.mark.parametrize("path", ["range", "retention", "source"])

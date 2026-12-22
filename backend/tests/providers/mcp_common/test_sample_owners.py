@@ -1,11 +1,9 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.models import EventRecord, SampleOwner, SeriesSample
-from app.repositories.sample_owners import HAS_LEGACY_ID
 from app.schemas.enums import SeriesType
 from app.services.providers.coros.strategy import CorosStrategy
 from app.services.providers.eight_sleep.strategy import EightSleepStrategy
@@ -42,18 +40,6 @@ def test_revise_overlapping_nights(
     a = str(db.query(EventRecord).filter_by(external_id="first").one().id)
     b = str(db.query(EventRecord).filter_by(external_id="second").one().id)
     assert epochs() == {START + HOUR: a, START + 4 * HOUR: a, START + 3 * HOUR: b}
-
-    if HAS_LEGACY_ID:
-        assert dict(db.execute(text("SELECT recorded_at, external_id FROM series_sample")).all()) == epochs()
-        # Cleanup must drop the out-of-bounds epoch and keep the overlap despite both stale mirrors.
-        db.execute(
-            text("UPDATE series_sample SET external_id = NULL WHERE recorded_at = :at"), {"at": START + 4 * HOUR}
-        )
-        db.execute(
-            text("UPDATE series_sample SET external_id = :a WHERE recorded_at = :at"), {"a": a, "at": START + 3 * HOUR}
-        )
-        db.commit()
-        db.expunge_all()
 
     first.end = START + 2 * HOUR
     first.samples = []

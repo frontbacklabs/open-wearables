@@ -15,7 +15,6 @@ from app.models import (
     SeriesSample,
     SleepDetails,
 )
-from app.repositories.sample_owners import HAS_LEGACY_ID
 from app.schemas.enums import ComputedBy, PeriodKind, SeriesType, get_series_type_id
 from app.schemas.sync_status import SyncRunContext, SyncScope, SyncSource
 from app.services.providers.mcp_common.client import MCPClient
@@ -80,7 +79,6 @@ def test_disturbance_rate_replaces_epochs(db: Session, tools: dict[str, Any]) ->
             db.add(
                 SeriesSample(
                     data_source_id=source,
-                    **({"external_id": str(record.id)} if HAS_LEGACY_ID else {}),
                     series_type_definition_id=DISTURBANCES,
                     recorded_at=record.start_datetime + timedelta(seconds=30 * i),
                     value=value,

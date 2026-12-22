@@ -9,7 +9,7 @@ from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, SampleOwner, SeriesAggregate, SeriesSample, User, UserConnection
-from app.repositories.sample_owners import HAS_LEGACY_ID, SAMPLE_KEY
+from app.repositories.sample_owners import SAMPLE_KEY
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ComputedBy, PeriodKind, SeriesType
 from app.schemas.enums.series_types import get_series_type_id
@@ -146,10 +146,6 @@ def test_complete_reread_deletes_dropped_sessions_and_nulled_scores(db: Session,
     wire_strategy(strategy, handler, [])
     run_sync(db, strategy, user)
     assert len(rows(db, user.id)) == 12
-    if HAS_LEGACY_ID:
-        # Cleanup must follow the link even when the mirror identifies a surviving session.
-        db.query(SeriesSample).filter_by(external_id="drop").update({"external_id": "keep"})
-        db.commit()
     run_sync(db, strategy, user)
     assert db.query(SeriesSample).count() == db.query(SampleOwner).count() == 3
 
@@ -406,7 +402,6 @@ def test_composite_key_stale_delete_preserves_other_providers_and_frozen_rollups
             series_type_definition_id=gut_type_id,
             recorded_at=other_recorded_at,
             value=Decimal("88.0"),
-            **({"external_id": "fresh-drop"} if HAS_LEGACY_ID else {}),
         )
     )
     for day_num in (5, 12):
