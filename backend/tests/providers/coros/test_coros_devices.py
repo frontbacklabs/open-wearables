@@ -245,3 +245,15 @@ def test_archived_rollup_survives_partial_replay(db: Session, mocker: MockerFixt
     aggregate = db.query(SeriesAggregate).filter_by(computed_by=ComputedBy.OPEN_WEARABLES).one()
     assert aggregate.count == 2
     assert db.query(SeriesSample).one().data_source_id == aggregate.data_source_id
+
+
+def test_rollup_takes_replay_lock(db: Session, mocker: MockerFixture) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, NONE)
+    source = db.query(DataSource).one()
+    lock = mocker.spy(DataSourceRepository, "lock_users")
+    SeriesRollupRepository().roll_up(db, source.id, [DAY.date()])
+    lock.assert_called_once_with(db, ProviderName.COROS, {user.id})
+    db.commit()
+    sync(db, mocker, user.id, ONE)
+    assert db.query(SeriesAggregate).filter_by(data_source_id=source.id).count() == 0

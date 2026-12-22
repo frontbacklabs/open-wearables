@@ -127,10 +127,10 @@ class SeriesRollupRepository:
         Days before ``frozen_before`` and sessions started before it have lost their samples to retention,
         so they are never recomputed: they only gain rows they lack, from whatever samples came late.
 
-        An SDK source is held under the lock of range replacement until the caller commits, so a day replaced
-        meanwhile doesn't get back the summary of the samples it lost.
+        SDK replacement and COROS reattribution share their writer lock with rollup until commit,
+        so a day cannot regain a summary of samples it lost.
         """
-        self._lock_sdk_source(db_session, source_id)
+        self._lock_mutable_source(db_session, source_id)
         changed: set[date] = set()
         for run in _runs(sorted(set(days))):
             lo = utc_midnight(run[0]) - OFFSET_REACH
@@ -140,11 +140,15 @@ class SeriesRollupRepository:
         return changed
 
     @staticmethod
-    def _lock_sdk_source(db_session: DbSession, source_id: UUID) -> None:
+    def _lock_mutable_source(db_session: DbSession, source_id: UUID) -> None:
         owner = db_session.execute(
             select(DataSource.user_id, DataSource.provider).where(DataSource.id == source_id)
         ).one_or_none()
-        if owner is not None and (provider := ProviderName(owner.provider)).value in SDK_PROVIDERS:
+        # fork-provider: coros — serialize the stats read and write with sample reassignment.
+        if owner is None:
+            return
+        provider = ProviderName(owner.provider)
+        if provider.value in SDK_PROVIDERS or provider == ProviderName.COROS:  # fork-provider: coros
             DataSourceRepository.lock_users(db_session, provider, {owner.user_id})
 
     def sources(self, db_session: DbSession, after: UUID, limit: int) -> list[UUID]:
