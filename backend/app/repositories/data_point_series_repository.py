@@ -230,6 +230,9 @@ _TYPE_IDS_BY_METHOD: dict[AggregationMethod, frozenset[int]] = {
 }
 
 
+# Bound raw heart-rate reads per statement to stay within the statement timeout.
+_INTENSITY_SLICE_DAYS = 4
+
 # Rows per avg HR query; 5 bind parameters each keeps a query far below PostgreSQL's 65535
 _MAX_WINDOW_ROWS = 2000
 _TIE_COUNT_CAP = 10_000
@@ -1623,6 +1626,42 @@ class DataPointSeriesRepository(
         - activity_date, source, device_model
         - light_minutes, moderate_minutes, vigorous_minutes
         """
+        if start_date == end_date:
+            return []
+
+        # Match PostgreSQL's date casts without another query. Keep the exact
+        # outer timestamps for the recorded_at guard and cut at session midnight.
+        raw_conn: PGConnection | None = db_session.connection().connection.driver_connection
+        assert raw_conn is not None, "no DBAPI connection on an active Session"
+        session_tz = raw_conn.info.timezone
+        first = start_date.astimezone(session_tz) if start_date.tzinfo else start_date
+        last = end_date.astimezone(session_tz) if end_date.tzinfo else end_date
+        days = (last.date() - first.date()).days
+        midnight = first.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=session_tz)
+        start = start_date
+        aggregates: list[IntensityMinutesResult] = []
+        for offset in range(0, days, _INTENSITY_SLICE_DAYS):
+            next_offset = offset + _INTENSITY_SLICE_DAYS
+            stop = midnight + timedelta(days=next_offset) if next_offset < days else end_date
+            aggregates.extend(
+                self._intensity_minutes_slice(
+                    db_session, user_id, start, stop, light_min, light_max, moderate_max, vigorous_max
+                )
+            )
+            start = stop
+        return aggregates
+
+    def _intensity_minutes_slice(
+        self,
+        db_session: DbSession,
+        user_id: str,
+        start_date: datetime,
+        end_date: datetime,
+        light_min: int,
+        light_max: int,
+        moderate_max: int,
+        vigorous_max: int,
+    ) -> list[IntensityMinutesResult]:
         hr_id = get_series_type_id(SeriesType.heart_rate)
 
         local_date = cast(
