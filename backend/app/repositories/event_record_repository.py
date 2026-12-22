@@ -1254,6 +1254,11 @@ class EventRecordRepository(
             .all()
         )
 
+    @staticmethod
+    def _sleep_key(day: date, provider: str, source: str | None, model: str | None) -> tuple:
+        # fork-provider: coros — session details and physiology follow the wake-date grouping.
+        return day, provider, source, None if provider == ProviderName.COROS else model
+
     def get_sleep_summaries(
         self,
         db_session: DbSession,
@@ -1450,7 +1455,7 @@ class EventRecordRepository(
         results = query.limit(limit + 1).all()
 
         # Transform results to dict format
-        summaries = []
+        summaries: list[dict] = []  # fork-provider: coros
         for row in results:
             # Calculate weighted average efficiency
             efficiency_percent = None
@@ -1490,14 +1495,16 @@ class EventRecordRepository(
             self._get_sleep_sessions(db_session, user_id, min(nights), max(nights)) if nights else ({}, {})
         )
         # Aggregates and stage timelines only for the page's main sleeps: one source per night, no naps.
-        page_keys = {(s["sleep_date"], s["provider"], s["source"], s["device_model"]) for s in summaries}
+        page_keys = {  # fork-provider: coros
+            self._sleep_key(s["sleep_date"], s["provider"], s["source"], s["device_model"]) for s in summaries
+        }
         page_sleeps = {key: sleeps for key, sleeps in main_sleeps_by_key.items() if key in page_keys}
         physiology = self._sleep_physiology(db_session, page_sleeps)
         stages = self._sleep_stages(
             db_session, [record_id for sleeps in page_sleeps.values() for record_id, _ in sleeps]
         )
         for summary in summaries:
-            key = (
+            key = self._sleep_key(  # fork-provider: coros
                 summary["sleep_date"],
                 summary["provider"],
                 summary["source"],
@@ -1570,7 +1577,7 @@ class EventRecordRepository(
         sessions_by_key: dict[tuple, list[dict]] = {}
         main_sleeps_by_key: dict[tuple, list[tuple[UUID, int]]] = {}
         for row in rows:
-            key = (row.sleep_date, row.provider, row.source, row.device_model)
+            key = self._sleep_key(row.sleep_date, row.provider, row.source, row.device_model)  # fork-provider: coros
             if not row.is_nap:
                 main_sleeps_by_key.setdefault(key, []).append((row.record_id, int(row.duration_seconds or 0)))
             sessions_by_key.setdefault(key, []).append(

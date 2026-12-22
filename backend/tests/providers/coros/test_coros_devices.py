@@ -203,6 +203,7 @@ def test_replacement_nap_stays_in_sleep_summary(db: Session, client: TestClient,
     (summary,) = response.json()["data"]
     assert summary["total_duration_minutes"] == 510
     assert summary["nap_count"] == 1
+    assert len(summary["sessions"]) == 2
     assert summary["source"]["device"] is None
 
 
