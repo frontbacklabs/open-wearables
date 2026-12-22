@@ -1,0 +1,152 @@
+"""Synthetic device responses inferred from the guide, exercised against PostgreSQL."""
+
+from datetime import UTC, datetime
+from unittest.mock import MagicMock, call
+
+import pytest
+from fastapi.testclient import TestClient
+from pytest_mock import MockerFixture
+from sqlalchemy.orm import Session
+
+from app.models import DataSource, EventRecord, SeriesAggregate, SeriesSample
+from app.repositories.data_source_repository import DataSourceRepository
+from app.schemas.enums import ProviderName
+from app.services.providers.coros.client import CorosClient
+from app.services.providers.coros.strategy import CorosStrategy
+from app.utils.exceptions import ProviderAuthRejectedError, ProviderError, ProviderRateLimitError
+from tests.factories import ApiKeyFactory, UserFactory
+from tests.utils import api_key_headers
+
+DAY = datetime(2026, 10, 15, tzinfo=UTC)
+WATCH = "COROS PACE 3"
+ONE = {"devices": [{"deviceName": f" {WATCH} "}]}
+TWO = {"devices": [WATCH, "VERTIX 2"]}
+NONE = {"devices": []}
+
+
+def sync(db: Session, mocker: MockerFixture, user_id: str, inventory: object, extra: bool = False) -> None:
+    readings = [{"timestamp": "2026-10-15T10:30:00Z", "heartRate": 74}]
+    if extra:
+        readings.append({"timestamp": "2026-10-15T10:31:00Z", "heartRate": 75})
+    pages = {
+        "queryDevices": inventory,
+        "querySleepOverview": {"date": "20261015", "start": "2026-10-15T01:00", "end": "2026-10-15T09:00"},
+        "querySleepStages": {"stages": []},
+        "queryDailyHealthData": {"date": "20261015", "steps": 321},
+        "querySleepHrv": {"date": "20261015", "averageHrv": 41},
+        "queryHeartRateTimeSeries": {"samples": readings},
+    }
+
+    def respond(name: str, **kwargs: object) -> object:
+        page = pages[name]
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+    calls = mocker.patch.object(CorosClient, "call", side_effect=respond)
+    data = CorosStrategy().data_247
+    assert data
+    result = data.load_and_save_all(db, user_id, DAY, DAY)
+    assert not result.failures
+    assert calls.call_args_list.count(call("queryDevices")) == 1
+    mocker.stop(calls)
+
+
+@pytest.mark.parametrize(
+    ("page", "model"),
+    [
+        (ONE, WATCH),
+        ({"text": "Bound Devices:\n1. Device Name: APEX 2 Pro\n2. POD 2\n3. COROS Heart Rate Monitor"}, "APEX 2 Pro"),
+        ({"data": [{"device_model": "NOMAD"}, {"name": "POD"}]}, "NOMAD"),
+        (TWO, None),
+        ({"devices": [WATCH, WATCH]}, None),
+        (NONE, None),
+        ({"devices": ["POD", "Heart Rate Monitor"]}, None),
+        ({"devices": [WATCH, "Mystery"]}, None),
+        ({"devices": [WATCH, {}]}, None),
+        ({"devices": [WATCH], "nextCursor": "more"}, None),
+        (ProviderError("coros"), None),
+        (TimeoutError(), None),
+    ],
+)
+def test_watch_selection(db: Session, mocker: MockerFixture, page: object, model: str | None) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, page)
+    assert db.query(DataSource).one().device_model == model
+    assert db.query(EventRecord).count() == 1
+    assert db.query(SeriesSample).count() == 1
+    assert db.query(SeriesAggregate).count() == 2
+
+
+@pytest.mark.parametrize(("first", "second"), [(NONE, ONE), (ONE, NONE), (ONE, TWO)])
+def test_replay(db: Session, client: TestClient, mocker: MockerFixture, first: dict, second: dict) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, first)
+    sync(db, mocker, user.id, second)
+    assert db.query(EventRecord).count() == 1
+    assert db.query(SeriesSample).count() == 1
+    assert db.query(SeriesAggregate).count() == 2
+    source = db.query(DataSource).filter_by(device_model=WATCH).one()
+    assert db.query(SeriesAggregate).filter_by(data_source_id=source.id).count() == 2
+    headers = api_key_headers(ApiKeyFactory().plain_key)
+    start, end = "2026-10-15T00:00:00Z", "2026-10-16T00:00:00Z"
+    for path in ("summaries/activity", "summaries/sleep", "timeseries"):
+        params = {"start_date": start, "end_date": end}
+        if path == "timeseries":
+            params = {"start_time": start, "end_time": end, "types": "heart_rate"}
+        response = client.get(f"/api/v1/users/{user.id}/{path}", headers=headers, params=params)
+        assert response.status_code == 200
+        (item,) = response.json()["data"]
+        assert item["source"]["device"] == WATCH
+        if path == "summaries/activity":
+            assert item["steps"] == 321
+
+
+def test_new_reading_does_not_inherit_previous_watch(db: Session, mocker: MockerFixture) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, ONE)
+    sync(db, mocker, user.id, TWO, extra=True)
+    readings = db.query(DataSource.device_model).join(SeriesSample).order_by(SeriesSample.recorded_at)
+    assert readings.all() == [(WATCH,), (None,)]
+
+
+@pytest.mark.parametrize("tool", ["queryDevices", "queryActivityDetail"])
+@pytest.mark.parametrize("error", [ProviderAuthRejectedError, ProviderRateLimitError])
+def test_required_errors_propagate(mocker: MockerFixture, tool: str, error: type[ProviderError]) -> None:
+    client = CorosClient(MagicMock(), "fixture", MagicMock(provider_name="coros"))
+    mocker.patch.object(client, "call", side_effect=error("coros"))
+    with pytest.raises(error):
+        client.watch_model(tool)
+
+
+def test_garmin_still_distinguishes_unknown_model(db: Session) -> None:
+    user = UserFactory()
+    repo = DataSourceRepository()
+    unknown = repo.ensure_data_source(db, user.id, ProviderName.GARMIN, source="garmin")
+    known = repo.ensure_data_source(db, user.id, ProviderName.GARMIN, source="garmin", device_model="Forerunner")
+    assert unknown.id != known.id
+    assert unknown.device_model is None
+
+
+@pytest.mark.parametrize("tool", ["queryDevices", "queryActivityDetail"])
+def test_malformed_page_warns_without_payload(mocker: MockerFixture, tool: str) -> None:
+    client = CorosClient(MagicMock(), "fixture", MagicMock(provider_name="coros"))
+    client.request_id = 1
+    mocker.patch.object(client, "_post", return_value={"structuredContent": {"unexpected": WATCH}})
+    warning = mocker.patch("app.services.providers.coros.client.logger.warning")
+    assert client.watch_model(tool) is None
+    warning.assert_called_once_with("Optional watch lookup failed", provider="coros", tool=tool)
+
+
+@pytest.mark.parametrize("tool", ["queryDevices", "querySleepOverview"])
+def test_auth_rejection_reaches_sync_step(db: Session, mocker: MockerFixture, tool: str) -> None:
+    def respond(name: str, **kwargs: object) -> dict:
+        if name == tool:
+            raise ProviderAuthRejectedError("coros")
+        return {"devices": [], "days": []}
+
+    mocker.patch.object(CorosClient, "call", side_effect=respond)
+    data = CorosStrategy().data_247
+    assert data
+    result = data.load_and_save_all(db, UserFactory().id, DAY, DAY)
+    assert result.outcomes["sleep"].error_code == "http_401"

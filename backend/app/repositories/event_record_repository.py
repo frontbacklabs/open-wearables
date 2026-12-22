@@ -321,6 +321,12 @@ class EventRecordRepository(
         """
         fields = ("type", "source_name", "duration_seconds", "start_datetime", "end_datetime", "zone_offset")
         updates = {field: value for field in fields if (value := getattr(creator, field)) is not None}
+        # fork-provider: coros — move only this replay, never label other events sharing the unknown source.
+        if creator.device_model and self.data_source_repo.provider_of(creator) == ProviderName.COROS:
+            source = db_session.get(DataSource, record.data_source_id)
+            if source and source.device_model is None:
+                updates["data_source_id"] = self.data_source_repo.ensure_for_creator(db_session, creator).id
+        # end fork-provider: coros
         if all(getattr(record, field) == value for field, value in updates.items()):
             return record
         old_end = record.end_datetime
@@ -535,6 +541,8 @@ class EventRecordRepository(
         return existing
 
     def create(self, db_session: DbSession, creator: EventRecordCreate) -> EventRecord:
+        if creator.source == "coros":  # fork-provider: coros
+            self.data_source_repo.lock_users(db_session, ProviderName.COROS, {creator.user_id})  # fork-provider: coros
         if existing := self._fetch_by_external_id(db_session, [creator]).get(creator.id):
             record = self._refresh_from(db_session, existing, creator)
             db_session.commit()

@@ -10,6 +10,7 @@
       "owned_paths": [
         "backend/app/constants/workout_types/coros.py",
         "backend/app/models/sample_owner.py",
+        "backend/app/repositories/coros_sources.py",
         "backend/app/repositories/legacy_sample_owners.py",
         "backend/app/repositories/sample_owners.py",
         "backend/app/schemas/providers/coros/",
@@ -25,14 +26,16 @@
         "docs/providers/coros-api-integration.mdx"
       ],
       "footprint": {
-        ".aider.md": 4,
-        ".windsurfrules": 4,
-        "AGENTS.md": 4,
-        "GEMINI.md": 4,
+        ".aider.md": 7,
+        ".windsurfrules": 7,
+        "AGENTS.md": 7,
+        "GEMINI.md": 7,
         "backend/app/config.py": 5,
+        "backend/app/constants/devices_map/device_types.py": 2,
         "backend/app/models/__init__.py": 2,
         "backend/app/repositories/data_point_series_repository.py": 9,
         "backend/app/repositories/data_source_repository.py": 2,
+        "backend/app/repositories/event_record_repository.py": 7,
         "backend/app/schemas/enums/provider.py": 5,
         "backend/app/schemas/model_crud/activities/data_point_series.py": 1,
         "backend/app/services/providers/factory.py": 5,

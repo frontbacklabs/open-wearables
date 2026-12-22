@@ -189,13 +189,16 @@ def _invalidate_rollups(db: DbSession, removed: Any, session_dates: dict[str, da
 class SleepData(Base247DataTemplate):
     display_name: str
 
-    def _save(self, db: DbSession, user_id: str, nights: list[Night]) -> int:
+    def _save(
+        self, db: DbSession, user_id: str, nights: list[Night], *, device_model: str | None = None
+    ) -> int:  # fork-provider: coros
         # Infer only missing flags, with adjacent nights available to OW's classifier.
         windows = []
         records = []
         for night in nights:
             for session in night.sessions:
                 record, detail = session.records(user_id, self.provider_name, self.display_name)
+                record.device_model = device_model  # fork-provider: coros
                 # Confirmed naps cannot be the classifier's main sleep.
                 if session.nap is not True:
                     asleep = detail.sleep_total_duration_minutes

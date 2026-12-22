@@ -130,7 +130,7 @@ def sessions(row: Row, wake: date) -> list[Row]:
     return result
 
 
-def daily(row: Row, user_id: str) -> list[TimeSeriesSampleCreate]:
+def daily(row: Row, user_id: str, model: str | None = None) -> list[TimeSeriesSampleCreate]:
     if not (local_day := day(row)):
         return []
     midnight = datetime.combine(local_day, time.min, zone(row))
@@ -144,6 +144,7 @@ def daily(row: Row, user_id: str) -> list[TimeSeriesSampleCreate]:
             TimeSeriesSampleCreate(
                 user_id=user_id,
                 source="coros",
+                device_model=model,
                 series_type=series,
                 recorded_at=midnight.astimezone(UTC),
                 zone_offset=offset,
@@ -155,7 +156,7 @@ def daily(row: Row, user_id: str) -> list[TimeSeriesSampleCreate]:
     return samples
 
 
-def heart_rate(row: Row, user_id: str) -> TimeSeriesSampleCreate | None:
+def heart_rate(row: Row, user_id: str, model: str | None = None) -> TimeSeriesSampleCreate | None:
     when = timestamp(row.get("timestamp") or row.get("time"), zone(row))
     bpm = number(row.get("heartRate", row.get("value")), 300)
     if not when or not bpm:
@@ -163,6 +164,7 @@ def heart_rate(row: Row, user_id: str) -> TimeSeriesSampleCreate | None:
     return TimeSeriesSampleCreate(
         user_id=user_id,
         source="coros",
+        device_model=model,
         series_type=SERIES["heart_rate"],
         recorded_at=when.astimezone(UTC),
         zone_offset=offset_of(when),
@@ -186,6 +188,7 @@ def workout(row: Row, user_id: str) -> tuple[EventRecordCreate, EventRecordDetai
         user_id=user_id,
         source="coros",
         source_name="COROS",
+        device_model=row.get("_recording_model"),
         category=EventCategory.WORKOUT,
         type=get_unified_workout_type(activity.sport_type).value,
         start_datetime=start,

@@ -249,6 +249,8 @@ def _resolve_device_type(
     original_source_name: str | None,
     reported_type: DeviceType | None,
 ) -> DeviceType:
+    if provider == ProviderName.COROS and device_model:  # fork-provider: coros
+        return DeviceType.WATCH  # fork-provider: coros
     if provider in SINGLE_DEVICE_PROVIDER_TYPE:
         return SINGLE_DEVICE_PROVIDER_TYPE[provider]
 

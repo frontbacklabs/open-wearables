@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 
 from app.database import DbSession
+from app.repositories.coros_sources import reconcile_samples
 from app.schemas.sync_status import SyncScope
 from app.services.providers.coros import mapping, mcp_parse
 from app.services.providers.coros.client import CorosClient
@@ -54,9 +55,11 @@ class Coros247Data(SleepData):
             start = end - timedelta(days=30) if is_first_sync else min(start, end - timedelta(days=2))
         start = max(start, end - timedelta(days=30))
         run = self.sync_run(db, user_id)
+        model = None
         with run.step("sleep", commit=True) as step:
+            model = CorosClient(db, user_id, self.oauth).watch_model("queryDevices")
             nights = self.process_sleep_data(db, user_id, start, end)
-            step.record(self._save(db, user_id, [item["night"] for item in nights if item]))
+            step.record(self._save(db, user_id, [item["night"] for item in nights if item], device_model=model))
         client = CorosClient(db, user_id, self.oauth)
         for task, tool in (
             ("daily_activity", "queryDailyHealthData"),
@@ -73,10 +76,11 @@ class Coros247Data(SleepData):
                                 if not isinstance(reading, dict):
                                     continue
                                 point = {"timezone": row.get("timezone"), **reading}
-                                if sample := mapping.heart_rate(point, user_id):
+                                if sample := mapping.heart_rate(point, user_id, model):
                                     samples.append(sample)
                     else:
-                        samples.extend(mapping.daily(mcp_parse.daily_fields(row), user_id))
+                        samples.extend(mapping.daily(mcp_parse.daily_fields(row), user_id, model))
+                reconcile_samples(db, user_id, samples)
                 step.record(timeseries_service.bulk_create_samples(db, samples) if samples else 0)
         run.log_summary()
         return run.result
