@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
-from app.models import DataSource, EventRecord, SeriesAggregate, SeriesSample
+from app.models import DataSource, EventRecord, EventRecordAggregate, SeriesAggregate, SeriesSample
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.series_rollup_repository import SeriesRollupRepository
 from app.schemas.enums import ComputedBy, ProviderName
@@ -34,12 +34,15 @@ def sync(
     extra: bool = False,
     day: datetime = DAY,
     timezone: str = "UTC",
+    overnight: bool = False,
 ) -> None:
     date = day.date().isoformat()
     readings = [{"timestamp": f"{date}T10:30:00Z", "heartRate": 123}]
     if extra:
         readings.append({"timestamp": f"{date}T10:30:30Z", "heartRate": 144})
         readings.append({"timestamp": f"{date}T10:31:00Z", "heartRate": 144})
+    if overnight:
+        readings.append({"timestamp": f"{date}T05:00:00Z", "heartRate": 60})
     naps = [{"start": f"{date}T13:00", "end": f"{date}T13:30"}] if extra else []
     pages = {
         "queryDevices": inventory,
@@ -324,3 +327,36 @@ def test_replay_corrects_legacy_duplicate_day(db: Session, client: TestClient, m
     assert summary["steps"] == 321
     assert summary["source"]["device"] == WATCH
     assert db.query(SeriesAggregate).filter_by(series_type_definition_id=metric).count() == 1
+
+
+@pytest.mark.parametrize("rollup", [False, True])
+def test_partial_sleep_replay_keeps_all_readings(
+    db: Session, client: TestClient, mocker: MockerFixture, rollup: bool
+) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, NONE, overnight=True)
+    original = db.query(DataSource).one()
+    sample = db.query(SeriesSample).filter_by(recorded_at=DAY.replace(hour=5)).one()
+    db.add(
+        SeriesSample(
+            data_source_id=original.id,
+            recorded_at=DAY.replace(hour=4),
+            series_type_definition_id=sample.series_type_definition_id,
+            value=80,
+        )
+    )
+    db.commit()
+    sync(db, mocker, user.id, ONE, overnight=True)
+    if rollup:
+        watch = db.query(DataSource).filter_by(device_model=WATCH).one()
+        SeriesRollupRepository().roll_up(db, watch.id, [DAY.date()])
+        db.commit()
+        assert db.query(EventRecordAggregate).one().count == 2
+    response = client.get(
+        f"/api/v1/users/{user.id}/summaries/sleep",
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+        params={"start_date": "2026-10-15T00:00:00Z", "end_date": "2026-10-16T00:00:00Z"},
+    )
+    assert response.status_code == 200
+    (summary,) = response.json()["data"]
+    assert summary["avg_heart_rate_bpm"] == 70

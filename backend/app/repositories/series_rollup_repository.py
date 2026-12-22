@@ -71,7 +71,7 @@ _SESSIONS = text("""
         coalesce(((start_datetime AT TIME ZONE 'UTC') + coalesce(zone_offset, '+00:00')::interval)::date
             < CAST(:frozen_before AS date), false) AS frozen
     FROM event_record
-    WHERE data_source_id = :source_id AND category = ANY(:categories)
+    WHERE data_source_id = ANY(:source_ids) AND category = ANY(:categories) -- fork-provider: coros
         AND start_datetime < :hi AND end_datetime >= :lo
     ORDER BY id
     FOR KEY SHARE
@@ -84,7 +84,7 @@ _SESSION_STATS = text(f"""
     CROSS JOIN LATERAL (
         SELECT s.series_type_definition_id, {_STATS}
         FROM series_sample s
-        WHERE s.data_source_id = er.data_source_id
+        WHERE s.data_source_id = ANY(:source_ids) -- fork-provider: coros
             AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime
             AND {every_series_type_sql("s")}
         GROUP BY 1
@@ -130,26 +130,45 @@ class SeriesRollupRepository:
         SDK replacement and COROS reattribution share their writer lock with rollup until commit,
         so a day cannot regain a summary of samples it lost.
         """
-        self._lock_mutable_source(db_session, source_id)
+        sleep_sources = self._lock_mutable_source(db_session, source_id)  # fork-provider: coros
         changed: set[date] = set()
         for run in _runs(sorted(set(days))):
             lo = utc_midnight(run[0]) - OFFSET_REACH
             hi = utc_midnight(run[-1]) + timedelta(days=1) + OFFSET_REACH
             changed.update(self._roll_up_days(db_session, source_id, run, lo, hi, frozen_before))
-            changed.update(self._roll_up_sessions(db_session, source_id, lo, hi, frozen_before))
+            # fork-provider: coros — a partial replay can leave one night spread over multiple models.
+            if len(sleep_sources) > 1:
+                changed.update(
+                    self._roll_up_sessions(
+                        db_session, sleep_sources, lo, hi, frozen_before, [EventCategory.SLEEP.value]
+                    )
+                )
+                categories = [EventCategory.WORKOUT.value]
+            else:
+                categories = _SESSION_CATEGORIES
+            changed.update(self._roll_up_sessions(db_session, [source_id], lo, hi, frozen_before, categories))
+            # end fork-provider: coros
         return changed
 
     @staticmethod
-    def _lock_mutable_source(db_session: DbSession, source_id: UUID) -> None:
+    def _lock_mutable_source(db_session: DbSession, source_id: UUID) -> list[UUID]:  # fork-provider: coros
         owner = db_session.execute(
             select(DataSource.user_id, DataSource.provider).where(DataSource.id == source_id)
         ).one_or_none()
         # fork-provider: coros — serialize the stats read and write with sample reassignment.
         if owner is None:
-            return
+            return [source_id]
         provider = ProviderName(owner.provider)
         if provider.value in SDK_PROVIDERS or provider == ProviderName.COROS:  # fork-provider: coros
             DataSourceRepository.lock_users(db_session, provider, {owner.user_id})
+        if provider == ProviderName.COROS:
+            return list(
+                db_session.scalars(
+                    select(DataSource.id).where(DataSource.user_id == owner.user_id, DataSource.provider == provider)
+                )
+            )
+        return [source_id]
+        # end fork-provider: coros
 
     def sources(self, db_session: DbSession, after: UUID, limit: int) -> list[UUID]:
         """Data sources in id order, ``limit`` at a time after ``after``."""
@@ -216,13 +235,19 @@ class SeriesRollupRepository:
         return changed
 
     def _roll_up_sessions(
-        self, db_session: DbSession, source_id: UUID, lo: datetime, hi: datetime, frozen_before: date | None
+        self,
+        db_session: DbSession,
+        source_ids: list[UUID],
+        lo: datetime,
+        hi: datetime,
+        frozen_before: date | None,
+        categories: list[str],  # fork-provider: coros
     ) -> set[date]:
         params = {
-            "source_id": source_id,
+            "source_ids": source_ids,  # fork-provider: coros
             "lo": lo,
             "hi": hi,
-            "categories": _SESSION_CATEGORIES,
+            "categories": categories,  # fork-provider: coros
             "frozen_before": frozen_before,
         }
         sessions = {row.id: row for row in db_session.execute(_SESSIONS, params)}
@@ -232,7 +257,9 @@ class SeriesRollupRepository:
         # The planner prices a batch of sessions high enough to JIT-compile it; compilation costs
         # far more than the short index ranges the query actually reads.
         db_session.execute(text("SET LOCAL jit = off"))
-        for row in db_session.execute(_SESSION_STATS, {"record_ids": list(sessions)}):
+        for row in db_session.execute(
+            _SESSION_STATS, {"record_ids": list(sessions), "source_ids": source_ids}
+        ):  # fork-provider: coros
             rows[not sessions[row.record_id].frozen].append(
                 {
                     "record_id": row.record_id,

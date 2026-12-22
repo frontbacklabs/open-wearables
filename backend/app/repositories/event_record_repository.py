@@ -85,6 +85,14 @@ _EXTERNAL_ID_CATEGORIES = frozenset({EventCategory.WORKOUT, EventCategory.SLEEP}
 # only where the first is empty, each one index range: joined plainly, the planner hashes the whole sample table.
 _NIGHT_FROM_SAMPLES = text("""
     SELECT m.record_id, m.type_id, coalesce(
+        -- fork-provider: coros — match the sleep rollup across the user's COROS sources.
+        CASE WHEN own.provider = 'coros' THEN
+            (SELECT avg(s.value) FROM data_source ds
+             JOIN series_sample s ON s.data_source_id = ds.id AND s.series_type_definition_id = m.type_id
+                AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime
+             WHERE ds.user_id = own.user_id AND ds.provider = own.provider)
+        END,
+        -- end fork-provider: coros
         (SELECT avg(s.value) FROM series_sample s
          WHERE s.data_source_id = er.data_source_id AND s.series_type_definition_id = m.type_id
             AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime),
