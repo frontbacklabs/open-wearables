@@ -31,9 +31,10 @@ def sync(
     readings = [{"timestamp": f"{date}T10:30:00Z", "heartRate": 74}]
     if extra:
         readings.append({"timestamp": f"{date}T10:31:00Z", "heartRate": 75})
+    naps = [{"start": f"{date}T13:00", "end": f"{date}T13:30"}] if extra else []
     pages = {
         "queryDevices": inventory,
-        "querySleepOverview": {"date": date, "start": f"{date}T01:00", "end": f"{date}T09:00"},
+        "querySleepOverview": {"date": date, "start": f"{date}T01:00", "end": f"{date}T09:00", "naps": naps},
         "querySleepStages": {"stages": []},
         "queryDailyHealthData": {"date": date, "steps": 321},
         "querySleepHrv": {"date": date, "averageHrv": 41},
@@ -186,3 +187,19 @@ def test_replacement_keeps_history(db: Session, client: TestClient, mocker: Mock
         ("2026-10-15", 321, WATCH),
         ("2026-10-16", 321, "COROS PACE 4"),
     ]
+
+
+def test_replacement_nap_stays_in_sleep_summary(db: Session, client: TestClient, mocker: MockerFixture) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, ONE)
+    sync(db, mocker, user.id, {"devices": ["PACE 4"]}, extra=True)
+    response = client.get(
+        f"/api/v1/users/{user.id}/summaries/sleep",
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+        params={"start_date": "2026-10-15T00:00:00Z", "end_date": "2026-10-16T00:00:00Z"},
+    )
+    assert response.status_code == 200
+    (summary,) = response.json()["data"]
+    assert summary["total_duration_minutes"] == 510
+    assert summary["nap_count"] == 1
+    assert summary["source"]["device"] is None

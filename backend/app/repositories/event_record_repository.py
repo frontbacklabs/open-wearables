@@ -1292,6 +1292,14 @@ class EventRecordRepository(
             Date,
         )
 
+        # fork-provider: coros — a watch change can split one wake date across sources.
+        separate_devices = DataSource.provider.is_distinct_from(ProviderName.COROS)
+        model_group = case((separate_devices, DataSource.device_model))
+        type_group = case((separate_devices, DataSource.device_type))
+        model = func.coalesce(DataSource.device_model, "")
+        same_model = func.min(model) == func.max(model)
+        # end fork-provider: coros
+
         # Build base aggregated query as subquery
         # Join with SleepDetails to get sleep stage data
         # Cast UUID to text for min() since PostgreSQL doesn't support min() on UUID directly
@@ -1320,16 +1328,14 @@ class EventRecordRepository(
                 ).label("total_duration"),
                 DataSource.provider,
                 DataSource.source,
-                DataSource.device_model,
-                # Functionally dependent on the three columns above (uq_data_source_identity),
-                # so grouping by it as well cannot change the number of groups.
-                DataSource.device_type,
+                case((same_model, func.max(DataSource.device_model))).label("device_model"),  # fork-provider: coros
+                case((same_model, func.max(DataSource.device_type))).label("device_type"),  # fork-provider: coros
                 func.min(cast(EventRecord.id, String)).label("record_id_text"),
                 func.row_number()
                 .over(
                     partition_by=local_sleep_date,
                     order_by=(
-                        *ranking.order_terms(),
+                        *(func.min(term) for term in ranking.order_terms()),  # fork-provider: coros
                         func.min(cast(EventRecord.id, String)),
                     ),
                 )
@@ -1379,8 +1385,8 @@ class EventRecordRepository(
                 local_sleep_date,
                 DataSource.provider,
                 DataSource.source,
-                DataSource.device_model,
-                DataSource.device_type,
+                model_group,  # fork-provider: coros
+                type_group,  # fork-provider: coros
             )
         ).subquery()
 

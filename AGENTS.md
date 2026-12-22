@@ -492,6 +492,7 @@ fork divergence.
     writes. Keep COROS recording-device and single-bound-watch parsing in `coros/devices.py`,
     per-reading matching in `coros_sources.reconcile_samples` and event reassignment in
     `EventRecordRepository._refresh_from` to preserve model credit without duplicating totals.
+    Group COROS sleep by wake date across models so a replacement watch cannot hide a nap.
     All three need
     resource-bound PKCE and the Streamable HTTP handshake. Preserve the read allowlists
     through adoption because Orion grants device control with sleep access. Dropping the
