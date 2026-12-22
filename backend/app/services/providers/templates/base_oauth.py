@@ -17,6 +17,7 @@ from app.models import UserConnection
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import AuthenticationMethod, ConnectionStatus
+from app.schemas.enums.provider import PURGE_ON_REVOKE  # fork-provider: coros
 from app.schemas.model_crud.credentials import (
     OAuthState,
     OAuthTokenResponse,
@@ -157,6 +158,13 @@ class BaseOAuthTemplate(ABC):
         more specific reason than ``refresh_failed``.
         """
         connection = self.connection_repo.get_by_user_and_provider(db, user_id, self.provider_name)
+        # begin fork-provider: coros
+        if self.provider_name in PURGE_ON_REVOKE:
+            # Serialize with reauthorization too, which does not take the Redis refresh lock.
+            connection = self.connection_repo.lock_connection(db, user_id, self.provider_name, ConnectionStatus.ACTIVE)
+            if not connection or connection.refresh_token != refresh_token:
+                raise ProviderError(self.provider_name, "OAuth grant changed during refresh")
+        # end fork-provider: coros
         spent_at = connection.updated_at if connection else None
         # The grant belongs to the account the connection is linked to now: a concurrent
         # re-authorization may move the connection to another account before this refresh returns.
@@ -165,6 +173,15 @@ class BaseOAuthTemplate(ABC):
         try:
             token_response = self._request_refresh(user_id, refresh_token)
         except ProviderAuthRejectedError as e:
+            # begin fork-provider: coros
+            # A valid replacement client can get invalid_grant for the old client's token.
+            if self.provider_name in PURGE_ON_REVOKE and (
+                not connection
+                or not connection.oauth_client_id
+                or connection.oauth_client_id != self.credentials.client_id
+            ):
+                raise ProviderError(self.provider_name, request_rejected=False) from None
+            # end fork-provider: coros
             if healed := self._adopt_linked_grant(db, user_id, connection, provider_user_id, refresh_token, spent_at):
                 return healed
             if revoke_on_failure:
@@ -232,6 +249,10 @@ class BaseOAuthTemplate(ABC):
         """Store a refreshed grant on the connection and, if the grant is shared, on its linked connections."""
         if not connection:
             return
+        # begin fork-provider: coros
+        if self.provider_name in PURGE_ON_REVOKE:
+            connection.oauth_client_id = self.credentials.client_id
+        # end fork-provider: coros
         # Keep the old refresh token if the provider didn't rotate it.
         refresh_token = token_response.refresh_token or spent_refresh_token
         self.connection_repo.update_tokens(
@@ -357,6 +378,10 @@ class BaseOAuthTemplate(ABC):
         connection = self.connection_repo.get_by_user_and_provider(db, user_id, self.provider_name)
         if not connection or connection.status == ConnectionStatus.REVOKED:
             return
+        # begin fork-provider: coros
+        if self.provider_name in PURGE_ON_REVOKE:
+            connection.access_token = connection.refresh_token = connection.token_expires_at = None
+        # end fork-provider: coros
         self.connection_repo.mark_as_revoked(db, connection)
         logger.info(
             "Connection revoked",
@@ -593,6 +618,12 @@ class BaseOAuthTemplate(ABC):
                 # Re-authorized with another provider account: link the connection to that account so
                 # its grant is never shared with the profiles linked to the old one.
                 existing_connection.provider_user_id = provider_user_id
+            # begin fork-provider: coros
+            if self.provider_name in PURGE_ON_REVOKE:
+                # Never associate a retained old refresh token with a new authorization.
+                existing_connection.refresh_token = token_response.refresh_token
+                existing_connection.oauth_client_id = self.credentials.client_id
+            # end fork-provider: coros
             # Update tokens, user info, and scope
             self.connection_repo.update_connection_info(
                 db,
@@ -621,6 +652,9 @@ class BaseOAuthTemplate(ABC):
                 access_token=token_response.access_token,
                 refresh_token=token_response.refresh_token,
                 token_expires_at=token_expires_at,
+                # begin fork-provider: coros
+                oauth_client_id=self.credentials.client_id if self.provider_name in PURGE_ON_REVOKE else None,
+                # end fork-provider: coros
                 scope=scope,
             )
             new_connection = self.connection_repo.create(db, connection_create)

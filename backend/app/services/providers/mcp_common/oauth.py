@@ -4,6 +4,7 @@ from urllib.parse import urlencode
 import httpx
 
 from app.schemas.auth import AuthenticationMethod
+from app.schemas.enums.provider import PURGE_ON_REVOKE  # fork-provider: coros
 from app.schemas.model_crud.credentials import OAuthTokenResponse
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.utils.exceptions import (
@@ -12,6 +13,9 @@ from app.utils.exceptions import (
     ProviderError,
     provider_error_from_response,
 )
+from app.utils.structured_logging import get_logger
+
+logger = get_logger(__name__)
 
 
 class MCPOAuth(BaseOAuthTemplate):
@@ -47,6 +51,30 @@ class MCPOAuth(BaseOAuthTemplate):
             fields["client_secret"] = credentials.client_secret
         return fields
 
+    # begin fork-provider: coros
+    introspection_url: str
+
+    def refresh_token_inactive(self, token: str) -> bool:
+        """Only an explicit false warrants a refresh. Never revoke on introspection alone."""
+        status = None
+        try:
+            response = httpx.post(
+                self.introspection_url,
+                data={**self._client_fields(), "token": token, "token_type_hint": "refresh_token"},
+                timeout=10,
+            )
+            status = response.status_code
+            if response.is_success:
+                body = response.json()
+                if isinstance(body, dict) and isinstance(body.get("active"), bool):
+                    return not body["active"]
+        except (httpx.HTTPError, ValueError):
+            pass
+        logger.warning("OAuth introspection inconclusive", provider=self.provider_name, status=status)
+        return False
+
+    # end fork-provider: coros
+
     def _exchange_token(self, code: str, code_verifier: str | None) -> OAuthTokenResponse:
         if not code_verifier:
             raise InvalidInputError("Missing PKCE verifier")
@@ -74,6 +102,17 @@ class MCPOAuth(BaseOAuthTemplate):
             raise ProviderError(self.provider_name, "OAuth token request failed") from None
         if response.status_code in (400, 401):
             if "refresh_token" in grant:
+                # begin fork-provider: coros
+                if self.provider_name in PURGE_ON_REVOKE:
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        body = None
+                    if not isinstance(body, dict) or body.get("error") != "invalid_grant":
+                        raise ProviderError(
+                            self.provider_name, upstream_status=response.status_code, request_rejected=False
+                        )
+                # end fork-provider: coros
                 raise ProviderAuthRejectedError(self.provider_name)
             raise InvalidInputError("Authorization code rejected")
         raise provider_error_from_response(self.provider_name, response.status_code)

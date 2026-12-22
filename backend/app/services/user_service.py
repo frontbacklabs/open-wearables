@@ -5,7 +5,6 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from app.database import DbSession
-from app.integrations.celery.tasks.delete_user_webhook_payloads_task import delete_user_webhook_payloads
 from app.integrations.celery.tasks.release_app_seat_task import release_app_seat
 from app.models import User
 from app.repositories.sample_owners import (
@@ -25,7 +24,7 @@ from app.schemas.model_crud.user_management import (
 )
 from app.schemas.utils import OldPaginatedResponse
 from app.services.app_registration_service import app_registration_service
-from app.services.outgoing_webhooks import svix as svix_service
+from app.services.outgoing_webhooks.events import schedule_webhook_payload_deletion  # fork-provider: coros
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.garmin.backfill_state import force_release_backfill_lock
 from app.services.services import AppService
@@ -35,11 +34,6 @@ from app.utils.exceptions import ConflictError, ResourceNotFoundError
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
-
-# Let queued emits finish before purging health data. For one developer, budget 155 s of
-# backoff plus 6 attempts at both ensure_application and send (4 x 15 s + 0.35 s per call).
-# 900 s covers ~879 s and stays below Redis's default 3600 s visibility timeout.
-_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS = 900
 
 
 class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdateInternal]):
@@ -134,7 +128,7 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
         user_id = user.id
         delete_samples_before_cascade(db_session, user_id)  # fork-provider: coros, eight_sleep, orion_sleep, throne
         deleted = self.crud.delete(db_session, user)
-        self._schedule_webhook_payload_deletion(user_id)
+        schedule_webhook_payload_deletion(user_id)  # fork-provider: coros
         self._schedule_app_seat_release(db_session, user_id)
         return deleted
 
@@ -146,26 +140,6 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
             release_app_seat.apply_async(args=[str(user_id)])
         except Exception as e:
             logger.warning("Failed to schedule app seat release on user deletion", user_id=user_id, error=str(e))
-
-    def _schedule_webhook_payload_deletion(self, user_id: str) -> None:
-        """Delete the user's outgoing webhook payloads from Svix in the background.
-
-        The countdown lets emit tasks already queued for this user land in Svix first,
-        so their payloads get deleted too.
-        """
-        if not svix_service.is_enabled():
-            return
-        try:
-            delete_user_webhook_payloads.apply_async(
-                args=[str(user_id)],
-                countdown=_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS,
-            )
-        except Exception as e:
-            logger.warning(
-                "Failed to schedule webhook payload deletion on user deletion",
-                user_id=user_id,
-                error=str(e),
-            )
 
     def get_detail(
         self,
