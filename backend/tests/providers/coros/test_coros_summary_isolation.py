@@ -3,19 +3,23 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, User
 from app.repositories import DataSourceRepository
+from app.repositories.series_rollup_repository import SeriesRollupRepository
 from app.schemas.enums import ProviderName
 from app.services.priority_service import priority_service
 from app.services.summaries_service import SummariesService
+from app.services.user_connection_service import user_connection_service
 from tests.factories import (
     DataPointSeriesFactory,
     DataSourceFactory,
     EventRecordFactory,
     SeriesTypeDefinitionFactory,
     SleepDetailsFactory,
+    UserConnectionFactory,
     UserFactory,
 )
 
@@ -193,3 +197,48 @@ def test_disconnect_preserves_every_oura_row(db: Session) -> None:
         assert len(rows) == 3
         assert len(after[name]) == 2
         assert [row for row in rows if row["source"]["provider"] == OURA] == after[name]
+
+
+def test_disconnect_two_coros_watches_keeps_oura_summaries_and_minutes(db: Session, mocker: MockerFixture) -> None:
+    _rank(db, OURA, COROS)
+    user = UserFactory()
+    UserConnectionFactory(user=user, provider=COROS, access_token=None)
+    mocker.patch("app.services.user_connection_service.schedule_webhook_payload_deletion")
+    oura = _device(user, OURA, "Ring 4")
+    _night(oura)
+    _sample(oura, "steps", 5)
+    _sample(oura, "heart_rate", 62)
+    baseline = _summaries(db, user)
+    (activity,) = baseline["activity"]
+    assert (activity["active_minutes"], activity["sedentary_minutes"], sum(activity["intensity_minutes"].values())) == (
+        0,
+        1,
+        0,
+    )
+    assert baseline["sleep"][0]["avg_heart_rate_bpm"] == 62
+
+    first = _device(user, COROS, "PACE 3")
+    second = _device(user, COROS, "PACE 4")
+    for day in (0, 1):
+        _night(first, day)
+        _sample(first, "steps", 321, day)
+        _sample(first, "heart_rate", 120, day)
+        DataPointSeriesFactory(data_source=second, value=140, recorded_at=START + timedelta(days=day, hours=3))
+    for source in (first, second):
+        SeriesRollupRepository().roll_up(db, source.id, [START.date(), START.date() + timedelta(days=1)])
+    db.commit()
+    before = _summaries(db, user)
+    assert before["activity"][0] == activity
+    assert before["sleep"][0] == baseline["sleep"][0]
+    mixed = before["activity"][1]
+    assert mixed["source"]["provider"] == COROS
+    assert mixed["source"]["device"] is None
+    assert mixed["steps"] == 321
+    assert mixed["active_minutes"] == 1
+    assert sum(mixed["intensity_minutes"].values()) == 2
+    assert before["sleep"][1]["avg_heart_rate_bpm"] == 130
+    assert before["sleep"][1]["source"]["device"] == "PACE 3"
+
+    user_connection_service.disconnect(db, user.id, COROS.value)
+    assert db.query(DataSource).filter_by(user_id=user.id, provider=COROS).count() == 0
+    assert _summaries(db, user) == baseline

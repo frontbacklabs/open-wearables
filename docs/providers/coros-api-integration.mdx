@@ -22,7 +22,7 @@ and a registered MCP client. Each app registers its own callback.
    Each successful refresh replaces the 180-day refresh token.
 
 <Warning>
-The `mcp.tools` scope also permits writes. Ren allows only seven read tools.
+The `mcp.tools` scope also permits writes. Ren allows only nine read tools.
 The `offline_access` scope enables scheduled refresh. OW identifies the connection by
 its own user ID and provider, so no profile or OpenID scope is requested.
 </Warning>
@@ -46,6 +46,13 @@ UTC for unzoned data. Confirm local day boundaries and field units during rollou
 | `queryDailyHealthData` | Steps, active and total kcal when identified, resting and average heart rate in bpm |
 | `queryHeartRateTimeSeries` | Timestamped heart rate in bpm |
 | `querySportRecords`, `queryActivitySummary` | Activity ID, sport, UTC interval, duration, meters, kcal, average and maximum bpm |
+
+Only whole COROS product names qualify for source metadata. Each workout uses the
+recording device from `queryActivityDetail`, including the DURA bike computer.
+For sleep, HRV, heart rate and daily totals, one `queryDevices` lookup per pull must identify
+exactly one watch and only known accessories alongside it. A bound DURA rules out attribution. Ambiguous or unavailable models
+stay null. Replays retain previously known models. Verify both response formats on a real
+account before rollout.
 
 Requests span up to seven days with cursor pagination. The client spaces requests at
 least two seconds apart per user and backs off on HTTP 429. COROS publishes a separate

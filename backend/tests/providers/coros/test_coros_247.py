@@ -87,6 +87,7 @@ def test_sync(db: Session, stage_zone: str | None, hour: str) -> None:
     data = CorosStrategy().data_247
     assert data
     tools = {
+        "queryDevices": {"devices": []},
         "querySleepOverview": {
             "timezone": "America/Chicago",
             "days": [

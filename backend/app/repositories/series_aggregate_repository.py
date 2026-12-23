@@ -640,12 +640,27 @@ def daily_activity(
     days: dict[tuple, list[SeriesAggregate | SampleDay]] = {}
     for row, day in rows:
         source = sources[row.data_source_id]
-        days.setdefault((day, source.provider, source.source, source.device_model, source.device_type), []).append(row)
+        # fork-provider: coros — a watch change can split a single provider day across sources.
+        device = (None, None) if source.provider == ProviderName.COROS else (source.device_model, source.device_type)
+        days.setdefault((day, source.provider, source.source, *device), []).append(row)  # fork-provider: coros
 
     heart_rate_id = get_series_type_id(SeriesType.heart_rate)
     sum_keys = {get_series_type_id(series_type): key for series_type, key in _ACTIVITY_SUMS.items()}
     results: list[ActivityAggregateResult] = []
     for (day, provider, source, device_model, device_type), day_rows in days.items():
+        # fork-provider: coros — credit a model only when all metrics on the day agree.
+        if provider == ProviderName.COROS:
+            devices = {
+                (sources[r.data_source_id].device_model, sources[r.data_source_id].device_type) for r in day_rows
+            }
+            # One provider total per metric. For overlapping legacy sample days,
+            # keep the same model tie-break as the summary priority lookup.
+            day_rows.sort(
+                key=lambda r: (r.computed_by != ComputedBy.PROVIDER, sources[r.data_source_id].device_model or "")
+            )
+            if len(devices) == 1:
+                device_model, device_type = devices.pop()
+        # end fork-provider: coros
         result: dict = {
             "activity_date": day,
             "provider": provider,
@@ -656,11 +671,19 @@ def daily_activity(
         }
         for type_id, key in sum_keys.items():
             sums = [float(r.sum) for r in day_rows if r.series_type_definition_id == type_id and r.sum is not None]
+            if provider == ProviderName.COROS:  # fork-provider: coros
+                sums = sums[:1]
             if sums:
                 result[key] = round(sum(sums)) if key in _INT_SUMS else sum(sums)
         heart_rate = [r for r in day_rows if r.series_type_definition_id == heart_rate_id]
         # Each source's day counts once: a provider's row (count 1) and ours (one per sample) weigh the same.
-        if averages := [float(r.avg) for r in heart_rate if r.avg is not None]:
+        # fork-provider: coros — prefer the provider day, else weight partial days by sample count.
+        if provider == ProviderName.COROS:
+            heart_rate = [r for r in heart_rate if r.computed_by == ComputedBy.PROVIDER] or heart_rate
+            weighted = [(float(r.avg), r.count) for r in heart_rate if r.avg is not None and r.count]
+            if weighted:
+                result["hr_avg"] = round(sum(avg * count for avg, count in weighted) / sum(n for _, n in weighted))
+        elif averages := [float(r.avg) for r in heart_rate if r.avg is not None]:  # fork-provider: coros
             result["hr_avg"] = round(sum(averages) / len(averages))
         if maxes := [int(r.max) for r in heart_rate if r.max is not None]:
             result["hr_max"] = max(maxes)

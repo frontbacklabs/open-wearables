@@ -6,6 +6,7 @@ from sqlalchemy import Row, select, text
 
 from app.constants.sdk_providers import SDK_PROVIDERS
 from app.database import DbSession
+from app.integrations import rollup_queue  # fork-provider: coros
 from app.models import DataSource, EventRecordAggregate, SeriesAggregate
 from app.repositories.aggregate_repository import AggregateRepository
 from app.repositories.data_source_repository import DataSourceRepository
@@ -71,11 +72,12 @@ _SESSIONS = text("""
         coalesce(((start_datetime AT TIME ZONE 'UTC') + coalesce(zone_offset, '+00:00')::interval)::date
             < CAST(:frozen_before AS date), false) AS frozen
     FROM event_record
-    WHERE data_source_id = :source_id AND category = ANY(:categories)
+    WHERE data_source_id = ANY(:source_ids) AND category = ANY(:categories) -- fork-provider: coros
         AND start_datetime < :hi AND end_datetime >= :lo
     ORDER BY id
     FOR KEY SHARE
 """)
+
 
 # One index range per session: joined plainly, a month of sessions makes the planner hash the whole sample table.
 _SESSION_STATS = text(f"""
@@ -84,13 +86,34 @@ _SESSION_STATS = text(f"""
     CROSS JOIN LATERAL (
         SELECT s.series_type_definition_id, {_STATS}
         FROM series_sample s
-        WHERE s.data_source_id = er.data_source_id
+        WHERE s.data_source_id = ANY(:source_ids) -- fork-provider: coros
             AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime
             AND {every_series_type_sql("s")}
         GROUP BY 1
     ) stats
     WHERE er.id = ANY(:record_ids)
 """)
+
+# fork-provider: coros — matching instants on two sources count once, even in legacy imports.
+_COROS_SESSION_STATS = text(f"""
+    SELECT er.id AS record_id, stats.*
+    FROM event_record er
+    CROSS JOIN LATERAL (
+        SELECT s.series_type_definition_id, {_STATS}
+        FROM (
+            SELECT DISTINCT ON (p.series_type_definition_id, p.recorded_at)
+                p.series_type_definition_id, p.recorded_at, p.value
+            FROM series_sample p
+            WHERE p.data_source_id = ANY(:source_ids)
+                AND p.recorded_at >= er.start_datetime AND p.recorded_at <= er.end_datetime
+                AND {every_series_type_sql("p")}
+            ORDER BY p.series_type_definition_id, p.recorded_at, p.data_source_id
+        ) s
+        GROUP BY 1
+    ) stats
+    WHERE er.id = ANY(:record_ids)
+""")
+# end fork-provider: coros
 
 _DAYS_BEFORE = text(f"""
     SELECT DISTINCT {_SAMPLE_DAY} AS day FROM series_sample s
@@ -127,25 +150,38 @@ class SeriesRollupRepository:
         Days before ``frozen_before`` and sessions started before it have lost their samples to retention,
         so they are never recomputed: they only gain rows they lack, from whatever samples came late.
 
-        An SDK source is held under the lock of range replacement until the caller commits, so a day replaced
-        meanwhile doesn't get back the summary of the samples it lost.
+        SDK replacement and COROS reattribution share their writer lock with rollup until commit,
+        so a day cannot regain a summary of samples it lost.
         """
-        self._lock_sdk_source(db_session, source_id)
+        session_sources = self._lock_mutable_source(db_session, source_id)  # fork-provider: coros
         changed: set[date] = set()
         for run in _runs(sorted(set(days))):
             lo = utc_midnight(run[0]) - OFFSET_REACH
             hi = utc_midnight(run[-1]) + timedelta(days=1) + OFFSET_REACH
             changed.update(self._roll_up_days(db_session, source_id, run, lo, hi, frozen_before))
-            changed.update(self._roll_up_sessions(db_session, source_id, lo, hi, frozen_before))
+            # A partial COROS replay can split a sleep or workout across watches.  # fork-provider: coros
+            changed.update(self._roll_up_sessions(db_session, session_sources, lo, hi, frozen_before))
         return changed
 
     @staticmethod
-    def _lock_sdk_source(db_session: DbSession, source_id: UUID) -> None:
+    def _lock_mutable_source(db_session: DbSession, source_id: UUID) -> list[UUID]:  # fork-provider: coros
         owner = db_session.execute(
             select(DataSource.user_id, DataSource.provider).where(DataSource.id == source_id)
         ).one_or_none()
-        if owner is not None and (provider := ProviderName(owner.provider)).value in SDK_PROVIDERS:
+        # fork-provider: coros — serialize the stats read and write with sample reassignment.
+        if owner is None:
+            return [source_id]
+        provider = ProviderName(owner.provider)
+        if provider.value in SDK_PROVIDERS or provider == ProviderName.COROS:  # fork-provider: coros
             DataSourceRepository.lock_users(db_session, provider, {owner.user_id})
+        if provider == ProviderName.COROS:
+            return list(
+                db_session.scalars(
+                    select(DataSource.id).where(DataSource.user_id == owner.user_id, DataSource.provider == provider)
+                )
+            )
+        return [source_id]
+        # end fork-provider: coros
 
     def sources(self, db_session: DbSession, after: UUID, limit: int) -> list[UUID]:
         """Data sources in id order, ``limit`` at a time after ``after``."""
@@ -212,24 +248,36 @@ class SeriesRollupRepository:
         return changed
 
     def _roll_up_sessions(
-        self, db_session: DbSession, source_id: UUID, lo: datetime, hi: datetime, frozen_before: date | None
+        self,
+        db_session: DbSession,
+        source_ids: list[UUID],
+        lo: datetime,
+        hi: datetime,
+        frozen_before: date | None,
     ) -> set[date]:
         params = {
-            "source_id": source_id,
+            "source_ids": source_ids,  # fork-provider: coros
             "lo": lo,
             "hi": hi,
-            "categories": _SESSION_CATEGORIES,
+            "categories": _SESSION_CATEGORIES,  # fork-provider: coros
             "frozen_before": frozen_before,
         }
         sessions = {row.id: row for row in db_session.execute(_SESSIONS, params)}
         if not sessions:
             return set()
         rows: dict[bool, list[dict]] = {True: [], False: []}
+        archived = (
+            _archived_session_metrics(db_session, source_ids, list(sessions)) if len(source_ids) > 1 else set()
+        )  # fork-provider: coros
         # The planner prices a batch of sessions high enough to JIT-compile it; compilation costs
         # far more than the short index ranges the query actually reads.
         db_session.execute(text("SET LOCAL jit = off"))
-        for row in db_session.execute(_SESSION_STATS, {"record_ids": list(sessions)}):
-            rows[not sessions[row.record_id].frozen].append(
+        for row in db_session.execute(
+            _COROS_SESSION_STATS if len(source_ids) > 1 else _SESSION_STATS,
+            {"record_ids": list(sessions), "source_ids": source_ids},
+        ):  # fork-provider: coros
+            key = (row.record_id, row.series_type_definition_id)  # fork-provider: coros
+            rows[not sessions[row.record_id].frozen and key not in archived].append(  # fork-provider: coros
                 {
                     "record_id": row.record_id,
                     "series_type_definition_id": row.series_type_definition_id,
@@ -246,6 +294,41 @@ class SeriesRollupRepository:
     @staticmethod
     def _write(repo: AggregateRepository, db_session: DbSession, rows: dict[bool, list[dict]]) -> list[tuple]:
         return repo.replace(db_session, rows[True]) + repo.insert_missing_keys(db_session, rows[False])
+
+
+# fork-provider: coros — retention deletes sources sequentially. A source cutoff only
+# applies to metrics rolled up on a deleted local day that intersects this session.
+def _archived_session_metrics(db: DbSession, sources: list[UUID], records: list[UUID]) -> set[tuple[UUID, int]]:
+    # Let an unavailable watermark abort the batch before retention deletes any samples.
+    cutoffs = [rollup_queue.source_deleted_before(source) or date.min for source in sources]
+    # Retention commits the deletion before writing the watermark. Also check for missing
+    # samples on the source's local day. A clock change can move its last reading past
+    # period_end, which uses the first reading's offset for the entire day.
+    query = text(f"""
+        SELECT DISTINCT er.id, a.series_type_definition_id
+        FROM unnest(CAST(:sources AS uuid[]), CAST(:cutoffs AS date[])) AS deleted(source_id, cutoff)
+        JOIN series_aggregate a ON a.data_source_id = deleted.source_id
+            AND a.computed_by = 'open_wearables' AND a.period_kind = 'day'
+        CROSS JOIN LATERAL (
+            SELECT ((a.period_start AT TIME ZONE 'UTC') + a.zone_offset::interval)::date AS day
+        ) local_day
+        JOIN event_record er ON local_day.day BETWEEN
+            ((er.start_datetime AT TIME ZONE 'UTC') + coalesce(er.zone_offset, '+00:00')::interval)::date
+            AND ((er.end_datetime AT TIME ZONE 'UTC') + coalesce(er.zone_offset, '+00:00')::interval)::date
+        WHERE er.id = ANY(:records) AND (local_day.day < deleted.cutoff OR a.count > (
+            SELECT count(*) FROM series_sample s
+            WHERE s.data_source_id = a.data_source_id
+                AND s.series_type_definition_id = a.series_type_definition_id
+                AND s.recorded_at >= (local_day.day::timestamp AT TIME ZONE 'UTC') - :reach
+                AND s.recorded_at < ((local_day.day + 1)::timestamp AT TIME ZONE 'UTC') + :reach
+                AND {sample_day_sql("s")} = local_day.day
+        ))
+    """)
+    params = {"sources": sources, "cutoffs": cutoffs, "records": records, "reach": OFFSET_REACH}
+    return {(record, metric) for record, metric in db.execute(query, params)}
+
+
+# end fork-provider: coros
 
 
 def _stats(row: Row) -> dict:

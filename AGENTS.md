@@ -486,7 +486,16 @@ fork divergence.
     rule 9, including `services/providers/mcp_common/`, the callback issuer check,
     `scripts/register_mcp_oauth_client.py` and optional buildspec secrets. COROS also
     needs its separate OAuth resource host and read guard because its scope grants
-    writes. All three need
+    writes. Keep COROS recording-device and single-bound-watch parsing in `coros/devices.py`,
+    per-reading matching in `coros_sources.reconcile_samples` and event reassignment in
+    `EventRecordRepository._refresh_from` to preserve model credit without duplicating totals.
+    Group COROS sleep by wake date and intensity by minute across models so a watch
+    change cannot hide naps or qualifying minutes in daily summaries.
+    Keep frozen daily metrics out of replay upserts in `coros_sources.py`. Count
+    each COROS instant once across the user's sources in `SeriesRollupRepository`
+    and the sleep and workout fallbacks in `event_record_repository.py` and
+    `event_record_service.py` so partial replays cannot shrink session averages.
+    All three need
     resource-bound PKCE and the Streamable HTTP handshake. Preserve the read allowlists
     through adoption because Orion grants device control with sleep access. Dropping the
     shared code would break all three syncs. Candidate for upstreaming.

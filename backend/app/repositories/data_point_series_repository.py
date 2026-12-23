@@ -101,6 +101,10 @@ from app.utils.structured_logging import get_logger
 logger = get_logger(__name__)
 
 # Source names and models can coincide across providers. (fork-provider: coros)
+# Count each COROS minute once across watches, retaining the model on the daily row.
+_MINUTE_MODEL = case((DataSource.provider.is_distinct_from(ProviderName.COROS), DataSource.device_model)).label(
+    "device_model"
+)
 _MINUTE_GROUP = case((DataSource.provider.in_(UNSHARED_PROVIDERS), DataSource.provider)).label("sharing_group")
 # end fork-provider: coros
 
@@ -1512,7 +1516,7 @@ class DataPointSeriesRepository(
             db_session.query(
                 local_date.label("activity_date"),
                 DataSource.source,
-                DataSource.device_model,
+                _MINUTE_MODEL,  # fork-provider: coros
                 _MINUTE_GROUP,  # fork-provider: coros
                 minute_trunc.label("minute_bucket"),
                 func.sum(self.model.value).label("steps_in_minute"),
@@ -1526,7 +1530,7 @@ class DataPointSeriesRepository(
             .group_by(
                 local_date,
                 DataSource.source,
-                DataSource.device_model,
+                _MINUTE_MODEL,  # fork-provider: coros
                 _MINUTE_GROUP,  # fork-provider: coros
                 minute_trunc,
             )
@@ -1655,7 +1659,7 @@ class DataPointSeriesRepository(
             db_session.query(
                 local_date.label("activity_date"),
                 DataSource.source,
-                DataSource.device_model,
+                _MINUTE_MODEL,  # fork-provider: coros
                 _MINUTE_GROUP,  # fork-provider: coros
                 minute_trunc.label("minute_bucket"),
                 func.avg(self.model.value).label("avg_hr_in_minute"),
@@ -1669,7 +1673,7 @@ class DataPointSeriesRepository(
             .group_by(
                 local_date,
                 DataSource.source,
-                DataSource.device_model,
+                _MINUTE_MODEL,  # fork-provider: coros
                 _MINUTE_GROUP,  # fork-provider: coros
                 minute_trunc,
             )

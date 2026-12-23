@@ -39,8 +39,14 @@ class CorosWorkouts(BaseWorkoutsTemplate):
             seen.add(activity.label_id)
             summary = client.call("queryActivitySummary", labelId=activity.label_id, sportType=activity.sport_type)
             metrics = next(mcp_parse.rows(summary), {})
+            model = client.device_model("queryActivityDetail", labelId=activity.label_id, sportType=activity.sport_type)
             result.append(
-                {**row, **{k: v for k, v in metrics.items() if v is not None}, **activity.model_dump(by_alias=True)}
+                {
+                    **row,
+                    **{k: v for k, v in metrics.items() if v is not None},
+                    **activity.model_dump(by_alias=True),
+                    "_recording_model": model,
+                }
             )
         return result
 

@@ -33,10 +33,11 @@ from app.repositories import (
 )
 from app.repositories.data_point_series_repository import WorkoutWindow
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
-from app.repositories.event_record_repository import local_days
+from app.repositories.event_record_repository import coros_workout_averages, local_days  # fork-provider: coros
 from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import (
     EventCategory,
+    ProviderName,  # fork-provider: coros
     ReproductiveHealthType,
     SeriesType,
     SourceSelection,
@@ -1019,6 +1020,16 @@ class EventRecordService(
         records, has_more, next_cursor, previous_cursor = self._page(records, params)
 
         statistics = self.crud.get_workout_statistics(db_session, [r.id for r, _ in records])
+        # fork-provider: coros — the normal writer fallback prefers only the recording device.
+        missing = [
+            record.id
+            for record, source in records
+            if source.provider == ProviderName.COROS and statistics[record.id].get("heart_rate_avg") is None
+        ]
+        if missing:
+            for record_id, average in coros_workout_averages(db_session, missing).items():
+                statistics[record_id]["heart_rate_avg"] = average
+        # end fork-provider: coros
         computed_hr = self._resolve_avg_hr(db_session, [r for r, _ in records], statistics)
 
         data = []

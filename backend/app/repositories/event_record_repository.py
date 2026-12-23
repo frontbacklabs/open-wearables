@@ -79,13 +79,41 @@ def _nap_condition(is_nap: bool) -> ColumnElement[bool]:
 _EXTERNAL_ID_CATEGORIES = frozenset({EventCategory.WORKOUT, EventCategory.SLEEP})
 
 
+# fork-provider: coros — use the same tie-break as the session rollup before it runs.
+_COROS_SESSION_AVG = """
+    SELECT avg(points.value) FROM (
+        SELECT DISTINCT ON (s.recorded_at) s.value FROM data_source ds
+        JOIN series_sample s ON s.data_source_id = ds.id AND s.series_type_definition_id = m.type_id
+            AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime
+        WHERE ds.user_id = own.user_id AND ds.provider = 'coros'
+        ORDER BY s.recorded_at, s.data_source_id
+    ) points
+"""
+
+
+def coros_workout_averages(db: DbSession, records: list[UUID]) -> dict[UUID, Decimal]:
+    query = text(f"""
+        SELECT er.id, ({_COROS_SESSION_AVG}) AS average
+        FROM event_record er JOIN data_source own ON own.id = er.data_source_id
+        CROSS JOIN (SELECT CAST(:metric AS integer) AS type_id) m
+        WHERE er.id = ANY(:records) AND own.provider = 'coros'
+    """)
+    params = {"records": records, "metric": get_series_type_id(SeriesType.heart_rate)}
+    return {row.id: row.average for row in db.execute(query, params) if row.average is not None}
+
+
+# end fork-provider: coros
+
 # What the user's other devices recorded inside a sleep, for the series the sleep's own device has no value of:
 # a sleep logged by an app while a watch measured the night.
 # Only the (sleep, series) pairs the sleep lacks: the sleep's own device's readings inside it (rolled up within
 # 15 minutes, until then only samples), else the user's other devices'. Scalar subqueries, so the second is read
 # only where the first is empty, each one index range: joined plainly, the planner hashes the whole sample table.
-_NIGHT_FROM_SAMPLES = text("""
+_NIGHT_FROM_SAMPLES = text(f"""
     SELECT m.record_id, m.type_id, coalesce(
+        -- fork-provider: coros — match the sleep rollup across the user's COROS sources.
+        CASE WHEN own.provider = 'coros' THEN ({_COROS_SESSION_AVG}) END,
+        -- end fork-provider: coros
         (SELECT avg(s.value) FROM series_sample s
          WHERE s.data_source_id = er.data_source_id AND s.series_type_definition_id = m.type_id
             AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime),
@@ -328,6 +356,12 @@ class EventRecordRepository(
         """
         fields = ("type", "source_name", "duration_seconds", "start_datetime", "end_datetime", "zone_offset")
         updates = {field: value for field in fields if (value := getattr(creator, field)) is not None}
+        # fork-provider: coros — move only this replay, never label other events sharing the unknown source.
+        if creator.device_model and self.data_source_repo.provider_of(creator) == ProviderName.COROS:
+            source = db_session.get(DataSource, record.data_source_id)
+            if source and source.device_model is None:
+                updates["data_source_id"] = self.data_source_repo.ensure_for_creator(db_session, creator).id
+        # end fork-provider: coros
         if all(getattr(record, field) == value for field, value in updates.items()):
             return record
         old_end = record.end_datetime
@@ -542,6 +576,8 @@ class EventRecordRepository(
         return existing
 
     def create(self, db_session: DbSession, creator: EventRecordCreate) -> EventRecord:
+        if creator.source == "coros":  # fork-provider: coros
+            self.data_source_repo.lock_users(db_session, ProviderName.COROS, {creator.user_id})  # fork-provider: coros
         if existing := self._fetch_by_external_id(db_session, [creator]).get(creator.id):
             record = self._refresh_from(db_session, existing, creator)
             db_session.commit()
@@ -1253,6 +1289,11 @@ class EventRecordRepository(
             .all()
         )
 
+    @staticmethod
+    def _sleep_key(day: date, provider: str, source: str | None, model: str | None) -> tuple:
+        # fork-provider: coros — session details and physiology follow the wake-date grouping.
+        return day, provider, source, None if provider == ProviderName.COROS else model
+
     def get_sleep_summaries(
         self,
         db_session: DbSession,
@@ -1291,6 +1332,14 @@ class EventRecordRepository(
             Date,
         )
 
+        # fork-provider: coros — a watch change can split one wake date across sources.
+        separate_devices = DataSource.provider.is_distinct_from(ProviderName.COROS)
+        model_group = case((separate_devices, DataSource.device_model))
+        type_group = case((separate_devices, DataSource.device_type))
+        model = func.coalesce(DataSource.device_model, "")
+        same_model = func.min(model) == func.max(model)
+        # end fork-provider: coros
+
         # Build base aggregated query as subquery
         # Join with SleepDetails to get sleep stage data
         # Cast UUID to text for min() since PostgreSQL doesn't support min() on UUID directly
@@ -1319,16 +1368,14 @@ class EventRecordRepository(
                 ).label("total_duration"),
                 DataSource.provider,
                 DataSource.source,
-                DataSource.device_model,
-                # Functionally dependent on the three columns above (uq_data_source_identity),
-                # so grouping by it as well cannot change the number of groups.
-                DataSource.device_type,
+                case((same_model, func.max(DataSource.device_model))).label("device_model"),  # fork-provider: coros
+                case((same_model, func.max(DataSource.device_type))).label("device_type"),  # fork-provider: coros
                 func.min(cast(EventRecord.id, String)).label("record_id_text"),
                 func.row_number()
                 .over(
                     partition_by=local_sleep_date,
                     order_by=(
-                        *ranking.order_terms(),
+                        *(func.min(term) for term in ranking.order_terms()),  # fork-provider: coros
                         func.min(cast(EventRecord.id, String)),
                     ),
                 )
@@ -1378,8 +1425,8 @@ class EventRecordRepository(
                 local_sleep_date,
                 DataSource.provider,
                 DataSource.source,
-                DataSource.device_model,
-                DataSource.device_type,
+                model_group,  # fork-provider: coros
+                type_group,  # fork-provider: coros
             )
         ).subquery()
 
@@ -1443,7 +1490,7 @@ class EventRecordRepository(
         results = query.limit(limit + 1).all()
 
         # Transform results to dict format
-        summaries = []
+        summaries: list[dict] = []  # fork-provider: coros
         for row in results:
             # Calculate weighted average efficiency
             efficiency_percent = None
@@ -1483,14 +1530,16 @@ class EventRecordRepository(
             self._get_sleep_sessions(db_session, user_id, min(nights), max(nights)) if nights else ({}, {})
         )
         # Aggregates and stage timelines only for the page's main sleeps: one source per night, no naps.
-        page_keys = {(s["sleep_date"], s["provider"], s["source"], s["device_model"]) for s in summaries}
+        page_keys = {  # fork-provider: coros
+            self._sleep_key(s["sleep_date"], s["provider"], s["source"], s["device_model"]) for s in summaries
+        }
         page_sleeps = {key: sleeps for key, sleeps in main_sleeps_by_key.items() if key in page_keys}
         physiology = self._sleep_physiology(db_session, page_sleeps)
         stages = self._sleep_stages(
             db_session, [record_id for sleeps in page_sleeps.values() for record_id, _ in sleeps]
         )
         for summary in summaries:
-            key = (
+            key = self._sleep_key(  # fork-provider: coros
                 summary["sleep_date"],
                 summary["provider"],
                 summary["source"],
@@ -1563,7 +1612,7 @@ class EventRecordRepository(
         sessions_by_key: dict[tuple, list[dict]] = {}
         main_sleeps_by_key: dict[tuple, list[tuple[UUID, int]]] = {}
         for row in rows:
-            key = (row.sleep_date, row.provider, row.source, row.device_model)
+            key = self._sleep_key(row.sleep_date, row.provider, row.source, row.device_model)  # fork-provider: coros
             if not row.is_nap:
                 main_sleeps_by_key.setdefault(key, []).append((row.record_id, int(row.duration_seconds or 0)))
             sessions_by_key.setdefault(key, []).append(
