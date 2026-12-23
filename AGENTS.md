@@ -491,6 +491,10 @@ fork divergence.
     `EventRecordRepository._refresh_from` to preserve model credit without duplicating totals.
     Group COROS sleep by wake date and intensity by minute across models so a watch
     change cannot hide naps or qualifying minutes in daily summaries.
+    Keep frozen daily metrics out of replay upserts in `coros_sources.py`. Count
+    each COROS instant once across the user's sources in `SeriesRollupRepository`
+    and the sleep and workout fallbacks in `event_record_repository.py` and
+    `event_record_service.py` so partial replays cannot shrink session averages.
     All three need
     resource-bound PKCE and the Streamable HTTP handshake. Preserve the read allowlists
     through adoption because Orion grants device control with sleep access. Dropping the

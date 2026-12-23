@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import date
 from uuid import UUID
 
-from sqlalchemy import DateTime, all_, any_, cast, delete, select, update
+from sqlalchemy import DateTime, all_, any_, cast, delete, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from app.database import DbSession
@@ -12,19 +12,20 @@ from app.integrations import rollup_queue
 from app.models import DataSource, SeriesAggregate, SeriesSample
 from app.repositories.archival_repository import ArchivalSettingRepository
 from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.local_day import OFFSET_REACH, sample_day_sql
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.schemas.enums import ComputedBy, DeviceType, PeriodKind, ProviderName, get_series_type_id
 from app.schemas.model_crud.activities.data_point_series import CalendarPeriod, TimeSeriesSampleCreate
 from app.utils.dates import local_date
 
 
-def _frozen_before(db: DbSession, source_id: UUID) -> date:
+def _frozen_before(db: DbSession, source_id: UUID, *, unavailable: date = date.max) -> date:
     # A retention batch may have removed this source's samples before the global cutoff advances.
     try:
         partial = rollup_queue.source_deleted_before(source_id)
     except Exception:
-        # If retention status is unavailable, leave the original attribution intact.
-        return date.max
+        # Keep attribution in place by default. The archive check can also see missing raw rows.
+        partial = unavailable
     return max(partial or date.min, ArchivalSettingRepository().deleted_before(db) or date.min)
 
 
@@ -41,12 +42,45 @@ def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampl
             sample.device_type = DeviceType.WATCH
         by_series[get_series_type_id(sample.series_type), sample.period is not None].append(sample)
 
+    samples.clear()
     # A daily value and an instantaneous HR sample can share both metric and timestamp.
     for (metric, daily), group in by_series.items():
         if daily:
             _reconcile_days(db, user_id, metric, group)
         else:
+            archived = _archived_days(db, user_id, metric, group)
+            group = [s for s in group if local_date(s.recorded_at, s.zone_offset) not in archived]
+            if not group:
+                continue
             _reconcile_points(db, user_id, metric, group)
+        samples.extend(group)
+
+
+def _archived_days(db: DbSession, user_id: str, metric: int, group: list[TimeSeriesSampleCreate]) -> set[date]:
+    """A frozen metric has no instant-level provenance. Never reconstruct it on a second source."""
+    days = {local_date(s.recorded_at, s.zone_offset) for s in group}
+    # Deletion can commit before the source watermark is written. Check the remaining
+    # samples against the daily count as well, using their own offsets across DST.
+    query = text(f"""
+        SELECT a.data_source_id, local_day.day, a.count > (
+            SELECT count(*) FROM series_sample s
+            WHERE s.data_source_id = a.data_source_id AND s.series_type_definition_id = :metric
+                AND s.recorded_at >= (local_day.day::timestamp AT TIME ZONE 'UTC') - :reach
+                AND s.recorded_at < ((local_day.day + 1)::timestamp AT TIME ZONE 'UTC') + :reach
+                AND {sample_day_sql("s")} = local_day.day
+        ) AS missing
+        FROM series_aggregate a JOIN data_source ds ON ds.id = a.data_source_id
+        CROSS JOIN LATERAL (
+            SELECT ((a.period_start AT TIME ZONE 'UTC') + a.zone_offset::interval)::date AS day
+        ) local_day
+        WHERE ds.user_id = :user_id AND ds.provider = 'coros'
+            AND a.series_type_definition_id = :metric AND a.computed_by = 'open_wearables'
+            AND a.period_kind = 'day' AND local_day.day = ANY(:days)
+    """)
+    rows = db.execute(query, {"user_id": user_id, "metric": metric, "days": list(days), "reach": OFFSET_REACH}).all()
+    sources = {row.data_source_id for row in rows}
+    cutoffs = {source: _frozen_before(db, source, unavailable=date.min) for source in sources}
+    return {row.day for row in rows if row.missing or row.day < cutoffs[row.data_source_id]}
 
 
 def _reconcile_days(db: DbSession, user_id: str, metric: int, group: list[TimeSeriesSampleCreate]) -> None:

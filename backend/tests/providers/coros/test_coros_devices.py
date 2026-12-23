@@ -13,10 +13,11 @@ from app.models import DataSource, EventRecord, EventRecordAggregate, SeriesAggr
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.series_rollup_repository import SeriesRollupRepository
 from app.schemas.enums import ComputedBy, ProviderName
+from app.services.archival_service import ArchivalService
 from app.services.providers.coros.client import CorosClient
 from app.services.providers.coros.strategy import CorosStrategy
 from app.utils.exceptions import ProviderAuthRejectedError, ProviderError, ProviderRateLimitError
-from tests.factories import ApiKeyFactory, UserFactory
+from tests.factories import ApiKeyFactory, DataPointSeriesFactory, DataSourceFactory, EventRecordFactory, UserFactory
 from tests.utils import api_key_headers
 
 DAY = datetime(2026, 10, 15, tzinfo=UTC)
@@ -248,7 +249,8 @@ def test_archived_rollup_survives_partial_replay(db: Session, mocker: MockerFixt
     db.query(SeriesSample).delete()
     db.commit()
     # A late partial upload arrives before the model becomes known.
-    sync(db, mocker, user.id, NONE)
+    DataPointSeriesFactory(data_source=source, recorded_at=DAY.replace(hour=10, minute=30), value=123)
+    db.commit()
     cutoff = DAY.replace(day=16).date()
     mocker.patch(
         "app.repositories.archival_repository.ArchivalSettingRepository.deleted_before",
@@ -330,7 +332,7 @@ def test_replay_corrects_legacy_duplicate_day(db: Session, client: TestClient, m
 
 
 @pytest.mark.parametrize(
-    "rollup", ["raw", "archived", "late", "shortened", "missing_marker", "first_rollup", "fall_back"]
+    "rollup", ["raw", "duplicate", "archived", "late", "shortened", "missing_marker", "first_rollup", "fall_back"]
 )
 def test_partial_sleep_replay_keeps_all_readings(
     db: Session, client: TestClient, mocker: MockerFixture, rollup: str
@@ -349,6 +351,9 @@ def test_partial_sleep_replay_keeps_all_readings(
     )
     db.commit()
     sync(db, mocker, user.id, ONE, overnight=True)
+    if rollup in {"raw", "duplicate"}:
+        DataPointSeriesFactory(data_source=original, recorded_at=DAY.replace(hour=5), value=60)
+        db.commit()
     if rollup != "raw":
         watch = db.query(DataSource).filter_by(device_model=WATCH).one()
         if rollup == "fall_back":
@@ -466,3 +471,115 @@ def test_current_night_correction_after_midnight(db: Session, mocker: MockerFixt
     repo.roll_up(db, watch.id, [DAY.date()])
     db.commit()
     assert db.query(EventRecordAggregate).one().avg == 76
+
+
+@pytest.mark.parametrize("full", [True, False])
+@pytest.mark.parametrize("boundary", ["global", "source", "missing_marker"])
+def test_expired_day_replay_does_not_rebuild_heart_rate(
+    db: Session, mocker: MockerFixture, full: bool, boundary: str
+) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, NONE, extra=True)
+    original = db.query(DataSource).one()
+    cutoff = DAY.date() + timedelta(days=1)
+    retention = ArchivalService()
+    mocker.patch.object(retention, "_mark_source_deleted_before")
+    assert sum(retention._delete_source_before(db, original.id, cutoff, True, None)) == 3
+    frozen = db.query(SeriesAggregate).filter_by(computed_by=ComputedBy.OPEN_WEARABLES)
+    saved = frozen.one()
+    identity = (saved.id, saved.data_source_id, saved.avg, saved.count)
+    assert saved.count == 3
+    assert db.query(SeriesSample).count() == 0
+    # Simulate importing the step metric for this date for the first time on replay.
+    db.query(SeriesAggregate).filter_by(sum=321).delete()
+    db.commit()
+    global_cutoff = cutoff if boundary == "global" else None
+    mocker.patch(
+        "app.repositories.archival_repository.ArchivalSettingRepository.deleted_before", return_value=global_cutoff
+    )
+    mocker.patch(
+        "app.integrations.rollup_queue.source_deleted_before",
+        side_effect=lambda source: cutoff if boundary == "source" and source == original.id else None,
+    )
+    sync(db, mocker, user.id, ONE, extra=full)
+    assert db.query(SeriesSample).count() == 0
+    for source in db.query(DataSource).all():
+        list(retention._delete_source_before(db, source.id, cutoff, True, global_cutoff))
+    assert sum(row.count for row in frozen) == 3
+    row = frozen.one()
+    assert (row.id, row.data_source_id, row.avg, row.count) == identity
+    assert original.device_model is None
+    sync(db, mocker, user.id, ONE, day=DAY + timedelta(days=1))
+    watch = db.query(DataSource).filter_by(device_model=WATCH).one()
+    assert db.query(SeriesSample).one().data_source_id == watch.id
+    assert db.query(SeriesAggregate).filter_by(sum=321, data_source_id=watch.id).count() == 2
+
+
+def test_missing_retention_status_keeps_live_samples(db: Session, mocker: MockerFixture) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, NONE)
+    source = db.query(DataSource).one()
+    SeriesRollupRepository().roll_up(db, source.id, [DAY.date()])
+    db.commit()
+    mocker.patch("app.integrations.rollup_queue.source_deleted_before", side_effect=ConnectionError)
+    sync(db, mocker, user.id, ONE, extra=True)
+    assert db.query(SeriesSample).count() == 3
+    assert db.query(SeriesSample).filter_by(data_source_id=source.id).count() == 1
+
+
+@pytest.mark.parametrize("mode", ["raw", "rolled", "retained", "provider"])
+def test_split_workout_heart_rate(db: Session, client: TestClient, mocker: MockerFixture, mode: str) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, NONE, extra=True)
+    original = db.query(DataSource).one()
+    sync(db, mocker, user.id, ONE)
+    watch = db.query(DataSource).filter_by(device_model=WATCH).one()
+    workout = EventRecordFactory(data_source=watch, start_datetime=DAY.replace(hour=10))
+    # A duplicate instant, another user's watch, another provider and an out-of-window point.
+    DataPointSeriesFactory(data_source=original, recorded_at=DAY.replace(hour=10, minute=30), value=123)
+    for source in (
+        DataSourceFactory(user=user, provider="oura"),
+        DataSourceFactory(user=UserFactory(), provider="coros"),
+    ):
+        DataPointSeriesFactory(data_source=source, recorded_at=DAY.replace(hour=10, minute=40), value=190)
+    DataPointSeriesFactory(data_source=watch, recorded_at=DAY.replace(hour=12), value=190)
+    if mode == "provider":
+        db.add(
+            EventRecordAggregate(
+                id=uuid4(),
+                record_id=workout.id,
+                series_type_definition_id=1,
+                computed_by=ComputedBy.PROVIDER,
+                avg=115,
+                count=1,
+            )
+        )
+    db.commit()
+    repo = SeriesRollupRepository()
+    if mode != "raw":
+        repo.roll_up(db, watch.id, [DAY.date()])
+        db.commit()
+    if mode == "retained":
+        retention = ArchivalService()
+        mocker.patch.object(retention, "_mark_source_deleted_before")
+        cutoff = DAY.date() + timedelta(days=1)
+        list(retention._delete_source_before(db, original.id, cutoff, True, None))
+        mocker.patch(
+            "app.integrations.rollup_queue.source_deleted_before",
+            side_effect=lambda source: cutoff if source == original.id else None,
+        )
+        sync(db, mocker, user.id, ONE)
+        repo.roll_up(db, watch.id, [DAY.date()])
+        db.commit()
+    if mode in {"rolled", "retained"}:
+        stats = db.query(EventRecordAggregate).filter_by(record_id=workout.id).one()
+        assert stats.count == 3
+        assert (stats.min, stats.avg, stats.max) == (123, 137, 144)
+    response = client.get(
+        f"/api/v1/users/{user.id}/events/workouts",
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+        params={"start_date": DAY.isoformat(), "end_date": (DAY + timedelta(days=1)).isoformat()},
+    )
+    assert response.status_code == 200
+    (item,) = response.json()["data"]
+    assert item["avg_heart_rate_bpm"] == (115 if mode == "provider" else 137)

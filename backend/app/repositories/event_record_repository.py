@@ -79,20 +79,40 @@ def _nap_condition(is_nap: bool) -> ColumnElement[bool]:
 _EXTERNAL_ID_CATEGORIES = frozenset({EventCategory.WORKOUT, EventCategory.SLEEP})
 
 
+# fork-provider: coros — use the same tie-break as the session rollup before it runs.
+_COROS_SESSION_AVG = """
+    SELECT avg(points.value) FROM (
+        SELECT DISTINCT ON (s.recorded_at) s.value FROM data_source ds
+        JOIN series_sample s ON s.data_source_id = ds.id AND s.series_type_definition_id = m.type_id
+            AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime
+        WHERE ds.user_id = own.user_id AND ds.provider = 'coros'
+        ORDER BY s.recorded_at, s.data_source_id
+    ) points
+"""
+
+
+def coros_workout_averages(db: DbSession, records: list[UUID]) -> dict[UUID, Decimal]:
+    query = text(f"""
+        SELECT er.id, ({_COROS_SESSION_AVG}) AS average
+        FROM event_record er JOIN data_source own ON own.id = er.data_source_id
+        CROSS JOIN (SELECT CAST(:metric AS integer) AS type_id) m
+        WHERE er.id = ANY(:records) AND own.provider = 'coros'
+    """)
+    params = {"records": records, "metric": get_series_type_id(SeriesType.heart_rate)}
+    return {row.id: row.average for row in db.execute(query, params) if row.average is not None}
+
+
+# end fork-provider: coros
+
 # What the user's other devices recorded inside a sleep, for the series the sleep's own device has no value of:
 # a sleep logged by an app while a watch measured the night.
 # Only the (sleep, series) pairs the sleep lacks: the sleep's own device's readings inside it (rolled up within
 # 15 minutes, until then only samples), else the user's other devices'. Scalar subqueries, so the second is read
 # only where the first is empty, each one index range: joined plainly, the planner hashes the whole sample table.
-_NIGHT_FROM_SAMPLES = text("""
+_NIGHT_FROM_SAMPLES = text(f"""
     SELECT m.record_id, m.type_id, coalesce(
         -- fork-provider: coros — match the sleep rollup across the user's COROS sources.
-        CASE WHEN own.provider = 'coros' THEN
-            (SELECT avg(s.value) FROM data_source ds
-             JOIN series_sample s ON s.data_source_id = ds.id AND s.series_type_definition_id = m.type_id
-                AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime
-             WHERE ds.user_id = own.user_id AND ds.provider = own.provider)
-        END,
+        CASE WHEN own.provider = 'coros' THEN ({_COROS_SESSION_AVG}) END,
         -- end fork-provider: coros
         (SELECT avg(s.value) FROM series_sample s
          WHERE s.data_source_id = er.data_source_id AND s.series_type_definition_id = m.type_id

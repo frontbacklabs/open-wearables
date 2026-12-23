@@ -78,6 +78,7 @@ _SESSIONS = text("""
     FOR KEY SHARE
 """)
 
+
 # One index range per session: joined plainly, a month of sessions makes the planner hash the whole sample table.
 _SESSION_STATS = text(f"""
     SELECT er.id AS record_id, stats.*
@@ -92,6 +93,27 @@ _SESSION_STATS = text(f"""
     ) stats
     WHERE er.id = ANY(:record_ids)
 """)
+
+# fork-provider: coros — matching instants on two sources count once, even in legacy imports.
+_COROS_SESSION_STATS = text(f"""
+    SELECT er.id AS record_id, stats.*
+    FROM event_record er
+    CROSS JOIN LATERAL (
+        SELECT s.series_type_definition_id, {_STATS}
+        FROM (
+            SELECT DISTINCT ON (p.series_type_definition_id, p.recorded_at)
+                p.series_type_definition_id, p.recorded_at, p.value
+            FROM series_sample p
+            WHERE p.data_source_id = ANY(:source_ids)
+                AND p.recorded_at >= er.start_datetime AND p.recorded_at <= er.end_datetime
+                AND {every_series_type_sql("p")}
+            ORDER BY p.series_type_definition_id, p.recorded_at, p.data_source_id
+        ) s
+        GROUP BY 1
+    ) stats
+    WHERE er.id = ANY(:record_ids)
+""")
+# end fork-provider: coros
 
 _DAYS_BEFORE = text(f"""
     SELECT DISTINCT {_SAMPLE_DAY} AS day FROM series_sample s
@@ -131,24 +153,14 @@ class SeriesRollupRepository:
         SDK replacement and COROS reattribution share their writer lock with rollup until commit,
         so a day cannot regain a summary of samples it lost.
         """
-        sleep_sources = self._lock_mutable_source(db_session, source_id)  # fork-provider: coros
+        session_sources = self._lock_mutable_source(db_session, source_id)  # fork-provider: coros
         changed: set[date] = set()
         for run in _runs(sorted(set(days))):
             lo = utc_midnight(run[0]) - OFFSET_REACH
             hi = utc_midnight(run[-1]) + timedelta(days=1) + OFFSET_REACH
             changed.update(self._roll_up_days(db_session, source_id, run, lo, hi, frozen_before))
-            # fork-provider: coros — a partial replay can leave one night spread over multiple models.
-            if len(sleep_sources) > 1:
-                changed.update(
-                    self._roll_up_sessions(
-                        db_session, sleep_sources, lo, hi, frozen_before, [EventCategory.SLEEP.value]
-                    )
-                )
-                categories = [EventCategory.WORKOUT.value]
-            else:
-                categories = _SESSION_CATEGORIES
-            changed.update(self._roll_up_sessions(db_session, [source_id], lo, hi, frozen_before, categories))
-            # end fork-provider: coros
+            # A partial COROS replay can split a sleep or workout across watches.  # fork-provider: coros
+            changed.update(self._roll_up_sessions(db_session, session_sources, lo, hi, frozen_before))
         return changed
 
     @staticmethod
@@ -242,13 +254,12 @@ class SeriesRollupRepository:
         lo: datetime,
         hi: datetime,
         frozen_before: date | None,
-        categories: list[str],  # fork-provider: coros
     ) -> set[date]:
         params = {
             "source_ids": source_ids,  # fork-provider: coros
             "lo": lo,
             "hi": hi,
-            "categories": categories,  # fork-provider: coros
+            "categories": _SESSION_CATEGORIES,  # fork-provider: coros
             "frozen_before": frozen_before,
         }
         sessions = {row.id: row for row in db_session.execute(_SESSIONS, params)}
@@ -256,13 +267,14 @@ class SeriesRollupRepository:
             return set()
         rows: dict[bool, list[dict]] = {True: [], False: []}
         archived = (
-            _archived_sleep_metrics(db_session, source_ids, list(sessions)) if len(source_ids) > 1 else set()
+            _archived_session_metrics(db_session, source_ids, list(sessions)) if len(source_ids) > 1 else set()
         )  # fork-provider: coros
         # The planner prices a batch of sessions high enough to JIT-compile it; compilation costs
         # far more than the short index ranges the query actually reads.
         db_session.execute(text("SET LOCAL jit = off"))
         for row in db_session.execute(
-            _SESSION_STATS, {"record_ids": list(sessions), "source_ids": source_ids}
+            _COROS_SESSION_STATS if len(source_ids) > 1 else _SESSION_STATS,
+            {"record_ids": list(sessions), "source_ids": source_ids},
         ):  # fork-provider: coros
             key = (row.record_id, row.series_type_definition_id)  # fork-provider: coros
             rows[not sessions[row.record_id].frozen and key not in archived].append(  # fork-provider: coros
@@ -285,8 +297,8 @@ class SeriesRollupRepository:
 
 
 # fork-provider: coros — retention deletes sources sequentially. A source cutoff only
-# applies to metrics rolled up on a deleted local day that intersects this sleep.
-def _archived_sleep_metrics(db: DbSession, sources: list[UUID], records: list[UUID]) -> set[tuple[UUID, int]]:
+# applies to metrics rolled up on a deleted local day that intersects this session.
+def _archived_session_metrics(db: DbSession, sources: list[UUID], records: list[UUID]) -> set[tuple[UUID, int]]:
     # Let an unavailable watermark abort the batch before retention deletes any samples.
     cutoffs = [rollup_queue.source_deleted_before(source) or date.min for source in sources]
     # Retention commits the deletion before writing the watermark. Also check for missing
