@@ -1,10 +1,10 @@
 """Match COROS replays before the normal source-keyed sample and daily upserts."""
 
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, all_, any_, cast, delete, select, text, update
+from sqlalchemy import DateTime, any_, cast, delete, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from app.database import DbSession
@@ -48,17 +48,12 @@ def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampl
         if daily:
             _reconcile_days(db, user_id, metric, group)
         else:
-            archived = _archived_days(db, user_id, metric, group)
-            group = [s for s in group if local_date(s.recorded_at, s.zone_offset) not in archived]
-            if not group:
-                continue
             _reconcile_points(db, user_id, metric, group)
         samples.extend(group)
 
 
-def _archived_days(db: DbSession, user_id: str, metric: int, group: list[TimeSeriesSampleCreate]) -> set[date]:
+def _archived_days(db: DbSession, user_id: str, metric: int, days: set[date]) -> set[date]:
     """A frozen metric has no instant-level provenance. Never reconstruct it on a second source."""
-    days = {local_date(s.recorded_at, s.zone_offset) for s in group}
     # Deletion can commit before the source watermark is written. Check the remaining
     # samples against the daily count as well, using their own offsets across DST.
     query = text(f"""
@@ -130,11 +125,7 @@ def _reconcile_days(db: DbSession, user_id: str, metric: int, group: list[TimeSe
 def _reconcile_points(db: DbSession, user_id: str, metric: int, group: list[TimeSeriesSampleCreate]) -> None:
     model = group[0].device_model
     stamp = SeriesSample.recorded_at
-    times = [s.recorded_at for s in group]
-    filters = [
-        SeriesSample.series_type_definition_id == metric,
-        stamp == any_(cast(times, ARRAY(DateTime(timezone=True)))),
-    ]
+    incoming = {s.recorded_at: local_date(s.recorded_at, s.zone_offset) for s in group}
     stored = db.execute(
         select(stamp, DataSource.device_model, DataSource.id, SeriesSample.zone_offset)
         .select_from(SeriesSample)
@@ -142,45 +133,61 @@ def _reconcile_points(db: DbSession, user_id: str, metric: int, group: list[Time
         .where(
             DataSource.user_id == user_id,
             DataSource.provider == ProviderName.COROS,
-            DataSource.device_model.is_distinct_from(model),
-            *filters,
+            SeriesSample.series_type_definition_id == metric,
+            stamp == any_(cast(list(incoming), ARRAY(DateTime(timezone=True)))),
         )
     )
-    stored_models = {}
-    unknown_source = None
-    frozen_before = None
-    for when, previous, source_id, offset in stored:
-        if previous:
-            stored_models[when] = previous
+    # Check both sides of a midnight correction before retiring any old rollup.
+    previous = [(at, name, source, local_date(at, offset)) for at, name, source, offset in stored]
+    days = set(incoming.values()) | {day for _, _, _, day in previous}
+    archived = _archived_days(db, user_id, metric, days)
+    blocked = {at for at, _, _, day in previous if day in archived}
+    group[:] = [s for s in group if s.recorded_at not in blocked and incoming[s.recorded_at] not in archived]
+    if not group:
+        return
+
+    stored_models: dict[datetime, str | None] = {at: name for at, name, _, _ in previous if name}
+    invalidated: dict[UUID, set[date]] = defaultdict(set)
+    moves: dict[UUID, list[datetime]] = defaultdict(list)
+    cutoffs: dict[UUID, date] = {}
+    for at, name, source, day in previous:
+        if at in blocked or incoming[at] in archived:
             continue
-        if frozen_before is None:
-            frozen_before = _frozen_before(db, source_id)
-        if local_date(when, offset) < frozen_before:
-            stored_models[when] = None
+        if day != incoming[at]:
+            invalidated[source].add(day)
+        if name or not model or at in stored_models:
             continue
-        unknown_source = source_id
-    if model and unknown_source:
-        if stored_models:
-            filters.append(stamp != all_(cast(list(stored_models), ARRAY(DateTime(timezone=True)))))
+        if source not in cutoffs:
+            cutoffs[source] = _frozen_before(db, source)
+        if day < cutoffs[source]:
+            stored_models[at] = None
+        else:
+            moves[source].append(at)
+            invalidated[source].add(day)
+
+    for source, times in moves.items():
         target = DataSourceRepository().ensure_for_creator(db, group[0])
-        move = (
+        db.execute(
             update(SeriesSample)
-            .where(SeriesSample.data_source_id == unknown_source, *filters)
+            .where(
+                SeriesSample.data_source_id == source,
+                SeriesSample.series_type_definition_id == metric,
+                stamp == any_(cast(times, ARRAY(DateTime(timezone=True)))),
+            )
             .values(data_source_id=target.id)
         )
-        moved = db.execute(move.returning(SeriesSample.recorded_at, SeriesSample.zone_offset))
-        days = {local_date(at, offset) for at, offset in moved}
+    for source, old_days in invalidated.items():
         # A rollup with no surviving samples would otherwise keep its old value.
         db.execute(
             delete(SeriesAggregate).where(
-                SeriesAggregate.data_source_id == unknown_source,
+                SeriesAggregate.data_source_id == source,
                 SeriesAggregate.series_type_definition_id == metric,
                 SeriesAggregate.period_kind == PeriodKind.DAY,
                 SeriesAggregate.computed_by == ComputedBy.OPEN_WEARABLES,
-                LOCAL_DAY.in_(days),
+                LOCAL_DAY.in_(old_days),
             )
         )
-        rollup_queue.mark_dirty_days(db, [(unknown_source, day) for day in days])
+        rollup_queue.mark_dirty_days(db, [(source, day) for day in old_days])
     for sample in group:
         if sample.recorded_at in stored_models:
             sample.device_model = stored_models[sample.recorded_at]

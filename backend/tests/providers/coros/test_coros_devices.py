@@ -10,12 +10,15 @@ from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, EventRecord, EventRecordAggregate, SeriesAggregate, SeriesSample
+from app.repositories.coros_sources import reconcile_samples
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.series_rollup_repository import SeriesRollupRepository
 from app.schemas.enums import ComputedBy, ProviderName
 from app.services.archival_service import ArchivalService
+from app.services.providers.coros import mapping
 from app.services.providers.coros.client import CorosClient
 from app.services.providers.coros.strategy import CorosStrategy
+from app.services.timeseries_service import timeseries_service
 from app.utils.exceptions import ProviderAuthRejectedError, ProviderError, ProviderRateLimitError
 from tests.factories import ApiKeyFactory, DataPointSeriesFactory, DataSourceFactory, EventRecordFactory, UserFactory
 from tests.utils import api_key_headers
@@ -583,3 +586,30 @@ def test_split_workout_heart_rate(db: Session, client: TestClient, mocker: Mocke
     assert response.status_code == 200
     (item,) = response.json()["data"]
     assert item["avg_heart_rate_bpm"] == (115 if mode == "provider" else 137)
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_offset_correction_keeps_old_day_live(db: Session, mocker: MockerFixture, extra: bool) -> None:
+    user = UserFactory()
+    sync(db, mocker, user.id, ONE, extra=extra)
+    source = db.query(DataSource).one()
+    repo = SeriesRollupRepository()
+    repo.roll_up(db, source.id, [DAY.date()])
+    db.commit()
+
+    def save(timestamp: str) -> None:
+        point = mapping.heart_rate({"timestamp": timestamp, "heartRate": 123}, user.id, WATCH)
+        assert point
+        samples = [point]
+        reconcile_samples(db, user.id, samples)
+        if samples:
+            timeseries_service.bulk_create_samples(db, samples)
+        db.commit()
+
+    # 10:30 UTC now belongs to the following local day.
+    save("2026-10-16T00:30:00+14:00")
+    save("2026-10-15T11:00:00Z")
+    assert db.query(SeriesSample).filter_by(recorded_at=DAY.replace(hour=11)).count() == 1
+    repo.roll_up(db, source.id, [DAY.date(), DAY.date() + timedelta(days=1)])
+    rows = db.query(SeriesAggregate).filter_by(computed_by=ComputedBy.OPEN_WEARABLES)
+    assert sorted(row.count for row in rows) == [1, 3 if extra else 1]
