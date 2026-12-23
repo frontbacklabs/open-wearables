@@ -255,14 +255,12 @@ class WithingsWebhookService(BaseWebhookService):
             try:
                 profiles.append(WithingsNotifyProfile.model_validate(raw_profile))
             except ValidationError as exc:
-                callback_url = raw_profile.get("callbackurl") if isinstance(raw_profile, dict) else None
                 logger.warning(
                     "Skipping invalid Withings notify profile",
                     provider="withings",
                     action="notify_profile_validation_failed",
                     user_id=str(user_id),
-                    error=exc.errors(include_input=False),
-                    callback_url=_redact(callback_url) if isinstance(callback_url, str) else None,
+                    error_type=type(exc).__name__,
                 )
         return profiles
 

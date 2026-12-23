@@ -53,7 +53,7 @@ def _emit_sync_status(fn: Any, /, *args: Any, **kwargs: Any) -> None:
     try:
         fn(*args, **kwargs)
     except Exception as exc:
-        logger.error("Failed to emit sync status event", exc_info=exc, detail=str(exc))
+        logger.error("Failed to emit sync status event", exc_info=exc)
 
 
 def _written_status(written: int) -> SyncStatus:
@@ -417,7 +417,7 @@ def sync_vendor_data(
                                 provider=provider_name,
                                 task="sync_vendor_data",
                                 user_id=user_id,
-                                data_247=summary_247,
+                                rows_written=results_247.rows_written,
                             )
                         except Exception as e:
                             # fork: api-key-connect (upstream #1780)

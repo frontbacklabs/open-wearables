@@ -118,7 +118,7 @@ def persist_window_results(user_id: str, window_idx: int) -> None:
         trace_id=get_trace_id(uid),
         user_id=uid,
         window=window_idx,
-        results=results,
+        result_count=len(results),
     )
 
 

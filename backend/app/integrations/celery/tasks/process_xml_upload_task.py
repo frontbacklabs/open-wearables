@@ -156,7 +156,6 @@ def process_xml_upload(file_contents: bytes, filename: str, user_id: str) -> dic
                 exc_info=e,
                 provider="apple_xml",
                 task="process_xml_upload",
-                filename=filename,
                 user_id=user_id,
             )
             raise e

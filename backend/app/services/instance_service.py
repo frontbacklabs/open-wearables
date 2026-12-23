@@ -43,7 +43,7 @@ class InstanceService:
         if documents_changed or update.bump_legal_documents_version:
             changes["legal_documents_version"] = current.legal_documents_version + 1
         settings = self.repo.update(db, changes)
-        logger.info("Instance settings updated", fields=sorted(changes))
+        logger.info("Instance settings updated")
         return InstanceSettingsRead.model_validate(settings)
 
     def get_info(self, db: DbSession) -> InstanceInfo:

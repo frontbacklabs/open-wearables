@@ -55,7 +55,7 @@ RAW_PAYLOAD_STORAGE=disabled
 
 ### Log
 
-Writes each payload as a structured JSON line to stdout. Useful for development, or when your infrastructure already captures application logs (e.g., CloudWatch, Datadog).
+Use only with synthetic data in development. This mode writes each payload to stdout. With `ENVIRONMENT=production`, the API and worker refuse to start with `RAW_PAYLOAD_STORAGE=log`.
 
 ```bash
 RAW_PAYLOAD_STORAGE=log

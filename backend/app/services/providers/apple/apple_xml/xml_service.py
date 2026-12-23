@@ -120,7 +120,7 @@ class XMLService:
                 "Failed to parse decimal value for metric type",
                 provider="apple_xml",
                 metric_type=metric_type,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return None
 
@@ -202,7 +202,7 @@ class XMLService:
                 "Failed to parse date for metric type",
                 provider="apple_xml",
                 metric_type=metric_type,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             self.stats.records.skip(f"invalid_date:{metric_type}")
             return None
@@ -335,7 +335,6 @@ class XMLService:
                     "Workout energy in an unconvertible unit left out",
                     provider="apple_xml",
                     task="process_xml_upload",
-                    unit=raw_unit,
                 )
         if energy is not None:
             current = metrics["energy_burned"]
@@ -424,7 +423,7 @@ class XMLService:
                             logger.warning(
                                 "Skipping sleep record with unsupported stage",
                                 provider="apple_xml",
-                                sleep_stage=record.get("value"),
+                                stage_present="value" in record,
                             )
                             self.stats.sleep.skip(f"unknown_sleep_stage:{record.get('value')}")
                         elem.clear()
@@ -441,7 +440,7 @@ class XMLService:
                         "Unexpected error parsing record - skipping",
                         provider="apple_xml",
                         metric_type=metric_type,
-                        error=str(e),
+                        error_type=type(e).__name__,
                     )
                     self.stats.records.skip(f"unexpected_error:{type(e).__name__}")
                 finally:
@@ -476,12 +475,10 @@ class XMLService:
                     self.stats.workouts.mark_processed()
                 except Exception as e:
                     # Catch any unexpected errors to prevent entire import from failing
-                    workout_type = elem.attrib.get("workoutActivityType", "unknown")
                     logger.warning(
                         "Unexpected error parsing workout - skipping",
                         provider="apple_xml",
-                        workout_type=workout_type,
-                        error=str(e),
+                        error_type=type(e).__name__,
                     )
                     self.stats.workouts.skip(f"unexpected_error:{type(e).__name__}")
                 finally:
@@ -529,13 +526,3 @@ class XMLService:
                 skipped_workouts=self.stats.workouts.skipped,
                 skipped_sleep=self.stats.sleep.skipped,
             )
-
-            # Log breakdown of skip reasons
-            for type, reasons in self.stats.get_skip_summary().items():
-                logger.warning(
-                    "Skipped items during XML import",
-                    provider="apple_xml",
-                    task="process_xml_upload",
-                    skip_type=type,
-                    reasons=reasons,
-                )

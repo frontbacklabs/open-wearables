@@ -161,7 +161,10 @@ def register_event_types() -> bool:
             )
         }
     except Exception as e:
-        logger.warning("Svix unreachable during startup — skipping event-type sync (reruns next boot).", error=str(e))
+        logger.warning(
+            "Svix unreachable during startup — skipping event-type sync (reruns next boot).",
+            error_type=type(e).__name__,
+        )
         return False
 
     all_ok = True

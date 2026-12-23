@@ -71,7 +71,7 @@ class PolarWebhookService(BaseWebhookService):
                         "Failed to parse Polar webhook response",
                         provider="polar",
                         action="polar_webhook_parse_error",
-                        error=str(ve),
+                        error_type=type(ve).__name__,
                     )
                     return None
         except httpx.HTTPError as e:
@@ -79,7 +79,7 @@ class PolarWebhookService(BaseWebhookService):
                 "Failed to fetch Polar webhook",
                 provider="polar",
                 action="polar_webhook_get_error",
-                error=str(e),
+                error_type=type(e).__name__,
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             raise
@@ -153,7 +153,7 @@ class PolarWebhookService(BaseWebhookService):
                 provider="polar",
                 action="polar_webhook_delete_error",
                 subscription_id=subscription_id,
-                error=str(e),
+                error_type=type(e).__name__,
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             return WebhookOperationResult(
@@ -187,7 +187,7 @@ class PolarWebhookService(BaseWebhookService):
                 provider="polar",
                 action="polar_webhook_patch_error",
                 subscription_id=subscription_id,
-                error=str(e),
+                error_type=type(e).__name__,
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             return WebhookOperationResult(
@@ -216,8 +216,7 @@ class PolarWebhookService(BaseWebhookService):
                     "Polar webhook already exists (409) — signature_secret_key not returned;"
                     " delete and recreate manually to obtain it",
                     provider="polar",
-                    callback_url=callback_url,
-                    response=resp.text,
+                    status_code=resp.status_code,
                 )
                 return {"status": "skipped", "reason": "already_exists"}
             resp.raise_for_status()

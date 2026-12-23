@@ -253,7 +253,7 @@ class SuuntoWebhookHandler(BaseWebhookHandler):
                 trace_id=trace_id,
                 workout_key=str(workout_key),
                 user_id=str(user_id),
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             raise
 
@@ -272,7 +272,7 @@ class SuuntoWebhookHandler(BaseWebhookHandler):
                     provider="suunto",
                     trace_id=trace_id,
                     user_id=str(user_id),
-                    error=str(exc),
+                    error_type=type(exc).__name__,
                 )
         return {"status": "saved", "saved_count": saved, "total_samples": len(samples)}
 
@@ -289,7 +289,7 @@ class SuuntoWebhookHandler(BaseWebhookHandler):
                 provider="suunto",
                 trace_id=trace_id,
                 user_id=str(user_id),
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             raise
 
@@ -307,6 +307,6 @@ class SuuntoWebhookHandler(BaseWebhookHandler):
                     provider="suunto",
                     trace_id=trace_id,
                     user_id=str(user_id),
-                    error=str(exc),
+                    error_type=type(exc).__name__,
                 )
         return {"status": "saved", "saved_count": saved, "total_samples": len(samples)}

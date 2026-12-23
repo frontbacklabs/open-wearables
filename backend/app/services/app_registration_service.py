@@ -86,7 +86,9 @@ class AppRegistrationService:
             try:
                 registration = self._refresh_status(db, registration)
             except (LicenseServerUnavailableError, LicenseServerError) as exc:
-                logger.warning("Could not check the registration with the license server", error=str(exc))
+                logger.warning(
+                    "Could not check the registration with the license server", error_type=type(exc).__name__
+                )
         return self._read(registration)
 
     def register(self, db: DbSession, payload: AppRegistrationCreate) -> AppRegistrationRead:

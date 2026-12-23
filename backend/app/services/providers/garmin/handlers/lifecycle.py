@@ -50,7 +50,7 @@ def _current_grant_is_active(
             trace_id=trace_id,
             garmin_user_id=garmin_user_id,
             user_id=str(connection.user_id),
-            error=str(e),
+            error_type=type(e).__name__,
         )
         return False
 

@@ -25,7 +25,7 @@ def count_attempt(email: str) -> int:
     try:
         attempts, ttl = get_redis_client().eval(_COUNT_ATTEMPT, 1, _key(email), settings.login_lockout_seconds)
     except RedisError as e:
-        logger.warning("Login throttle unavailable, allowing the attempt", error=str(e))
+        logger.warning("Login throttle unavailable, allowing the attempt", error_type=type(e).__name__)
         return 0
     return max(int(ttl), 1) if int(attempts) > settings.login_max_failed_attempts else 0
 
@@ -34,4 +34,4 @@ def clear(email: str) -> None:
     try:
         get_redis_client().delete(_key(email))
     except RedisError as e:
-        logger.warning("Login throttle unavailable, attempts not cleared", error=str(e))
+        logger.warning("Login throttle unavailable, attempts not cleared", error_type=type(e).__name__)

@@ -407,8 +407,6 @@ class ImportService:
             logger.debug(
                 "Skipped workout samples with unsupported types or units",
                 workout_id=wjson.id,
-                types=dict(unknown_types),
-                units=dict(unexpected_units),
             )
         return result
 
@@ -917,15 +915,13 @@ class ImportService:
                 meals_saved=saved_counts["meals_saved"],
                 reproductive_health_saved=saved_counts["reproductive_health_saved"],
                 sleep_saved=saved_counts["sleep_saved"],
-                unsupported_types=saved_counts["unsupported_types"],
                 validation_ms=saved_counts["validation_ms"],
             )
 
             dropped = saved_counts.get("dropped") or []
             if dropped:
                 # Partial success: some records failed per-record validation. The good
-                # ones are already saved above; report the exact field errors to Sentry
-                # (PII-free: loc/msg/type) so we keep full visibility into what was lost.
+                # ones are already saved above. Report only the count and validation code.
                 with sentry_sdk.push_scope() as scope:
                     scope.set_level("warning")
                     scope.set_context(
@@ -935,17 +931,10 @@ class ImportService:
                             "user_id": user_id,
                             "provider": provider,
                             "dropped_count": len(dropped),
-                            "errors": dropped[:20],
+                            "first_error_type": dropped[0].get("type"),
                         },
                     )
                     sentry_sdk.capture_message(f"{provider} SDK payload: dropped invalid records, kept the rest")
-                # Compose the full location (collection[index].field) so the log one-liner
-                # says which record failed, not just the field — the per-record `loc` is
-                # relative to a single record. The full breakdown is in the Sentry context.
-                first = dropped[0]
-                first_loc = f"{first['collection']}[{first['index']}]"
-                if first.get("loc"):
-                    first_loc += f".{first['loc']}"
                 logger.warning(
                     "SDK dropped invalid records",
                     provider=f"{provider}",
@@ -953,8 +942,6 @@ class ImportService:
                     batch_id=batch_id,
                     user_id=user_id,
                     dropped_count=len(dropped),
-                    first_error_loc=first_loc,
-                    first_error_msg=first["msg"],
                 )
 
             return UploadDataResponse(
@@ -980,9 +967,6 @@ class ImportService:
             # load_data and handled above as a partial success. Report + 400 the whole batch.
             errors = e.errors()
             first = errors[0] if errors else {}
-            # Drop `input` (raw record value — may contain health data/PII) and `url`
-            # before sending to Sentry; keep loc/msg/type. Preserve the 20-error cap.
-            safe_errors = [{k: v for k, v in err.items() if k not in ("input", "url")} for err in errors[:20]]
             logger.error(
                 "SDK payload validation failed",
                 exc_info=e,
@@ -991,9 +975,6 @@ class ImportService:
                 batch_id=batch_id,
                 user_id=user_id,
                 error_count=len(errors),
-                errors=safe_errors,
-                first_error_loc=".".join(str(x) for x in first.get("loc", [])),
-                first_error_msg=first.get("msg"),
             )
             return UploadDataResponse(
                 status_code=400,

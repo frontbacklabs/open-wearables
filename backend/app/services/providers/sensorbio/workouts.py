@@ -139,14 +139,14 @@ class SensorBioWorkouts(BaseWorkoutsTemplate):
                     "Error fetching Sensor Bio workout data",
                     provider="sensorbio",
                     task="get_workouts",
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
                 if all_workouts:
                     logger.warning(
                         "Returning partial workout data due to error",
                         provider="sensorbio",
                         task="get_workouts",
-                        error=str(e),
+                        error_type=type(e).__name__,
                     )
                     break
                 raise

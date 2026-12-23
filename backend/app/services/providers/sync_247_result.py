@@ -327,7 +327,6 @@ class Sync247Run:
             inserted=self.result.inserted,
             updated=self.result.updated,
             synced=list(self.result.synced),
-            failures=self.result.failures or None,
             truncated=list(self.result.truncated) or None,
             **extra,
         )

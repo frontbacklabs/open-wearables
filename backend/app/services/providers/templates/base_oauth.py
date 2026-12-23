@@ -219,7 +219,7 @@ class BaseOAuthTemplate(ABC):
                 task="refresh_access_token",
                 user_id=str(user_id),
                 status_code=e.response.status_code,
-                response_body=e.response.text,
+                error_type=type(e).__name__,
             )
             # 400/401 = refresh token is dead
             if e.response.status_code in (HTTP_400_BAD_REQUEST, HTTP_401_UNAUTHORIZED):
@@ -232,7 +232,7 @@ class BaseOAuthTemplate(ABC):
                 provider=self.provider_name,
                 task="refresh_access_token",
                 user_id=str(user_id),
-                error=str(e),
+                error_type=type(e).__name__,
             )
             raise ProviderError(self.provider_name, f"{provider_label(self.provider_name)} token refresh failed") from e
 
@@ -489,7 +489,7 @@ class BaseOAuthTemplate(ABC):
                 provider=self.provider_name,
                 task="exchange_token",
                 status_code=e.response.status_code,
-                response_body=e.response.text,
+                error_type=type(e).__name__,
             )
             # a 4xx rejects the code the callback brought; a 5xx or throttle is the provider's
             if e.response.is_server_error or e.response.status_code == HTTP_429_TOO_MANY_REQUESTS:
@@ -500,7 +500,7 @@ class BaseOAuthTemplate(ABC):
                 "Token exchange failed",
                 provider=self.provider_name,
                 task="exchange_token",
-                error=str(e),
+                error_type=type(e).__name__,
             )
             raise ProviderError(
                 self.provider_name, f"{provider_label(self.provider_name)} token exchange failed"

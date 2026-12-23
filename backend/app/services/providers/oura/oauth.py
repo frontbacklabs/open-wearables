@@ -66,7 +66,7 @@ class OuraOAuth(BaseOAuthTemplate):
             logger.error(
                 "Oura API connection error fetching user info",
                 action="oura_connection_error",
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return {"user_id": None, "username": None}
 

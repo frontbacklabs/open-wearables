@@ -95,7 +95,7 @@ class GarminWorkouts(BaseWorkoutsTemplate):
                     user_id=str(user_id),
                     chunk_start=current_start.isoformat(),
                     chunk_end=current_end.isoformat(),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
 
             current_start = current_end

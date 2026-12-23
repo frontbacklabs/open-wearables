@@ -120,7 +120,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                 provider="ultrahuman",
                 task="fetch_daily_metrics",
                 date=date_str,
-                error=e.detail,
+                error_type=type(e).__name__,
             )
             raise
         except ProviderError as e:
@@ -131,7 +131,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                     task="fetch_daily_metrics",
                     date=date_str,
                     upstream_status=e.upstream_status,
-                    error=e.detail,
+                    error_type=type(e).__name__,
                 )
                 raise
             # Recoverable errors - log and continue with next day
@@ -141,7 +141,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                 task="fetch_daily_metrics",
                 date=date_str,
                 upstream_status=e.upstream_status,
-                error=e.detail,
+                error_type=type(e).__name__,
             )
             return []
         except Exception as e:
@@ -151,7 +151,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                 provider="ultrahuman",
                 task="fetch_daily_metrics",
                 date=date_str,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return []
 
@@ -492,8 +492,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                         task="build_activity_samples",
                         series=key,
                         user_id=str(user_id),
-                        recorded_at=recorded_at_str or "unknown time",
-                        error=str(e),
+                        error_type=type(e).__name__,
                     )
 
         return samples

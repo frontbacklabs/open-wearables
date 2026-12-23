@@ -48,13 +48,11 @@ def as_model[ModelT: BaseModel](model: type[ModelT], value: Any) -> ModelT | Non
     try:
         return model.model_validate(value)
     except ValidationError as exc:
-        # Log field locations only - the raw value / pydantic message may carry health data.
-        locs = [".".join(str(x) for x in err["loc"]) for err in exc.errors()]
         logger.warning(
             "Discarding malformed payload",
             action="discard_malformed_payload",
             model=model.__name__,
-            invalid_fields=locs,
+            error_count=exc.error_count(),
         )
         return None
 

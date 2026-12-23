@@ -188,7 +188,6 @@ def _walk_pages(
                 "Withings pagination made no progress; stopping",
                 provider="withings",
                 action=action,
-                offset=next_offset,
                 user_id=str(user_id),
             )
             raise WithingsPaginationError(action, "offset did not advance")

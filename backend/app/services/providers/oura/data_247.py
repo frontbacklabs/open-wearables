@@ -128,7 +128,7 @@ class Oura247Data(Base247DataTemplate):
                     "Error fetching endpoint",
                     action="oura_api_fetch_error",
                     endpoint=endpoint,
-                    error=str(e),
+                    error_type=type(e).__name__,
                     user_id=str(user_id),
                 )
                 if all_data:
@@ -136,7 +136,7 @@ class Oura247Data(Base247DataTemplate):
                         "Returning partial data due to error",
                         action="oura_api_partial_data",
                         endpoint=endpoint,
-                        error=str(e),
+                        error_type=type(e).__name__,
                         user_id=str(user_id),
                     )
                     break
@@ -367,7 +367,7 @@ class Oura247Data(Base247DataTemplate):
                         "Failed to save activity metric",
                         action="oura_activity_save_error",
                         metric=key,
-                        error=str(e),
+                        error_type=type(e).__name__,
                         user_id=str(user_id),
                         provider_user_id=provider_user_id,
                         trace_id=trace_id,
@@ -450,7 +450,7 @@ class Oura247Data(Base247DataTemplate):
                 logger.warning(
                     "Failed to save cardiovascular age data",
                     action="oura_cardiovascular_age_save_error",
-                    error=str(e),
+                    error_type=type(e).__name__,
                     user_id=str(user_id),
                     provider_user_id=provider_user_id,
                     trace_id=trace_id,
@@ -600,7 +600,7 @@ class Oura247Data(Base247DataTemplate):
                             "Failed to save readiness metric",
                             action="oura_readiness_save_error",
                             field=field_name,
-                            error=str(e),
+                            error_type=type(e).__name__,
                             user_id=str(user_id),
                             provider_user_id=provider_user_id,
                             trace_id=trace_id,
@@ -826,7 +826,7 @@ class Oura247Data(Base247DataTemplate):
                     "Error saving sleep record",
                     action="oura_sleep_save_error",
                     sleep_id=str(sleep_id),
-                    error=str(e),
+                    error_type=type(e).__name__,
                     user_id=str(user_id),
                     provider_user_id=provider_user_id,
                     trace_id=trace_id,
@@ -867,7 +867,7 @@ class Oura247Data(Base247DataTemplate):
                         "Failed to save interval timeseries",
                         action=action,
                         sleep_id=str(sleep_id),
-                        error=str(e),
+                        error_type=type(e).__name__,
                         user_id=str(user_id),
                         provider_user_id=provider_user_id,
                         trace_id=trace_id,
@@ -900,7 +900,7 @@ class Oura247Data(Base247DataTemplate):
                             action=f"oura_{series_type.value}_save_error",
                             series_type=series_type.value,
                             sleep_id=str(sleep_id),
-                            error=str(e),
+                            error_type=type(e).__name__,
                             user_id=str(user_id),
                             provider_user_id=provider_user_id,
                             trace_id=trace_id,
@@ -1036,7 +1036,7 @@ class Oura247Data(Base247DataTemplate):
                     logger.warning(
                         "Failed to save SpO2 data",
                         action="oura_spo2_save_error",
-                        error=str(e),
+                        error_type=type(e).__name__,
                         user_id=str(user_id),
                         provider_user_id=provider_user_id,
                         trace_id=trace_id,
@@ -1059,7 +1059,7 @@ class Oura247Data(Base247DataTemplate):
                     logger.warning(
                         "Failed to save breathing disturbance index",
                         action="oura_bdi_save_error",
-                        error=str(e),
+                        error_type=type(e).__name__,
                         user_id=str(user_id),
                         provider_user_id=provider_user_id,
                         trace_id=trace_id,
@@ -1129,7 +1129,7 @@ class Oura247Data(Base247DataTemplate):
                 logger.warning(
                     "Failed to save HR sample",
                     action="oura_hr_save_error",
-                    error=str(e),
+                    error_type=type(e).__name__,
                     user_id=str(user_id),
                 )
 
@@ -1167,7 +1167,7 @@ class Oura247Data(Base247DataTemplate):
             logger.warning(
                 "Failed to normalize personal info",
                 action="oura_personal_info_normalization_error",
-                error=str(e),
+                error_type=type(e).__name__,
                 user_id=str(user_id),
             )
             return {}
@@ -1277,7 +1277,7 @@ class Oura247Data(Base247DataTemplate):
                 logger.warning(
                     "Failed to save Vo2 data",
                     action="oura_vo2_save_error",
-                    error=str(e),
+                    error_type=type(e).__name__,
                     user_id=str(user_id),
                     provider_user_id=provider_user_id,
                     trace_id=trace_id,

@@ -158,7 +158,7 @@ class Polar247Data(Base247DataTemplate):
             return schema.model_validate(raw)
         except ValidationError as e:
             logger.warning(
-                "Polar validation error", provider="polar", context=context, user_id=str(user_id), error=str(e)
+                "Polar validation error", provider="polar", user_id=str(user_id), error_type=type(e).__name__
             )
             return None
 
@@ -285,7 +285,6 @@ class Polar247Data(Base247DataTemplate):
                     "Sleep record missing date or start/end time",
                     provider="polar",
                     user_id=str(user_id),
-                    date=parsed.date,
                 )
                 continue
 

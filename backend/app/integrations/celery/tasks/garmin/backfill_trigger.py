@@ -247,7 +247,7 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
                 type_trace_id=type_trace_id,
                 data_type=data_type,
                 status_code=status_code,
-                error=error,
+                error_type=type(e).__name__,
                 user_id=user_id,
             )
             mark_type_failed(user_id, data_type, error)

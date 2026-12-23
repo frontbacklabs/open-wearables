@@ -199,7 +199,7 @@ def try_persist_run(event: SyncStatusEvent) -> None:
             action="sync_run_persist_failed",
             run_id=event.run_id,
             user_id=str(event.user_id),
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
 
 
@@ -229,7 +229,7 @@ def try_record_data_types(run_key: str, outcomes: list[DataTypeOutcome], *, scop
             "Failed to record sync run data types",
             action="sync_run_data_types_failed",
             run_id=run_key,
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
 
 
@@ -354,7 +354,10 @@ def record_requested_window(run_key: str, window_start: datetime, window_end: da
             sync_run_repository.record_window(db, run_key, window_start, window_end)
     except Exception as exc:
         logger.warning(
-            "Failed to record requested window", action="sync_run_window_failed", run_id=run_key, error=str(exc)
+            "Failed to record requested window",
+            action="sync_run_window_failed",
+            run_id=run_key,
+            error_type=type(exc).__name__,
         )
 
 
@@ -512,7 +515,7 @@ def emit(event: SyncStatusEvent) -> None:
     by Redis problems.
     """
     # Mirror the SSE event into the structured logs so sync outcome metadata
-    # (status, item counts, inserted/updated split, message) is queryable in the
+    # (status, item counts, inserted/updated split) is queryable in the
     # deployment logs, not only on the frontend stream.
     match event.status:
         case SyncStatus.FAILED:
@@ -528,9 +531,6 @@ def emit(event: SyncStatusEvent) -> None:
             "items_total": event.items_total,
             "inserted": event.metadata.get("inserted"),
             "updated": event.metadata.get("updated"),
-            "types": event.metadata.get("types"),
-            "detail": event.message,
-            "error": event.error,
         }.items()
         if value is not None
     }
@@ -720,7 +720,7 @@ def last_event_at(run_ids: list[str]) -> dict[str, datetime] | None:
         logger.warning(
             "Failed to read sync run liveness",
             action="sync_run_liveness_failed",
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
         return None
 

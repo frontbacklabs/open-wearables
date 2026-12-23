@@ -944,7 +944,7 @@ class EventRecordService(
         user_id: str,
         restrict_to_record_ids: Query | None = None,
     ) -> tuple[list[tuple[EventRecord, DataSource]], int]:
-        logger.debug("Fetching event records", user_id=user_id, filters=query_params.model_dump(mode="json"))
+        logger.debug("Fetching event records", user_id=user_id)
 
         records, total_count = self.crud.get_records_with_filters(
             db_session, query_params, user_id, restrict_to_record_ids=restrict_to_record_ids

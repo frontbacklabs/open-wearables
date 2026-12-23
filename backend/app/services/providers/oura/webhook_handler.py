@@ -189,7 +189,7 @@ class OuraWebhookHandler(BaseWebhookHandler):
                 trace_id=trace_id,
                 provider_user_id=payload.get("user_id", "unknown"),
                 data_type=payload.get("data_type", "unknown"),
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             return {"status": "error", "error": f"Invalid payload: {exc}"}
 

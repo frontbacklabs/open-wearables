@@ -87,7 +87,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                     provider="whoop",
                     task="get_workouts",
                     user_id=str(user_id),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
                 # If we got some data, return what we have; otherwise re-raise
                 if all_workouts:
@@ -96,7 +96,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                         provider="whoop",
                         task="get_workouts",
                         user_id=str(user_id),
-                        error=str(e),
+                        error_type=type(e).__name__,
                     )
                     break
                 raise
@@ -162,7 +162,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                 provider="whoop",
                 task="load_single_workout",
                 workout_id=workout_id,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return 0
 
@@ -421,7 +421,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                     provider="whoop",
                     task="load_data",
                     user_id=str(user_id),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
                 # If we got some data, continue processing; otherwise re-raise
                 if all_workouts:
@@ -430,7 +430,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                         provider="whoop",
                         task="load_data",
                         user_id=str(user_id),
-                        error=str(e),
+                        error_type=type(e).__name__,
                     )
                     break
                 raise

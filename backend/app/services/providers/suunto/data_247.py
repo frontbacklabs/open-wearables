@@ -156,7 +156,7 @@ class Suunto247Data(Base247DataTemplate):
                     user_id=str(user_id),
                     chunk_start=current_start.isoformat(),
                     chunk_end=current_end.isoformat(),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
 
             current_start = current_end
@@ -319,7 +319,7 @@ class Suunto247Data(Base247DataTemplate):
                 task="save_sleep_data",
                 user_id=str(user_id),
                 sleep_id=str(sleep_id),
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return False
 
@@ -370,7 +370,7 @@ class Suunto247Data(Base247DataTemplate):
                 provider="suunto",
                 task="persist_sleep_series",
                 user_id=str(user_id),
-                error=str(e),
+                error_type=type(e).__name__,
             )
 
     # ------------------------------------------------------------------
@@ -488,7 +488,7 @@ class Suunto247Data(Base247DataTemplate):
                     provider="suunto",
                     task="load_and_save_recovery",
                     user_id=str(user_id),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
 
         return total_count
@@ -642,7 +642,7 @@ class Suunto247Data(Base247DataTemplate):
                     user_id=str(user_id),
                     chunk_start=current_start.isoformat(),
                     chunk_end=current_end.isoformat(),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
 
             current_start = current_end
@@ -751,7 +751,7 @@ class Suunto247Data(Base247DataTemplate):
                     provider="suunto",
                     task="load_and_save_sleep",
                     user_id=str(user_id),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
         return saved, skipped
 

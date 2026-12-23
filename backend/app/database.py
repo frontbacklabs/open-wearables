@@ -36,6 +36,7 @@ _CONNECT_ARGS = {"options": f"-c statement_timeout={settings.db_statement_timeou
 
 engine = create_engine(
     settings.db_uri,
+    hide_parameters=True,
     pool_pre_ping=True,
     pool_size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,

@@ -128,7 +128,7 @@ def process_wellness_items(
                 trace_id=trace_id,
                 summary_type=summary_type,
                 user_id=str(uid),
-                error=str(e),
+                error_type=type(e).__name__,
             )
             errors.append(f"{summary_type} error: {e}")
 

@@ -160,7 +160,7 @@ class PolarWebhookHandler(BaseWebhookHandler):
                 "Invalid Polar webhook payload",
                 provider="polar",
                 trace_id=trace_id,
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             return {"status": "error", "error": f"Invalid payload: {exc}"}
 
@@ -203,7 +203,6 @@ class PolarWebhookHandler(BaseWebhookHandler):
             provider="polar",
             trace_id=trace_id,
             event=event.event,
-            path=path,
             user_id=str(user_id),
         )
 
@@ -233,7 +232,6 @@ class PolarWebhookHandler(BaseWebhookHandler):
                 trace_id=trace_id,
                 event=event.event,
                 polar_user_id=event.user_id,
-                path=path,
                 user_id=str(user_id),
             )
             return {"status": "error", "error": str(exc), "user_id": str(user_id)}

@@ -16,15 +16,13 @@ variables.
 import atexit
 import contextlib
 import copy
-import dataclasses
 import importlib.util
-import json
 import logging
 import os
 import re
 import threading
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -32,10 +30,9 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from pydantic import BaseModel
-
 from app import __version__
 from app.config import settings
+from app.utils import logging_setup
 from app.utils.config_utils import LogFormat
 
 if TYPE_CHECKING:
@@ -76,11 +73,6 @@ SENSITIVE_NAMES = frozenset({"response_body", "body_preview"})
 _STANDARD_RECORD_KEYS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {"message", "asctime"}
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 _UNEXPORTABLE = "<unexportable>"
-# Celery formats task results and arguments into its own messages (`succeeded in 0.1s:
-# {result}`); these mapping keys are masked before the message is built for export.
-_CELERY_PAYLOAD_ARGS = frozenset({"return_value", "args", "kwargs", "argsrepr", "kwargsrepr", "body"})
-_CELERY_OMITTED = "<omitted>"
-
 _provider: "LoggerProvider | None" = None
 _handler: logging.Handler | None = None
 
@@ -123,15 +115,6 @@ def _is_sensitive(key: str, configured: frozenset[str]) -> bool:
     return any(fragment in name for fragment in SENSITIVE_FRAGMENTS) or any(part in name for part in configured)
 
 
-def _fields(value: Any) -> dict[str, Any] | None:
-    """Field values of a pydantic model or dataclass, without serializers or deep copies."""
-    if isinstance(value, BaseModel):
-        return {name: getattr(value, name) for name in type(value).model_fields}
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
-    return None
-
-
 def _export_value(value: Any, configured: frozenset[str]) -> Any:
     """Redact and convert a value to what OpenTelemetry log attributes accept; None drops it."""
     if value is None or isinstance(value, (bool, float, str)):
@@ -142,39 +125,16 @@ def _export_value(value: Any, configured: frozenset[str]) -> Any:
         return _export_value(value.value, configured)
     if isinstance(value, (UUID, Decimal, datetime, date, time, timedelta, PurePath)):
         return str(value)
-    fields = _fields(value)
-    if fields is not None:
-        value = fields
-    if isinstance(value, dict):
-        exported = {}
-        for key, item in value.items():
-            converted = _export_attribute(str(key), item, configured)
-            if converted is not None:
-                exported[str(key)] = converted
-        return exported
-    if isinstance(value, (list, tuple, set, frozenset)):
-        items = [_export_value(item, configured) for item in value]
-        kinds = {type(item) for item in items}
-        if len(kinds) <= 1 and kinds <= {bool, int, float, str}:
-            return items
-        # Lists of maps or mixed types are not valid attribute values.
-        return json.dumps(items, default=str)
-    # The str() or repr() of other objects, exceptions included, can contain secrets;
-    # export the type only.
-    return f"<{type(value).__name__}>"
+    return None
 
 
 def _export_attribute(key: str, value: Any, configured: frozenset[str]) -> Any:
     if _is_sensitive(key, configured):
         return REDACTED
     try:
-        return _export_value(value, configured)
+        return _export_value(logging_setup.safe_fields({key: value}).get(key), configured)
     except Exception:
         return _UNEXPORTABLE
-
-
-def _from_app_code(record: logging.LogRecord) -> bool:
-    return record.name == "app" or record.name.startswith("app.")
 
 
 class ExportFilter(logging.Filter):
@@ -202,21 +162,18 @@ class ExportFilter(logging.Filter):
         try:
             return self._prepare(record)
         except Exception:
-            # Export the record without its extra fields rather than lose it.
-            fallback = copy.copy(record)
-            for key in [key for key in fallback.__dict__ if key not in _STANDARD_RECORD_KEYS]:
-                del fallback.__dict__[key]
-            return fallback
+            # A partially prepared record may still contain the original message.
+            return False
 
     def _prepare(self, record: logging.LogRecord) -> logging.LogRecord:
         configured = _configured_names()
         prepared = copy.copy(record)
         structured = prepared.__dict__.pop("structured", None)
-        keep_extras = structured is None and _from_app_code(record)
-        if record.name.startswith("celery") and isinstance(record.args, Mapping):
-            prepared.args = {
-                key: _CELERY_OMITTED if key in _CELERY_PAYLOAD_ARGS else value for key, value in record.args.items()
-            }
+        keep_extras = structured is None and logging_setup.from_app_code(record)
+        prepared.msg = logging_setup.safe_message(record)
+        prepared.args = ()
+        prepared.exc_info = prepared.exc_text = prepared.stack_info = None
+        prepared.__dict__.pop("message", None)
         for key in [key for key in prepared.__dict__ if key not in _STANDARD_RECORD_KEYS]:
             # Extras of library loggers never appear in the stdout line and can carry
             # payloads: Celery attaches task args, kwargs and return values to its
@@ -234,6 +191,10 @@ class ExportFilter(logging.Filter):
                 converted = _export_attribute(key, value, configured)
                 if converted is not None:
                     setattr(prepared, f"app.{key}", converted)
+        # The SDK would otherwise stringify the exception and attach exception.message.
+        if record.exc_info and (exc := record.exc_info[1]) is not None:
+            setattr(prepared, "exception.type", type(exc).__name__)
+            setattr(prepared, "exception.stacktrace", logging_setup.render_exception(exc, record.exc_info[2]))
         return prepared
 
 

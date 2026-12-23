@@ -2,7 +2,7 @@ import logging
 import socket
 import ssl
 import sys
-from logging import Formatter, LogRecord, StreamHandler, getLogger
+from logging import LogRecord, StreamHandler, getLogger
 from typing import Any, cast
 
 from celery import Celery, signals
@@ -24,7 +24,7 @@ from app.integrations.celery.memory_watchdog import start_memory_watchdog
 from app.integrations.otel import init_otel, shutdown_otel
 from app.services import raw_payload_storage
 from app.utils.config_utils import LogFormat
-from app.utils.logging_setup import configure_logging
+from app.utils.logging_setup import SafeFormatter, configure_logging
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -68,7 +68,7 @@ def setup_celery_logging(**kwargs) -> None:
         # Create a handler that uses stdout
         stdout_handler = StreamHandler(sys.stdout)
         stdout_handler.setFormatter(
-            Formatter(
+            SafeFormatter(
                 "[%(asctime)s - %(name)s] (%(levelname)s) %(message)s",
                 datefmt="%Y-%m-%d %H:%M:%S",
             )

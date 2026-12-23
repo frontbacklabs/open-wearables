@@ -35,6 +35,8 @@ from app.utils.logging_setup import (
     STRUCTURED,
     configure_app_logger,
     json_serial,
+    safe_fields,
+    scrub_text,
 )
 
 __all__ = ["LogContext", "StructuredLogger", "get_logger", "json_serial", "strict_attributes"]
@@ -59,9 +61,7 @@ _strict = False
 
 
 def strict_attributes(enabled: bool) -> None:
-    """Check attributes at the call site: raise for a value JSON cannot serialize or a name
-    that clashes with a line field. The test suite turns this on; otherwise the line is
-    printed anyway, with ``str()`` of such values."""
+    """Check sanitized attributes for JSON compatibility and name collisions in tests."""
     global _strict
     _strict = enabled
 
@@ -179,6 +179,10 @@ class StructuredLogger:
         **attributes: Any,
     ) -> None:
         exc = _exception(exc_info)
+        attributes = safe_fields(attributes)
+        msg = scrub_text(msg)
+        if provider is not None:
+            provider = scrub_text(provider)
         if _strict:
             _check_attributes(attributes, exc)
         if level > logging.WARNING and is_expected_error(exc):

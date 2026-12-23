@@ -111,7 +111,6 @@ class GoogleWebhookHandler(BaseWebhookHandler):
                 provider="google_health",
                 action="webhook_bad_payload",
                 body_len=len(body),
-                body_preview=body[:500].decode("utf-8", "replace"),
             )
             raise InvalidInputError("Invalid JSON body") from exc
         if not isinstance(payload, (dict, list)):
@@ -120,7 +119,7 @@ class GoogleWebhookHandler(BaseWebhookHandler):
                 provider="google_health",
                 action="webhook_bad_payload",
                 json_type=type(payload).__name__,
-                body_preview=body[:500].decode("utf-8", "replace"),
+                body_len=len(body),
             )
             raise InvalidInputError("Invalid JSON body")
         return payload
@@ -214,8 +213,7 @@ class GoogleWebhookHandler(BaseWebhookHandler):
                 "Invalid Google webhook notification",
                 provider="google_health",
                 trace_id=trace_id,
-                item_keys=sorted(item.keys()) if isinstance(item, dict) else None,
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             return {"status": "error", "error": f"Invalid payload: {exc}"}
 

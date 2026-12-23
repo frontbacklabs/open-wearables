@@ -130,12 +130,11 @@ def test_pydantic_input_value_is_filtered(captured: list[dict[str, Any]]) -> Non
     sentry_sdk.flush()
 
     value = captured[0]["exception"]["values"][0]["value"]
-    assert "input_value=[Filtered], input_type=str" in value
-    assert "heart_rate" in value  # field location is kept for debugging
+    assert value == "ValidationError"
     assert FAKE_EMAIL not in _dump(captured[0])
 
 
-def test_database_error_keeps_its_statement_but_not_the_row(captured: list[dict[str, Any]]) -> None:
+def test_database_error_omits_statement_and_row(captured: list[dict[str, Any]]) -> None:
     error = IntegrityError(
         "INSERT INTO series_sample (value) VALUES (%(value)s)",
         {"value": FAKE_HEART_RATE},
@@ -148,10 +147,7 @@ def test_database_error_keeps_its_statement_but_not_the_row(captured: list[dict[
     sentry_sdk.flush()
 
     value = captured[0]["exception"]["values"][0]["value"]
-    assert "uq_series_sample_source_type_time" in value
-    assert "INSERT INTO series_sample" in value
-    assert "[parameters: [Filtered]]" in value
-    assert "DETAIL: [Filtered]" in value
+    assert value == "IntegrityError"
     assert str(FAKE_HEART_RATE) not in _dump(captured[0])
 
 
@@ -193,7 +189,7 @@ def test_log_context_is_scrubbed(captured: list[dict[str, Any]]) -> None:
 
     # One exception event, carrying the call's attributes as a context; it must still encode.
     [event] = captured
-    assert event["exception"]["values"][0]["value"] == "sync failed"
+    assert event["exception"]["values"][0]["value"] == "RuntimeError"
     context = event["contexts"]["log"]
     assert context["message"] == "sync failed"
     assert context["logger"] == "app.test_sentry_scrubbing"
@@ -250,7 +246,7 @@ def test_alert_reports_lines_without_an_exception_or_below_error(captured: list[
     assert message_event["contexts"]["log"]["user_id"] == "u-1"
     # A captured exception is an error in Sentry, whatever the level of the line.
     assert exception_event["level"] == "error"
-    assert exception_event["exception"]["values"][0]["value"] == "boom"
+    assert exception_event["exception"]["values"][0]["value"] == "ValueError"
     assert exception_event["contexts"]["log"]["user_id"] == "u-2"
 
 
@@ -387,12 +383,12 @@ def test_sensitive_mode_masks_credentials_in_the_log_context(captured: list[dict
 
 
 @pytest.mark.parametrize("captured", [True], indirect=True)
-def test_sensitive_mode_ships_full_data_but_still_masks_credentials(captured: list[dict[str, Any]]) -> None:
+def test_sensitive_mode_omits_payloads_and_locals(captured: list[dict[str, Any]]) -> None:
     app = FastAPI()
 
     @app.post("/webhook")
     async def webhook(request: Request) -> None:
-        payload = await request.json()  # noqa: F841 - expected as a frame local in this mode
+        await request.json()
         raise RuntimeError("boom")
 
     client = TestClient(app, raise_server_exceptions=False)
@@ -404,8 +400,8 @@ def test_sensitive_mode_ships_full_data_but_still_masks_credentials(captured: li
     sentry_sdk.flush()
 
     event = captured[0]
-    assert event["request"]["data"] == {"heart_rate": FAKE_HEART_RATE, "email": FAKE_EMAIL}
-    assert any("payload" in frame.get("vars", {}) for frame in event["exception"]["values"][-1]["stacktrace"]["frames"])
+    assert "data" not in event["request"]
+    assert all("vars" not in frame for frame in event["exception"]["values"][-1]["stacktrace"]["frames"])
     assert FAKE_TOKEN not in _dump(event)
 
 

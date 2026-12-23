@@ -391,7 +391,6 @@ class StravaWebhookHandler(BaseWebhookHandler):
                 action="webhook_validation_error",
                 activity_id=object_id,
                 user_id=str(user_id),
-                error=str(exc),
             )
             return {"status": "error", "error": f"validation_error: {exc}", "user_id": str(user_id)}
 
@@ -404,6 +403,5 @@ class StravaWebhookHandler(BaseWebhookHandler):
                 action="webhook_processing_error",
                 activity_id=object_id,
                 user_id=str(user_id),
-                error=str(exc),
             )
             raise

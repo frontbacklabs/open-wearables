@@ -76,7 +76,7 @@ def process_activity_notification(
             provider="garmin",
             trace_id=request_trace_id,
             activity_id=activity_id,
-            error=str(e),
+            error_type=type(e).__name__,
         )
         err_result = {**base_result, "status": "validation_error", "error": f"Invalid activity data: {e}"}
         return [err_result for _ in connections]
@@ -95,8 +95,6 @@ def process_activity_notification(
             "New Garmin activity received",
             provider="garmin",
             trace_id=trace_id,
-            activity_name=activity_name,
-            activity_type=activity_type,
             activity_id=activity_id,
             garmin_user_id=garmin_user_id,
             user_id=str(internal_user_id),
@@ -143,7 +141,6 @@ def process_activity_notification(
             trace_id=trace_id,
             activity_id=activity_id,
             user_id=str(internal_user_id),
-            record_ids=[str(rid) for rid in created_ids],
         )
         emit_sync_completed(
             internal_user_id,

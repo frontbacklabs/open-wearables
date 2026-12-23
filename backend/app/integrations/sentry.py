@@ -9,7 +9,7 @@ from sentry_sdk.scrubber import DEFAULT_DENYLIST, DEFAULT_PII_DENYLIST, EventScr
 from app import __version__
 from app.config import settings
 from app.utils.exceptions import ProviderError, is_provider_state_error
-from app.utils.logging_setup import APP_LOGGER
+from app.utils.logging_setup import APP_LOGGER, render_exception, scrub_text
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import CALLBACK_TOKEN_PARAM, redact_callback_url
 
@@ -55,17 +55,7 @@ CREDENTIAL_DENYLIST = [
     "http.query",
 ]
 
-# Pydantic renders the offending raw value into the error string, e.g.
-# "[type=int_parsing, input_value='72 bpm', input_type=str]". Greedy up to the last
-# ", input_type=" on the line so a repr containing that text cannot leak a tail.
-_PYDANTIC_INPUT_VALUE = re.compile(r"input_value=.*, input_type=")
-# Emails are the one kind of PII we can reliably spot in free text (exception messages,
-# f-string log errors). Health values in prose are not detectable - keep them out of messages.
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-# SQLAlchemy and Postgres errors spell out the failing row: bound parameters, key values,
-# "Failing row contains (...)". Those are health values, so everything after the label goes.
-_SQL_PARAMETERS = re.compile(r"\[parameters: .*$", re.MULTILINE)
-_PG_DETAIL = re.compile(r"DETAIL:.*$", re.MULTILINE)
 _QUERY_VALUE = re.compile(r"=[^&]*")
 # Path params rendered into a repr in frame locals, e.g. path_params={'callback_token': '...'}.
 _CALLBACK_TOKEN_REPR = re.compile(rf"""(['"]{CALLBACK_TOKEN_PARAM}['"]\s*:\s*['"])[^'"]*""")
@@ -93,10 +83,7 @@ _QUERY_CREDENTIALS = frozenset(key.lower() for key in _credentials_scrubber.deny
 
 def _scrub_text(value: Any) -> Any:
     if isinstance(value, str):
-        value = _PYDANTIC_INPUT_VALUE.sub(f"input_value={FILTERED}, input_type=", value)
-        value = _SQL_PARAMETERS.sub(f"[parameters: {FILTERED}]", value)
-        value = _PG_DETAIL.sub(f"DETAIL: {FILTERED}", value)
-        return _EMAIL.sub(FILTERED, value)
+        return _EMAIL.sub(FILTERED, scrub_text(value))
     if isinstance(value, dict):
         return {k: _scrub_text(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -143,7 +130,9 @@ def _mask_query_credentials(query_string: str) -> str:
     # The SDK hands over the query already decoded, so an encoded "&" in a credential splits it:
     # a query holding one is masked whole.
     keys = (part.partition("=")[0].lower() for part in query_string.split("&"))
-    return FILTERED if any(key in _QUERY_CREDENTIALS for key in keys) else query_string
+    if any(key in _QUERY_CREDENTIALS for key in keys):
+        return FILTERED
+    return _QUERY_VALUE.sub(f"={FILTERED}", query_string)
 
 
 def _redact_callback_tokens(value: Any) -> Any:
@@ -161,10 +150,33 @@ def _redact_webhook_callback_tokens(event: "Event", hint: "Hint") -> "Event":
     return cast("Event", _redact_callback_tokens(event))
 
 
+def _strip_payloads(event: "Event", hint: "Hint") -> None:
+    """Sentry also captures library LogRecords and task failures independently."""
+    for exc in (event.get("exception") or {}).get("values") or []:
+        exc["value"] = exc.get("type") or "Exception"
+        for frame in (exc.get("stacktrace") or {}).get("frames") or []:
+            frame.pop("vars", None)
+    if (info := hint.get("exc_info")) and info[1] is not None:
+        event.setdefault("contexts", {})["failure"] = {"traceback": render_exception(info[1], info[2])}
+    if "logentry" in event:
+        event["logentry"] = {"formatted": "Library diagnostic"}
+    event.pop("extra", None)
+    # SQL and HTTP breadcrumbs/spans and Celery metadata can include parameters.
+    if isinstance(crumbs := event.get("breadcrumbs"), dict):
+        crumbs["values"] = [item for item in crumbs.get("values", []) if item.get("category") == "raw_payload"]
+    if isinstance(spans := event.get("spans"), list):
+        for span in spans:
+            span.pop("description", None)
+            span.pop("data", None)
+    if request := event.get("request"):
+        request.pop("data", None)
+
+
 def _before_send_sensitive(event: "Event", hint: "Hint") -> "Event | None":
     """Credentials stay masked in the app log context and the query string too; EventScrubber skips both."""
     if _route_upstream_error(event, hint) is None:
         return None
+    _strip_payloads(event, hint)
     event = _redact_webhook_callback_tokens(event, hint)
     if "contexts" in event:
         event["contexts"] = _mask_keys(event["contexts"], _credentials_scrubber.denylist)
@@ -178,6 +190,7 @@ def before_send(event: "Event", hint: "Hint") -> "Event | None":
     """Filter free text that the key-based scrubber can't see."""
     if _route_upstream_error(event, hint) is None:
         return None
+    _strip_payloads(event, hint)
     event = _redact_webhook_callback_tokens(event, hint)
     # `contexts` is where app log events carry their message and attributes - EventScrubber skips it.
     for key in ("message", "logentry", "contexts", "extra"):
@@ -185,9 +198,6 @@ def before_send(event: "Event", hint: "Hint") -> "Event | None":
             event[key] = _scrub_text(event[key])
     if "contexts" in event:
         event["contexts"] = _mask_keys(event["contexts"], _scrubber.denylist)
-
-    for exc in (event.get("exception") or {}).get("values") or []:
-        exc["value"] = _scrub_text(exc.get("value"))
 
     # Keep parameter names for debugging; values can be emails or search terms (?email=, ?search=).
     request = event.get("request") or {}
@@ -209,16 +219,7 @@ def init_sentry() -> None:
     # be built into an event first.
     ignore_logger(APP_LOGGER)
     ignore_logger(f"{APP_LOGGER}.*")
-    if sensitive:
-        logger.warning(
-            "SENTRY_SEND_SENSITIVE_DATA is on - Sentry receives request bodies, locals and library log breadcrumbs, "
-            "which carry health data and PII",
-            action="sentry_sensitive_data_enabled",
-        )
-    else:
-        # Log records are free-form text the scrubber cannot inspect, so don't turn
-        # INFO/WARNING logs into breadcrumbs; ERROR logs of libraries still become events.
-        integrations.append(LoggingIntegration(level=None))
+    integrations.append(LoggingIntegration(level=None))
 
     sentry_sdk.init(
         dsn=settings.SENTRY_DSN,
@@ -229,8 +230,8 @@ def init_sentry() -> None:
         # We process health data: by default never ship request bodies (webhook/SDK payloads),
         # stack-frame locals (parsed records) or default PII (IPs, cookies, task args).
         send_default_pii=False,
-        include_local_variables=sensitive,
-        max_request_body_size="medium" if sensitive else "never",
+        include_local_variables=False,
+        max_request_body_size="never",
         event_scrubber=_credentials_scrubber if sensitive else _scrubber,
         before_send=_before_send_sensitive if sensitive else before_send,
         # Sampled transactions carry the request (query string) too but skip before_send.

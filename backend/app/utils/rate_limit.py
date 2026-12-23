@@ -30,7 +30,7 @@ def rate_limit(scope: str, limit: Callable[[], int], window_seconds: int = 60) -
             if count == 1:
                 redis.expire(key, window_seconds)
         except RedisError as exc:
-            logger.warning("Rate limiter unavailable", scope=scope, error=str(exc))
+            logger.warning("Rate limiter unavailable", scope=scope, error_type=type(exc).__name__)
             return
 
         if count > limit():

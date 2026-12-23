@@ -48,7 +48,7 @@ def sync_user_subscriptions(self: Task, user_id: str) -> dict:
             "Withings user subscription sync failed, scheduling retry",
             provider="withings",
             user_id=user_id,
-            error=str(exc),
+            error_type=type(exc).__name__,
             attempt=self.request.retries,
             max_retries=self.max_retries,
         )
@@ -60,7 +60,7 @@ def sync_user_subscriptions(self: Task, user_id: str) -> dict:
             "Withings user subscription sync had failures",
             provider="withings",
             user_id=user_id,
-            failed_items=failed,
+            failed_count=len(failed),
             attempt=self.request.retries,
             max_retries=self.max_retries,
         )
@@ -71,6 +71,6 @@ def sync_user_subscriptions(self: Task, user_id: str) -> dict:
         "Withings user subscriptions synced",
         provider="withings",
         user_id=user_id,
-        results=results,
+        result_count=len(results),
     )
     return {"provider": "withings", "user_id": user_id, "results": results}

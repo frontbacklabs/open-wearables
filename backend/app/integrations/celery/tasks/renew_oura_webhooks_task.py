@@ -33,14 +33,14 @@ def renew_oura_webhooks(self: Task) -> dict:
             "Oura webhook subscriptions renewed",
             action="renew_oura_webhooks_complete",
             renewed=renewed,
-            errors=errors,
+            error_count=errors,
         )
         return {"renewed": renewed, "errors": errors}
 
     except Exception as exc:
         logger.error(
             "Oura webhook renewal task failed, scheduling retry",
-            error=str(exc),
+            error_type=type(exc).__name__,
             attempt=self.request.retries,
             max_retries=self.max_retries,
         )

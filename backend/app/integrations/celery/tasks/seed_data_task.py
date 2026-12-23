@@ -23,7 +23,7 @@ def generate_seed_data(request_data: dict) -> dict:
     with SessionLocal() as db:
         try:
             summary = seed_data_service.generate(db, config)
-            logger.info("Seed data generation completed", summary=summary)
+            logger.info("Seed data generation completed")
             return summary
         except Exception as e:
             logger.error("Seed data generation failed", exc_info=e)

@@ -116,7 +116,7 @@ class OuraWebhookService(BaseWebhookService):
                     "Failed to list existing Oura subscriptions",
                     provider="oura",
                     action="oura_webhook_subscription_list_error",
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
                 return [{"status": "error", "error": str(e)}]
 
@@ -151,7 +151,7 @@ class OuraWebhookService(BaseWebhookService):
                             data_type=data_type,
                             event_type=event_type,
                             subscription_id=sub_id,
-                            error=str(e),
+                            error_type=type(e).__name__,
                             status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
                         )
                         results.append(
@@ -185,7 +185,7 @@ class OuraWebhookService(BaseWebhookService):
                         action="oura_webhook_subscription_register_error",
                         data_type=data_type,
                         event_type=event_type,
-                        error=str(e),
+                        error_type=type(e).__name__,
                         status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
                     )
                     results.append(
@@ -225,7 +225,7 @@ class OuraWebhookService(BaseWebhookService):
                         "Failed to parse Oura webhook subscription",
                         provider="oura",
                         action="oura_webhook_subscription_parse_error",
-                        error=str(ve),
+                        error_type=type(ve).__name__,
                     )
             return result
 
@@ -249,7 +249,7 @@ class OuraWebhookService(BaseWebhookService):
                         provider="oura",
                         action="oura_webhook_subscription_parse_error",
                         subscription_id=subscription_id,
-                        error=str(ve),
+                        error_type=type(ve).__name__,
                     )
                     return None
         except httpx.HTTPError as e:
@@ -258,7 +258,7 @@ class OuraWebhookService(BaseWebhookService):
                 provider="oura",
                 action="oura_webhook_subscription_get_error",
                 subscription_id=subscription_id,
-                error=str(e),
+                error_type=type(e).__name__,
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             return None
@@ -281,7 +281,7 @@ class OuraWebhookService(BaseWebhookService):
                 provider="oura",
                 action="oura_webhook_subscription_delete_error",
                 subscription_id=subscription_id,
-                error=str(e),
+                error_type=type(e).__name__,
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             return WebhookOperationResult(
@@ -339,7 +339,7 @@ class OuraWebhookService(BaseWebhookService):
                 provider="oura",
                 action="oura_webhook_subscription_update_error",
                 subscription_id=subscription_id,
-                error=str(e),
+                error_type=type(e).__name__,
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             return WebhookOperationResult(
@@ -397,7 +397,7 @@ class OuraWebhookService(BaseWebhookService):
                         provider="oura",
                         action="oura_webhook_subscription_renew_error",
                         subscription_id=sub_id,
-                        error=str(e),
+                        error_type=type(e).__name__,
                         status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
                     )
                     results.append({"id": sub_id, "status": "error", "error": str(e)})

@@ -97,6 +97,6 @@ class GoogleOAuth(BaseOAuthTemplate):
                 task="get_provider_user_info",
                 user_id=user_id,
                 field=field,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return None

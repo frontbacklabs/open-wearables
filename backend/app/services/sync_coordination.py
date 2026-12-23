@@ -177,7 +177,7 @@ def bind_primary_lease(
                     action="lease_renew_error",
                     scope=scope,
                     user_id=str(user_id),
-                    error=str(exc),
+                    error_type=type(exc).__name__,
                 )
                 continue
             if not held:

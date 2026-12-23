@@ -104,7 +104,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                     action="strava_fetch_page_error",
                     page=page,
                     user_id=str(user_id),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
                 if all_activities:
                     logger.warning(
@@ -113,7 +113,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                         action="strava_partial_data",
                         activities_count=len(all_activities),
                         user_id=str(user_id),
-                        error=str(e),
+                        error_type=type(e).__name__,
                     )
                     break
                 raise
@@ -499,7 +499,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                     provider="strava",
                     action="strava_parse_error",
                     user_id=str(user_id),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
 
         count = 0

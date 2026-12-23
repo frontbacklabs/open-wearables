@@ -69,7 +69,7 @@ class WhoopOAuth(BaseOAuthTemplate):
                 provider="whoop",
                 task="get_provider_user_info",
                 user_id=user_id,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return {"user_id": None, "username": None}
 

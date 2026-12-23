@@ -21,8 +21,8 @@ def build_sync_params(start_date: str | None, end_date: str | None) -> dict[str,
                     "Invalid date format",
                     task="build_sync_params",
                     param=label,
-                    value=value,
-                    error=str(e),
+                    value_type=type(value).__name__,
+                    error_type=type(e).__name__,
                 )
 
     return {"start_date": start_date, "end_date": end_date}

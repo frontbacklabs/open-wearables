@@ -11,16 +11,27 @@ stdlib loggers print plain text through the handlers set up in ``app.main`` and 
 stdout handler with a matching formatter.
 """
 
+import copy
 import json
 import logging
+import re
 import sys
+import threading
 import traceback
-from datetime import datetime, timezone
+from collections.abc import Mapping
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from enum import Enum
+from types import TracebackType
 from typing import Any
 from uuid import UUID
 
+from celery.utils.log import LoggingProxy
+from psycopg import Error as PsycopgError
+from sqlalchemy.exc import StatementError
+
 from app.config import settings
-from app.integrations.otel import attach_handler, check_dependencies, is_export_handler
+from app.integrations import otel
 from app.utils.config_utils import LogFormat
 
 APP_LOGGER = "app"
@@ -63,8 +74,206 @@ def _exception_type(record: logging.LogRecord) -> type[BaseException] | None:
     return record.exc_info[0] if record.exc_info else None
 
 
-def _formatted_traceback(record: logging.LogRecord) -> str:
-    return "".join(traceback.format_exception(*record.exc_info)).rstrip()  # ty: ignore[not-iterable]
+# Values after these markers can include arbitrary quoting, line breaks and
+# truncated reprs. Never try to find the end of a value in untrusted text.
+_UNSAFE_TAIL = re.compile(
+    r"\[parameters:|DETAIL:|Failing row contains|input_value\s*=|"
+    r"\b(?:ERROR|FATAL):|\b(?:psycopg\w*|asyncpg)(?:\.\w+)+\)?\s*:?"
+    r"|\b(?:invalid input syntax for type|invalid byte sequence|malformed array literal|"
+    r"duplicate key value|new row for relation|value too long for type)\b",
+    re.IGNORECASE,
+)
+_TOKEN = re.compile(r"\b(?:rt|sk)-[a-zA-Z0-9._~+/=-]+")
+_DROPPED_FIELDS = frozenset(
+    [
+        "error",
+        "args",
+        "kwargs",
+        "result",
+        "request_body",
+        "error_response_body",
+        "parameters",
+        "failed_row",
+        "error_message",
+        "exception_message",
+        "exception.message",
+        "error_detail",
+        "error_msg",
+        "error_cause_msg",
+        "detail",
+        "response_body",
+        "upstream_body",
+        "body",
+        "body_preview",
+        "interval_data",
+        "sleep_stage",
+        "value",
+        "response",
+        "data_247",
+        "first_error_msg",
+        "first_error_loc",
+        "errors",
+        "results",
+        "params",
+        "reasons",
+        "context",
+        "failed_items",
+        "failures",
+        "filters",
+        "activity_name",
+        "score_state",
+        "recorded_at",
+        "epoch",
+        "prompt",
+        "payload",
+        "headers",
+        "argsrepr",
+        "kwargsrepr",
+        "return_value",
+    ]
+)
+_SCALARS = (str, int, float, bool, UUID, date, time, timedelta, Decimal, Enum)
+_CELERY_PAYLOAD_ARGS = frozenset(
+    {
+        "return_value",
+        "args",
+        "kwargs",
+        "argsrepr",
+        "kwargsrepr",
+        "body",
+        "headers",
+        "exc",
+        "traceback",
+    }
+)
+
+
+def scrub_text(text: str) -> str:
+    match = _UNSAFE_TAIL.search(text)
+    if match:
+        text = text[: match.start()] + "[Filtered]"
+    return _TOKEN.sub("[Filtered]", text)
+
+
+def safe_fields(attributes: dict[str, Any]) -> dict[str, Any]:
+    """Keep scalar metadata only. Payloads need explicit projection at the call site."""
+    fields = {}
+    for key, value in attributes.items():
+        if key.lower() in _DROPPED_FIELDS:
+            continue
+        # Only these two structured fields have reviewed schemas. Never pass
+        # through arbitrary additional keys, even on the watchdog records.
+        if key == "by_type" and isinstance(value, dict):
+            fields[key] = {scrub_text(k): n for k, n in value.items() if isinstance(k, str) and type(n) is int}
+            continue
+        if key == "active_tasks" and isinstance(value, list):
+            fields[key] = [
+                safe_fields({k: task[k] for k in ("name", "id", "runtime_seconds") if k in task})
+                for task in value
+                if isinstance(task, dict)
+            ]
+            continue
+        if isinstance(value, BaseException):
+            value = type(value).__name__
+        if isinstance(value, (date, time, timedelta, Decimal, Enum)) and not isinstance(value, (str, int)):
+            value = str(value)
+        if value is None or isinstance(value, _SCALARS):
+            fields[key] = scrub_text(value) if isinstance(value, str) else value
+    return fields
+
+
+def render_exception(exc: BaseException, tb: TracebackType | None = None) -> str:
+    """Walk exception links without formatting messages, notes or frame locals."""
+    seen: set[int] = set()
+    lines: list[str] = []
+
+    def visit(error: BaseException, trace: TracebackType | None = None) -> None:
+        if id(error) in seen:
+            return
+        seen.add(id(error))
+        for parent in (error.__cause__, error.__context__):
+            if parent is not None:
+                visit(parent)
+        if isinstance(error, BaseExceptionGroup):
+            for child in error.exceptions:
+                visit(child)
+        lines.append("Traceback (most recent call last):")
+        for frame in traceback.extract_tb(trace or error.__traceback__):
+            lines.append(f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}')
+            if frame.line:
+                lines.append(f"    {frame.line}")
+        label = type(error).__name__
+        db_error = error.orig if isinstance(error, StatementError) else error
+        if isinstance(db_error, PsycopgError):
+            if db_error.sqlstate:
+                label += f" SQLSTATE={db_error.sqlstate}"
+            if constraint := db_error.diag.constraint_name:
+                label += f" constraint={constraint}"
+        lines.append(label)
+
+    visit(exc, tb)
+    return "\n".join(scrub_text(line) for line in lines)
+
+
+def _exception_hook(kind: type[BaseException], value: BaseException, tb: TracebackType | None) -> None:
+    print(render_exception(value, tb), file=sys.stderr)
+
+
+def _thread_hook(args: threading.ExceptHookArgs) -> None:
+    if args.exc_value is not None and args.exc_type is not SystemExit:
+        _exception_hook(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+def _celery_message(record: logging.LogRecord) -> str:
+    # Consumer diagnostics use positional arguments including the *entire*
+    # broker message. Only unregistered tasks supply a separate headers map.
+    args = record.args
+    if record.name.startswith("celery.worker.consumer") and record.levelno >= logging.WARNING:
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], dict):
+            headers = args[2]
+            return f"Received unregistered task {headers.get('task')}[{headers.get('id')}]"
+        return f"Celery consumer message rejected ({record.funcName})"
+    if record.name == "celery.redirected":
+        # LoggingProxy passes one already formatted (possibly partial) line at a time.
+        return "Celery redirected output omitted"
+    if isinstance(args, Mapping) and _CELERY_PAYLOAD_ARGS.intersection(args):
+        task = f"Task {args.get('name')}[{args.get('id')}]"
+        if "return_value" in args:
+            return f"{task} succeeded in {args.get('runtime')}s: <omitted>"
+        return f"{task} failed" if "exc" in args else task
+    if record.name == "celery.app.trace" or record.exc_info or record.levelno != logging.INFO:
+        return "Celery diagnostic"
+    return record.getMessage()
+
+
+def safe_message(record: logging.LogRecord) -> str:
+    if record.name.startswith(("celery", "kombu", "billiard")):
+        return scrub_text(_celery_message(record))
+    if isinstance(record.msg, BaseException):
+        return type(record.msg).__name__
+    if not getattr(record, STRUCTURED, None):
+        if record.exc_info or record.exc_text or record.name == "asyncio":
+            return kind.__name__ if (kind := _exception_type(record)) else "Library exception"
+        if record.name.startswith(("httpx", "httpcore", "urllib3", "sqlalchemy", "uvicorn.access")):
+            return "Library request"
+        if record.name.startswith("uvicorn") and (record.args or record.levelno >= logging.WARNING):
+            return "ASGI diagnostic"
+    return scrub_text(record.getMessage())
+
+
+class SafeFormatter(logging.Formatter):
+    """Legacy stdout/stderr handlers. Ignore exception text cached by other handlers."""
+
+    def formatException(self, ei: Any) -> str:  # noqa: N802 - logging.Formatter override
+        return render_exception(ei[1], ei[2]) if ei[1] is not None else "Unknown exception"
+
+    def format(self, record: logging.LogRecord) -> str:
+        safe = copy.copy(record)
+        safe.msg = safe_message(record)
+        safe.args = ()
+        safe.exc_text = None
+        safe.stack_info = None
+        return scrub_text(super().format(safe))
 
 
 def _app_fields(record: logging.LogRecord) -> dict[str, Any]:
@@ -73,7 +282,7 @@ def _app_fields(record: logging.LogRecord) -> dict[str, Any]:
     exc_type = _exception_type(record)
     reserved = BASE_FIELDS | EXCEPTION_FIELDS if exc_type is not None else BASE_FIELDS
     fields: dict[str, Any] = {"provider": provider}
-    for key, value in attributes.items():
+    for key, value in safe_fields(attributes).items():
         # An attribute named like a base field must not replace it; keep its value apart.
         fields[f"attr_{key}" if key in reserved else key] = value
     if exc_type is not None:
@@ -103,18 +312,25 @@ def format_text_line(created: float, level: str, logger_name: str, message: str,
     return f"{line}  {pairs}" if pairs else line
 
 
-class TextFormatter(logging.Formatter):
+class TextFormatter(SafeFormatter):
     def format(self, record: logging.LogRecord) -> str:
         fields = _app_fields(record) if from_app_code(record) else {}
-        line = format_text_line(record.created, record.levelname, record.name, record.getMessage(), fields)
+        line = format_text_line(record.created, record.levelname, record.name, safe_message(record), fields)
         if record.exc_info:
             line = f"{line}\n{self.formatException(record.exc_info)}"
-        if record.stack_info:
-            line = f"{line}\n{self.formatStack(record.stack_info)}"
-        return line
+        return scrub_text(line)
 
 
-class JsonFormatter(logging.Formatter):
+def _json_line(entry: dict[str, Any]) -> str:
+    # Scrub the serialized line as well, including escaped newlines. If an
+    # unsafe tail crossed a field boundary, keep a valid JSON envelope.
+    line = json.dumps(entry, default=json_serial)
+    if _UNSAFE_TAIL.search(line):
+        return json.dumps({"timestamp": entry["timestamp"], "level": entry["level"], "message": "[Filtered]"})
+    return scrub_text(line)
+
+
+class JsonFormatter(SafeFormatter):
     """App records keep the fields app lines have always had: timestamp, level, message,
     provider, then the attributes. Other records carry the logger name and the exception."""
 
@@ -125,32 +341,26 @@ class JsonFormatter(logging.Formatter):
         entry: dict[str, Any] = {
             "timestamp": timestamp,
             "level": record.levelname.lower(),
-            "message": record.getMessage(),
+            "message": safe_message(record),
             "logger": record.name,
         }
         if record.exc_info:
             entry["exception"] = self.formatException(record.exc_info)
-        if record.stack_info:
-            entry["stack"] = self.formatStack(record.stack_info)
-        return json.dumps(entry, default=repr)
+        return _json_line(entry)
 
     def _format_app(self, record: logging.LogRecord, timestamp: str) -> str:
         entry = {
             "timestamp": timestamp,
             "level": record.levelname.lower(),
-            "message": record.getMessage(),
+            "message": safe_message(record),
             **_app_fields(record),
         }
         if _exception_type(record) is not None:
-            entry["traceback"] = _formatted_traceback(record)
-        try:
-            return json.dumps(entry, default=json_serial)
-        except TypeError:
-            # Never lose the line over one value; tests make this raise at the call site.
-            return json.dumps(entry, default=str)
+            entry["traceback"] = self.formatException(record.exc_info)
+        return _json_line(entry)
 
 
-class AppFormatter(logging.Formatter):
+class AppFormatter(SafeFormatter):
     """Formatter of the app handler; follows LOG_FORMAT at the time a record is written."""
 
     def __init__(self) -> None:
@@ -177,7 +387,7 @@ class AppHandler(logging.StreamHandler):
 
     @property
     def stream(self) -> Any:
-        return sys.stdout
+        return sys.__stdout__ if isinstance(sys.stdout, LoggingProxy) else sys.stdout
 
     @stream.setter
     def stream(self, value: Any) -> None:
@@ -207,7 +417,11 @@ def configure_logging() -> None:
     module is imported (``fastapi run``), so the app lifespan calls this again, and so
     does the Celery ``setup_logging`` signal after it set up the ``celery`` logger.
     """
-    check_dependencies()
+    otel.check_dependencies()
+    sys.excepthook = _exception_hook
+    threading.excepthook = _thread_hook
+    # StreamHandler.handleError otherwise dumps the original msg and args on stderr.
+    logging.raiseExceptions = False
     configure_app_logger()
     root = logging.getLogger()
     level = min_log_level()
@@ -216,14 +430,27 @@ def configure_logging() -> None:
         handler = logging.StreamHandler(sys.stdout)
         handler.setFormatter(_FORMATTERS[settings.log_format]())
         for existing in root.handlers[:]:
-            if not is_export_handler(existing):
+            if not otel.is_export_handler(existing):
                 root.removeHandler(existing)
         root.addHandler(handler)
         root.setLevel(logging.INFO if level is None else level)
-        for name in ("uvicorn", "uvicorn.error"):
-            uvicorn_logger = logging.getLogger(name)
-            uvicorn_logger.handlers.clear()
-            uvicorn_logger.propagate = True
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "celery", "celery.task", "celery.redirected"):
+            framework_logger = logging.getLogger(name)
+            framework_logger.handlers.clear()
+            framework_logger.propagate = True
+
+    else:
+        if not any(isinstance(h, logging.StreamHandler) for h in root.handlers):
+            root.addHandler(logging.StreamHandler(sys.stdout))
+        for name in ("", *_FRAMEWORK_LOGGERS, "uvicorn.access", "celery.task", "celery.redirected"):
+            for handler in logging.getLogger(name).handlers:
+                if isinstance(handler, logging.StreamHandler) and not isinstance(handler.formatter, SafeFormatter):
+                    current = handler.formatter
+                    handler.setFormatter(
+                        SafeFormatter(
+                            "[%(asctime)s - %(name)s] (%(levelname)s) %(message)s", current.datefmt if current else None
+                        )
+                    )
 
     if level is not None:
         for name in ("", *_FRAMEWORK_LOGGERS):
@@ -235,4 +462,4 @@ def configure_logging() -> None:
                 handler.setLevel(level)
 
     # uvicorn and Celery replace the handlers of their loggers; put the export handler back.
-    attach_handler()
+    otel.attach_handler()

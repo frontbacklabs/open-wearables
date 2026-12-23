@@ -90,7 +90,7 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                 "Unparseable Withings workout date; falling back to the default window",
                 provider="withings",
                 action="workout_date_parse_failed",
-                value=str(value),
+                value_type=type(value).__name__,
             )
             return None
 
@@ -166,7 +166,7 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                     provider=self.provider_name,
                     action="workout_validation_failed",
                     user_id=str(user_id),
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
                 skipped += 1
                 continue
@@ -182,7 +182,6 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                     provider=self.provider_name,
                     action="workout_category_unknown",
                     user_id=str(user_id),
-                    category_id=workout.category,
                 )
                 warned_unknown_categories.add(workout.category)
             try:
@@ -194,7 +193,7 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                     action="workout_normalization_failed",
                     user_id=str(user_id),
                     workout_id=workout.id,
-                    error=str(e),
+                    error_type=type(e).__name__,
                 )
                 skipped += 1
                 continue

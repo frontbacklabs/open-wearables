@@ -75,14 +75,14 @@ class OuraWorkouts(BaseWorkoutsTemplate):
                 logger.error(
                     "Error fetching Oura workout data",
                     action="oura_workout_fetch_error",
-                    error=str(e),
+                    error_type=type(e).__name__,
                     user_id=str(user_id),
                 )
                 if all_workouts:
                     logger.warning(
                         "Returning partial workout data due to error",
                         action="oura_workout_partial_data",
-                        error=str(e),
+                        error_type=type(e).__name__,
                         user_id=str(user_id),
                     )
                     break

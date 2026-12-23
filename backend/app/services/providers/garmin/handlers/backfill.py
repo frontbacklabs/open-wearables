@@ -209,7 +209,7 @@ class GarminBackfillService:
                         trace_id=trace_id,
                         data_type=data_type,
                         status_code=status_code,
-                        error=error,
+                        error_type=type(e).__name__,
                         user_id=str(user_id),
                     )
                     results["failed"][data_type] = error
@@ -221,7 +221,7 @@ class GarminBackfillService:
                     provider="garmin",
                     trace_id=trace_id,
                     data_type=data_type,
-                    error=str(e),
+                    error_type=type(e).__name__,
                     user_id=str(user_id),
                 )
                 results["failed"][data_type] = str(e)

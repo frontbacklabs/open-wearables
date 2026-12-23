@@ -77,7 +77,6 @@ def mark_type_failed(user_id: str, data_type: str, error: str) -> None:
         trace_id=get_trace_id(user_id_str),
         type_trace_id=get_trace_id(user_id_str, data_type),
         data_type=data_type,
-        error=error,
         user_id=user_id_str,
     )
 

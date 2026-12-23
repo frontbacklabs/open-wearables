@@ -72,7 +72,7 @@ class SensorBioOAuth(BaseOAuthTemplate):
                 provider="sensorbio",
                 task="get_provider_user_info",
                 user_id=user_id,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return {"user_id": None, "username": None}
         except Exception as e:
@@ -81,6 +81,6 @@ class SensorBioOAuth(BaseOAuthTemplate):
                 provider="sensorbio",
                 task="get_provider_user_info",
                 user_id=user_id,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             return {"user_id": None, "username": None}

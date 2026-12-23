@@ -124,7 +124,7 @@ def _send_checked(
     try:
         _send_email(to_email, subject=subject, html=html, text=text, attachments=attachments)
     except Exception as e:
-        logger.error("Failed to send email", provider="email", task=task, error=str(e))
+        logger.error("Failed to send email", provider="email", task=task, error_type=type(e).__name__)
         return False
     return True
 
