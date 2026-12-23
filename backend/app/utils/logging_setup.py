@@ -28,10 +28,6 @@ from types import CodeType, TracebackType
 from typing import Any, TextIO
 from uuid import UUID
 
-import httpx
-from botocore.exceptions import ConnectionClosedError, ReadTimeoutError
-from botocore.exceptions import ConnectionError as BotoConnectionError
-from celery.app.trace import LOG_FAILURE, LOG_IGNORED, LOG_RECEIVED, LOG_REJECTED, LOG_RETRY, LOG_SUCCESS
 from celery.utils.log import LoggingProxy
 from fastapi.exceptions import RequestValidationError
 from psycopg import Error as PsycopgError
@@ -43,7 +39,6 @@ from sqlalchemy.exc import StatementError
 
 from app.config import settings
 from app.integrations import otel
-from app.integrations.license_server import LicenseServerError, LicenseServerUnavailableError
 from app.utils.config_utils import LogFormat
 from app.utils.exceptions import AppError, ProviderError, UpstreamError
 from app.utils.webhook_callback import redact_callback_url
@@ -240,6 +235,14 @@ _UNSAFE_MESSAGES = (
 
 
 def _error_detail(error: BaseException) -> str:
+    # Alembic imports the logger on every invocation. Load client libraries
+    # only when an exception actually needs their transport error types.
+    import httpx
+    from botocore.exceptions import ConnectionClosedError, ReadTimeoutError
+    from botocore.exceptions import ConnectionError as BotoConnectionError
+
+    from app.integrations.license_server import LicenseServerError, LicenseServerUnavailableError
+
     if isinstance(error, (ValidationError, RequestValidationError)):
         return "; ".join(validation_rules(error))
     if isinstance(error, httpx.HTTPStatusError):
@@ -404,6 +407,9 @@ def _capture_warnings(capture: bool) -> None:
 
 
 def _celery_message(record: logging.LogRecord) -> str | None:
+    # Importing task tracing initializes worker modules, even outside Celery.
+    from celery.app.trace import LOG_FAILURE, LOG_IGNORED, LOG_RECEIVED, LOG_REJECTED, LOG_RETRY, LOG_SUCCESS
+
     # Consumer diagnostics use positional arguments including the *entire*
     # broker message. Only unregistered tasks supply a separate headers map.
     args = record.args
