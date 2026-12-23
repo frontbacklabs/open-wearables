@@ -22,6 +22,7 @@ from app.services.providers.whoop.coverage import WORKOUT_ENERGY_SERIES
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.conversion import kilojoules_to_kcal
 from app.utils.dates import to_rfc3339
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -87,7 +88,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                     provider="whoop",
                     task="get_workouts",
                     user_id=str(user_id),
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 # If we got some data, return what we have; otherwise re-raise
                 if all_workouts:
@@ -96,7 +97,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                         provider="whoop",
                         task="get_workouts",
                         user_id=str(user_id),
-                        error_type=type(e).__name__,
+                        error=describe_error(e),
                     )
                     break
                 raise
@@ -162,7 +163,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                 provider="whoop",
                 task="load_single_workout",
                 workout_id=workout_id,
-                error_type=type(e).__name__,
+                error=describe_error(e),
             )
             return 0
 
@@ -421,7 +422,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                     provider="whoop",
                     task="load_data",
                     user_id=str(user_id),
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 # If we got some data, continue processing; otherwise re-raise
                 if all_workouts:
@@ -430,7 +431,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                         provider="whoop",
                         task="load_data",
                         user_id=str(user_id),
-                        error_type=type(e).__name__,
+                        error=describe_error(e),
                     )
                     break
                 raise

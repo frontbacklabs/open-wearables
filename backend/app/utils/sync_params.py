@@ -1,6 +1,7 @@
 from datetime import datetime
 from typing import Any
 
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -22,7 +23,7 @@ def build_sync_params(start_date: str | None, end_date: str | None) -> dict[str,
                     task="build_sync_params",
                     param=label,
                     value_type=type(value).__name__,
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
 
     return {"start_date": start_date, "end_date": end_date}

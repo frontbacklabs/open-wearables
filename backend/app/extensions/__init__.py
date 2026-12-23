@@ -176,7 +176,10 @@ def get_extensions() -> tuple[LoadedExtension, ...]:
             )
         name = getattr(ext, "name", "") or ep.name
         if error:
-            logger.warning("Extension disabled", action="extension_disabled", extension=name)
+            # These two reasons append exception text for the admin API. The
+            # logger at the failure already reports the safe exception detail.
+            reason = error.partition(":")[0] if error.startswith(("migrations failed:", "cannot import ")) else error
+            logger.warning("Extension disabled", action="extension_disabled", extension=name, reason=reason)
         else:
             logger.info("Extension loaded", action="extension_loaded", extension=name, version=ext.version)
         extension = ext if isinstance(ext, OWExtension) else None
@@ -329,6 +332,7 @@ def collect_beat_schedule(reserved: Collection[str] = ()) -> dict[str, dict[str,
                     action="extension_beat_entry_skipped",
                     extension=ext.name,
                     key=key,
+                    reason=error,
                 )
             else:
                 schedule[key] = entry

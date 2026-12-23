@@ -130,7 +130,7 @@ def test_pydantic_input_value_is_filtered(captured: list[dict[str, Any]]) -> Non
     sentry_sdk.flush()
 
     value = captured[0]["exception"]["values"][0]["value"]
-    assert value == "ValidationError"
+    assert value == "ValidationError: heart_rate: int_parsing"
     assert FAKE_EMAIL not in _dump(captured[0])
 
 

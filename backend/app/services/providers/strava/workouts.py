@@ -30,6 +30,7 @@ from app.services.providers.strava.coverage import STREAM_KEY_SERIES_TYPE, STREA
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.timeseries_service import timeseries_service
 from app.utils.dates import offset_to_iso
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -104,7 +105,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                     action="strava_fetch_page_error",
                     page=page,
                     user_id=str(user_id),
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 if all_activities:
                     logger.warning(
@@ -113,7 +114,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                         action="strava_partial_data",
                         activities_count=len(all_activities),
                         user_id=str(user_id),
-                        error_type=type(e).__name__,
+                        error=describe_error(e),
                     )
                     break
                 raise
@@ -499,7 +500,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                     provider="strava",
                     action="strava_parse_error",
                     user_id=str(user_id),
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
 
         count = 0

@@ -31,6 +31,7 @@ def _load_zone(
             "Invalid Withings timezone; falling back to UTC semantics",
             provider="withings",
             action=action,
+            timezone=timezone_name,
             **context,
         )
         return None

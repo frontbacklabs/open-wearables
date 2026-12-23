@@ -100,6 +100,7 @@ class AppService[
             "Fetched objects",
             model=self.name,
             count=len(fetched),
+            filter_fields=sorted(filter_params.filters),
         )
 
         return fetched

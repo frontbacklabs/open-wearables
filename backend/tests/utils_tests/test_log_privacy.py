@@ -20,10 +20,12 @@ from celery import Celery
 from celery.app.trace import LOG_RECEIVED, LOG_SUCCESS
 from celery.utils.log import LoggingProxy
 from celery.worker.consumer.consumer import Consumer
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from psycopg import OperationalError
+from pydantic import BaseModel, TypeAdapter, ValidationError, field_validator
 from pytest_mock import MockerFixture
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -32,18 +34,29 @@ from uvicorn.protocols.http.h11_impl import RequestResponseCycle
 from app.config import Settings, settings
 from app.database import engine
 from app.integrations.celery.core import setup_celery_logging
-from app.main import _record_cause
-from app.middlewares import add_access_log_middleware
+from app.main import _record_cause, http_exception_handler_with_body_log
+from app.middlewares import _log_path, add_access_log_middleware
+from app.repositories.series_aggregate_repository import day_value
+from app.schemas.enums.series_types import SeriesType
 from app.services.providers import api_client
+from app.services.providers.apple.apple_xml.xml_service import XMLService
+from app.services.providers.fitbit.workouts import FitbitWorkouts
 from app.services.providers.garmin.data_247 import Garmin247Data
 from app.services.providers.google_health.webhook_handler import GoogleWebhookHandler
+from app.services.providers.polar.data_247 import Polar247Data
+from app.services.providers.sensorbio.data_247 import SensorBio247Data
+from app.services.providers.sync_247_result import Sync247Run
+from app.services.providers.withings.webhook_service import WithingsWebhookService
+from app.services.providers.withings.workouts import WithingsWorkouts
+from app.services.sdk.import_service import ImportService
 from app.utils.config_utils import AccessLogLevel, EnvironmentType, LogFormat
-from app.utils.exceptions import InvalidInputError, ProviderError
+from app.utils.exceptions import InvalidInputError, ProviderError, UpstreamError
 from app.utils.logging_setup import (
     JsonFormatter,
     SafeFormatter,
     TextFormatter,
     configure_logging,
+    describe_error,
     render_exception,
     safe_fields,
     scrub_text,
@@ -168,27 +181,142 @@ def test_warning_logger(start_logs: Callable[[], pytest.CaptureFixture[str]]) ->
     assert "%s" not in line
 
 
-def test_library_arguments(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+def test_library_messages(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
     logs = start_logs()
     for name in ("botocore", "redis", "invented.library", "uvicorn.error", "celery.worker", "asyncio"):
         library = logging.getLogger(name)
-        library.warning("bad %s", MARKER)
-        library.error("bad %(field)s", {"field": MARKER})
+        library.warning("retrying connection in %s seconds", 12)
+        library.error("connection timed out")
         line = checked(logs)
-        assert name in line
-        assert "bad %s" in line
-        assert "bad %(field)s" in line
+        assert "retrying connection in 12 seconds" in line
+        assert "connection timed out" in line
 
 
-def test_library_preformatted(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+def test_transport(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
     logs = start_logs()
-    preformatted = f"failed {MARKER}"
-    for level in (logging.WARNING, logging.ERROR, logging.CRITICAL):
-        logging.getLogger("invented.library").log(level, preformatted)
+    for error in (
+        RedisTimeoutError("redis read timed out"),
+        OperationalError("connection refused"),
+        httpx.ReadTimeout("response timed out"),
+        OSError("network unavailable"),
+    ):
+        logger.warning("retry", error=describe_error(error), exc_info=error)
         line = checked(logs)
-        assert "invented.library" in line
-        assert logging.getLevelName(level) in line.upper()
-        assert "test_library_preformatted" in line
+        assert type(error).__name__ in line
+        assert str(error) in line
+    assert describe_error(OperationalError(f"DETAIL: {MARKER}")) == "OperationalError"
+
+
+def test_url_credentials(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    url = f"https://fake:{MARKER}@example.invalid/retry?client_secret={MARKER}&name=synthetic"
+    error = httpx.ConnectError(f"timeout contacting {url}")
+    text = describe_error(error)
+    assert text == "ConnectError: timeout contacting https://example.invalid/retry"
+    logger.error("retrying", exc_info=error)
+    logging.getLogger("httpx").warning("retry %s", url)
+    line = checked(logs)
+    assert "example.invalid/retry" in line
+    assert "client_secret" not in line
+    assert "name=synthetic" not in line
+
+
+def test_app_message(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    error = InvalidInputError("Missing required period")
+    logger.warning("rejected", error=describe_error(error), exc_info=error)
+    assert "InvalidInputError: Missing required period" in checked(logs)
+    with pytest.raises(NotImplementedError) as caught:
+        FitbitWorkouts._extract_dates(MagicMock(), None, None)
+    assert "Use _parse_fitbit_dates" in describe_error(caught.value)
+    logger.warning("unsupported", exc_info=caught.value)
+    assert "Use _parse_fitbit_dates" in checked(logs)
+
+
+def test_rejected_values(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    with pytest.raises(ValueError, match=MARKER) as number:
+        day_value(MagicMock(avg=MARKER), SeriesType.heart_rate)
+    with pytest.raises(ValueError, match=MARKER) as date:
+        FitbitWorkouts._parse_fitbit_dates(MagicMock(), MARKER, 100)
+    for error in (number.value, date.value):
+        assert MARKER in str(error)
+        assert describe_error(error) == "ValueError"
+        logger.warning("conversion", error=describe_error(error), exc_info=error)
+        assert "ValueError" in checked(logs)
+
+
+def test_unsafe_messages(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    with pytest.raises(ValueError, match=MARKER) as date:
+        XMLService("fake")._parse_date_fields({"startDate": MARKER})
+    with pytest.raises(ValueError, match="missing timezone") as offset:
+        FitbitWorkouts._parse_fitbit_dates(MagicMock(), "2001-03-04T03:33:22", 100)
+    assert "2001-03-04" not in describe_error(offset.value)
+    for error in (
+        date.value,
+        InvalidInputError(f"Invalid payload: {MARKER}"),
+        ProviderError("polar", MARKER, upstream_status=502),
+        UpstreamError(MARKER),
+    ):
+        assert MARKER not in describe_error(error)
+        logger.warning("rejected", error=describe_error(error), exc_info=error)
+        assert type(error).__name__ in checked(logs)
+
+
+def test_validation_fields(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    class Reading(BaseModel):
+        sample: str
+        period: int
+
+        @field_validator("sample")
+        @classmethod
+        def reject(cls, value: str) -> str:
+            raise ValueError(f"rejected {value}")
+
+    logs = start_logs()
+    Polar247Data._parse(MagicMock(), {"sample": MARKER, "period": MARKER}, Reading, "fake", "daily")
+    SensorBio247Data._parse(MagicMock(), {"sample": MARKER, "period": MARKER}, Reading, "nightly", "fake")
+    line = checked(logs)
+    assert "nightly" in line
+    assert "sample: value_error" in line
+    assert "period: int_parsing" in line
+    assert "daily" in line
+
+
+def test_validation_sites(start_logs: Callable[[], pytest.CaptureFixture[str]], mocker: MockerFixture) -> None:
+    logs = start_logs()
+    mocker.patch(
+        "app.services.providers.withings.webhook_service.withings_request",
+        return_value={"profiles": [{"appli": MARKER, "callbackurl": MARKER}]},
+    )
+    WithingsWebhookService(MagicMock(), MagicMock())._list_subscriptions(MagicMock(), "fake")
+    assert "appli: int_parsing" in checked(logs)
+
+    class Sample(BaseModel):
+        interval: int
+
+    with pytest.raises(ValidationError) as caught:
+        Sample.model_validate({"interval": MARKER})
+    service = MagicMock(spec=ImportService)
+    service._parse_json_content.return_value = {"provider": "apple"}
+    service.load_data.side_effect = caught.value
+    result = ImportService.import_data_from_request(service, MagicMock(), "{}", "application/json", "fake")
+    assert result.status_code == 400
+    line = checked(logs)
+    for label in ("first_error_loc", "interval", "first_error_type", "int_parsing"):
+        assert label in line
+
+
+def test_sync_summary(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    run = Sync247Run("fake", MagicMock(), "user")
+    run.result.record("sleep", 2, truncated=True)
+    run.result.fail("steps", ProviderError("fake", MARKER, upstream_status=503))
+    run.log_summary()
+    line = checked(logs)
+    for label in ("synced", "sleep", "truncated", "failures", "steps", "http_503"):
+        assert label in line
 
 
 def test_lifecycle(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
@@ -211,10 +339,10 @@ def test_driver_diagnostics(start_logs: Callable[[], pytest.CaptureFixture[str]]
 
     logs = start_logs()
     driver = logging.getLogger("psycopg.pool")
-    driver.warning("pool unavailable %s", MARKER)
+    driver.warning("pool unavailable %s", "retrying")
     line = checked(logs)
     assert "psycopg.pool" in line
-    assert "pool unavailable %s" in line
+    assert "pool unavailable retrying" in line
     path = "/fake/sqlalchemy/dialects/postgresql/psycopg.py"
     fail.__code__ = fail.__code__.replace(co_filename=path)
     try:
@@ -291,6 +419,39 @@ def test_access(start_logs: Callable[[], pytest.CaptureFixture[str]], monkeypatc
     assert "in fail" in line
 
 
+def test_access_detail(start_logs: Callable[[], pytest.CaptureFixture[str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    logs = start_logs()
+    app = FastAPI()
+    monkeypatch.setattr(settings, "access_log_level", AccessLogLevel.ALL)
+    monkeypatch.setattr(settings, "log_error_response_body", True)
+    app.add_exception_handler(HTTPException, http_exception_handler_with_body_log)
+    add_access_log_middleware(app)
+
+    @app.get("/missing")
+    def missing() -> None:
+        raise HTTPException(status_code=404, detail="Unknown resource")
+
+    query = f"period=daily&client_secret={MARKER}"
+    request = Request({"type": "http", "path": "/missing", "headers": [], "query_string": query.encode()})
+    assert _log_path(request) == "/missing?period=daily&client_secret=REDACTED"
+    response = TestClient(app).get(f"/missing?{query}")
+    assert response.status_code == 404
+    line = checked(logs)
+    assert "period=daily" in line
+    assert "response_body" in line
+    assert "Unknown resource" in line
+
+
+def test_xml_reasons(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    service = XMLService("fake")
+    service.stats.sleep.skip("unknown_sleep_stage:" + MARKER)
+    service.stats.sleep.skip("unknown_sleep_stage:second")
+    service._log_parse_summary()
+    assert "unknown_sleep_stage: 2" in checked(logs)
+    assert MARKER in service.stats.get_skip_summary()["sleep"]
+
+
 def test_engines() -> None:
     assert engine.hide_parameters is True
     migration = Path("migrations/env.py")
@@ -334,7 +495,7 @@ def test_provider(start_logs: Callable[[], pytest.CaptureFixture[str]], mocker: 
     mocker.patch.object(api_client, "get_valid_token", return_value="fake")
     mocker.patch.object(api_client, "_note_auth_success")
     call = mocker.patch.object(httpx.Client, "request")
-    for status, body in [(502, MARKER), (200, json.dumps({"error": MARKER})), (200, MARKER)]:
+    for status, body in [(502, MARKER), (200, json.dumps({"error": MARKER, "code": "BAD_WINDOW"})), (200, MARKER)]:
         call.return_value = httpx.Response(status, text=body, request=httpx.Request("GET", "https://example.invalid"))
         with pytest.raises(ProviderError) as caught:
             api_client.make_authenticated_request(
@@ -345,6 +506,8 @@ def test_provider(start_logs: Callable[[], pytest.CaptureFixture[str]], mocker: 
         assert "garmin" in line
         assert str(status) in line
         assert "status_code" in line
+        if "BAD_WINDOW" in body:
+            assert "BAD_WINDOW" in line
 
 
 def test_tasks(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
@@ -400,7 +563,9 @@ def test_raw_fields(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> Non
     with pytest.raises(InvalidInputError):
         GoogleWebhookHandler.parse_payload(MagicMock(), MARKER.encode())
     assert "body_len" in checked(logs)
-    logger.info("safe", invented={"reading": MARKER}, issue=ValueError(MARKER))
+    WithingsWorkouts._to_ymd(MARKER)
+    assert "Unparseable Withings" in checked(logs)
+    logger.info("safe", invented={"reading": [MARKER]}, issue=ValueError(MARKER))
     assert "ValueError" in checked(logs)
 
 
@@ -409,9 +574,17 @@ def test_fields() -> None:
         safe_fields(
             dict.fromkeys(
                 [
-                    "error",
                     "error_msg",
-                    "error_cause_msg",
+                    "prompt",
+                    "activity_type",
+                    "activity_name",
+                    "workout_type",
+                    "sport_name",
+                    "callback_url",
+                    "object_key",
+                    "file_key",
+                    "cert_url",
+                    "filename",
                     "response_body",
                     "body",
                     "interval_data",
@@ -422,21 +595,20 @@ def test_fields() -> None:
                     "detail",
                     "data_247",
                     "first_error_msg",
-                    "errors",
-                    "results",
-                    "params",
-                    "reasons",
-                    "context",
                 ],
                 MARKER,
             )
         )
         == {}
     )
-    for value in ([MARKER], {"a": MARKER}, MARKER.encode(), object()):
+    for value in ([[MARKER]], {"a": [MARKER]}, MARKER.encode(), object()):
         assert safe_fields({"new": value}) == {}
     assert safe_fields({"issue": ValueError(MARKER)}) == {"issue": "ValueError"}
     identifier = uuid4()
+    assert safe_fields({"custom": ["safe", 3, True, identifier], "tags": {"kind": "rt-" + MARKER}}) == {
+        "custom": ["safe", 3, True, identifier],
+        "tags": {"kind": "[Filtered]"},
+    }
     assert safe_fields(
         {"id": identifier, "when": datetime(2025, 1, 1), "size": Decimal("4.5"), "mode": LogFormat.JSON}
     ) == {
@@ -448,8 +620,7 @@ def test_fields() -> None:
     assert safe_fields(
         {"active_tasks": [{"id": "fake", "args": MARKER}], "by_type": {"sleep": 1, "extra": MARKER}}
     ) == {
-        "active_tasks": [{"id": "fake"}],
-        "by_type": {"sleep": 1},
+        "by_type": {"sleep": 1, "extra": MARKER},
     }
 
 
@@ -492,7 +663,9 @@ def test_cause() -> None:
     request = Request({"type": "http"})
     _record_cause(request, ValueError(MARKER))
     assert request.state.error_cause_type == "ValueError"
-    assert not hasattr(request.state, "error_cause_msg")
+    assert request.state.error_cause_msg == "ValueError"
+    _record_cause(request, InvalidInputError("Missing scope"))
+    assert request.state.error_cause_msg == "InvalidInputError: Missing scope"
 
 
 def test_production() -> None:
@@ -522,9 +695,17 @@ def test_no_unsafe_log_calls() -> None:
                 if isinstance(node, ast.FormattedValue):
                     unsafe |= isinstance(node.value, ast.Name) and node.value.id in exceptions
                 if isinstance(node, ast.keyword) and node.arg in {
-                    "error",
                     "error_msg",
-                    "error_cause_msg",
+                    "prompt",
+                    "activity_type",
+                    "activity_name",
+                    "workout_type",
+                    "sport_name",
+                    "callback_url",
+                    "object_key",
+                    "file_key",
+                    "cert_url",
+                    "filename",
                     "response_body",
                     "body_preview",
                     "interval_data",
@@ -534,11 +715,6 @@ def test_no_unsafe_log_calls() -> None:
                     "data_247",
                     "detail",
                     "first_error_msg",
-                    "errors",
-                    "results",
-                    "params",
-                    "reasons",
-                    "context",
                 }:
                     unsafe = True
                 if unsafe:

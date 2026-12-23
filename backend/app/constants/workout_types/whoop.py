@@ -211,6 +211,7 @@ def get_unified_workout_type(whoop_sport_name: str | None, whoop_sport_id: int |
         logger.warning(
             "Unmapped Whoop sport, falling back to OTHER",
             provider="whoop",
+            sport_id=whoop_sport_id,
         )
 
     return WorkoutType.OTHER

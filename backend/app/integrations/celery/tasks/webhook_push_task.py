@@ -39,6 +39,7 @@ from app.utils.exceptions import (
     is_provider_state_error,
     is_unique_violation,
 )
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -104,7 +105,7 @@ def _emit_final_failure(
                 {"status": "error", "error": error_code_of(exc), "user_id": str(connection.user_id)},
             )
     except Exception as emit_exc:  # pragma: no cover - sync log must never break processing
-        logger.debug("Failed to emit final webhook failure", provider=provider_name, error_type=type(emit_exc).__name__)
+        logger.debug("Failed to emit final webhook failure", provider=provider_name, error=describe_error(emit_exc))
 
 
 def _emit_webhook_sync_status(provider_name: str, result: Any) -> None:
@@ -196,7 +197,7 @@ def _error_attributes(exc: Exception) -> dict[str, str]:
     if isinstance(exc, INTEGRITY_ERRORS):
         violation_type, constraint = describe_integrity_error(exc)
         return {"error_type": violation_type, "constraint": str(constraint)}
-    return {"error_type": type(exc).__name__}
+    return {"error_type": type(exc).__name__, "error": describe_error(exc)}
 
 
 @shared_task(
@@ -238,7 +239,7 @@ def process_webhook_push(
             provider=provider_name,
             trace_id=request_trace_id,
             provider_user_id=provider_user_id,
-            error_type=type(exc).__name__,
+            error=describe_error(exc),
         )
         raise
     except ReauthRequiredError as exc:
@@ -249,7 +250,7 @@ def process_webhook_push(
             provider=provider_name,
             trace_id=request_trace_id,
             provider_user_id=provider_user_id,
-            error_type=type(exc).__name__,
+            error=describe_error(exc),
         )
         result = {"status": "error", "error": REAUTH_REQUIRED, "user_id": str(exc.user_id)}
         _emit_webhook_sync_status(provider_name, result)
@@ -268,6 +269,7 @@ def process_webhook_push(
                 trace_id=request_trace_id,
                 provider_user_id=provider_user_id,
                 upstream_status=exc.upstream_status,
+                error=describe_error(exc),
             )
             return {
                 "status": "skipped",
@@ -295,7 +297,7 @@ def process_webhook_push(
                 trace_id=request_trace_id,
                 provider_user_id=provider_user_id,
                 upstream_status=exc.upstream_status,
-                error_type=type(exc).__name__,
+                error=describe_error(exc),
                 attempt=self.request.retries,
                 max_retries=self.max_retries,
             )

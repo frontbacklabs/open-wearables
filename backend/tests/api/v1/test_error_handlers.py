@@ -188,7 +188,7 @@ class TestInvalidInput:
         assert response.json()["detail"].startswith("body.email: value is not a valid email address")
         line = _access_log(log, 422)
         assert line["error_cause_type"] == "RequestValidationError"
-        assert "error_cause_msg" not in line
+        assert "body.email" in line["error_cause_msg"]
         assert "jane.doe" not in str(line)
 
     def test_request_validation_error_lists_every_failure_without_the_values(
@@ -265,7 +265,7 @@ class TestIntegrityErrors:
         assert response.json() == _problem(409, "User already exists.", "CONFLICT")
         line = _access_log(log, 409)
         assert line["error_cause_type"] == "UniqueViolation"
-        assert "error_cause_msg" not in line
+        assert "constraint" in line["error_cause_msg"]
         assert "taken" not in str(line)
 
     def test_a_unique_violation_reaching_the_handler_alerts(

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy.inspection import inspect
 
 from app.database import BaseDbModel
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -52,7 +53,8 @@ def as_model[ModelT: BaseModel](model: type[ModelT], value: Any) -> ModelT | Non
             "Discarding malformed payload",
             action="discard_malformed_payload",
             model=model.__name__,
-            error_count=exc.error_count(),
+            invalid_fields=[".".join(map(str, issue["loc"])) for issue in exc.errors()],
+            error=describe_error(exc),
         )
         return None
 

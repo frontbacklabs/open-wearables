@@ -20,6 +20,7 @@ from app.services.providers.garmin.backfill_config import (
 )
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.utils.exceptions import ProviderConnectionError, ProviderError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -209,7 +210,7 @@ class GarminBackfillService:
                         trace_id=trace_id,
                         data_type=data_type,
                         status_code=status_code,
-                        error_type=type(e).__name__,
+                        error=describe_error(e),
                         user_id=str(user_id),
                     )
                     results["failed"][data_type] = error
@@ -221,7 +222,7 @@ class GarminBackfillService:
                     provider="garmin",
                     trace_id=trace_id,
                     data_type=data_type,
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                     user_id=str(user_id),
                 )
                 results["failed"][data_type] = str(e)

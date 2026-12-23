@@ -30,6 +30,7 @@ from app.schemas.responses.incoming_webhooks import (
 )
 from app.services.providers.google_health.metrics import METRICS
 from app.services.providers.templates.base_webhook_service import BaseWebhookService
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -93,7 +94,7 @@ def _error_result(subscription_id: str, action: str, error: httpx.HTTPError) -> 
         provider="google_health",
         action=f"google_webhook_subscription_{action}_error",
         subscription_id=subscription_id,
-        error_type=type(error).__name__,
+        error=describe_error(error),
         status_code=error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None,
     )
     return WebhookOperationResult(
@@ -150,7 +151,7 @@ class GoogleWebhookService(BaseWebhookService):
                     "Failed to register Google Health API subscriber",
                     provider="google_health",
                     action="google_webhook_subscription_register_error",
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                     status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
                 )
                 return [{"status": "error", "error": str(e), "response_body": response_body}]
@@ -174,7 +175,7 @@ class GoogleWebhookService(BaseWebhookService):
                 "Failed to list Google Health API subscribers",
                 provider="google_health",
                 action="google_webhook_subscription_list_error",
-                error_type=type(e).__name__,
+                error=describe_error(e),
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             raise
@@ -188,7 +189,7 @@ class GoogleWebhookService(BaseWebhookService):
                     "Failed to parse Google Health API subscriber",
                     provider="google_health",
                     action="google_webhook_subscription_parse_error",
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
         return result
 
@@ -206,7 +207,7 @@ class GoogleWebhookService(BaseWebhookService):
                 provider="google_health",
                 action="google_webhook_subscription_get_error",
                 subscription_id=subscription_id,
-                error_type=type(e).__name__,
+                error=describe_error(e),
             )
             return None
 

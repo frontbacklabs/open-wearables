@@ -18,6 +18,7 @@ from app.schemas.auth import LiveSyncMode
 from app.schemas.enums import ProviderName
 from app.schemas.responses.incoming_webhooks import WebhookSubscriptionStatus
 from app.services.providers.factory import ProviderFactory
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import provider_webhook_url
 
@@ -55,7 +56,7 @@ def reconcile_provider_webhooks(self: Task, provider: str, mode: str) -> dict:
                 provider=provider,
                 action="deregister_provider_webhooks_complete",
                 deleted=deleted,
-                error_count=errors,
+                errors=errors,
             )
             # Raised, not retried inline: self.retry() raises Retry, which the handler catches.
             if errors:
@@ -72,7 +73,7 @@ def reconcile_provider_webhooks(self: Task, provider: str, mode: str) -> dict:
             action="register_provider_webhooks_complete",
             created=created,
             skipped=skipped,
-            error_count=errors,
+            errors=errors,
         )
         if skipped and strategy.capabilities.webhook_inbound_secret:
             with SessionLocal() as db:
@@ -93,14 +94,14 @@ def reconcile_provider_webhooks(self: Task, provider: str, mode: str) -> dict:
             "Provider does not support webhook subscription management",
             provider=provider,
             action="reconcile_provider_webhooks_unsupported",
-            error_type=type(exc).__name__,
+            error=describe_error(exc),
         )
         return {"provider": provider, "created": 0, "skipped": 0, "errors": 1}
     except Exception as exc:
         logger.error(
             "Webhook reconciliation task failed, scheduling retry",
             provider=provider,
-            error_type=type(exc).__name__,
+            error=describe_error(exc),
             attempt=self.request.retries,
             max_retries=self.max_retries,
         )

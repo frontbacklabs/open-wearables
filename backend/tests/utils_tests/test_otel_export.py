@@ -78,9 +78,9 @@ class TestStructuredExport:
         attributes = _attributes(item)
         assert attributes["app.provider"] == "garmin"
         assert attributes["app.user_id"] == "00000000-0000-0000-0000-000000000001"
-        assert attributes["app.filename"] == "activity.fit"
+        assert "app.filename" not in attributes
         assert attributes["app.retries"] == 2
-        assert "app.tags" not in attributes
+        assert list(attributes["app.tags"]) == ["a", "b"]
         assert attributes["app.huge"] == str(2**70)
         assert "app.empty" not in attributes
         assert "structured" not in attributes
@@ -146,6 +146,22 @@ class TestStructuredExport:
 
         attributes = _attributes(_exported(exporter)[0])
         assert {"account", "login", "opaque"}.isdisjoint(attributes)
+
+    def test_safe_details_reach_export(self, exporter: Any) -> None:
+        from app.utils.exceptions import ConfigurationError
+
+        app_logger.error(
+            "sync failed",
+            exc_info=ConfigurationError("Missing period"),
+            synced=["steps"],
+            failures={"sleep": "http_502"},
+            body="synthetic-private",
+        )
+        attributes = _attributes(_exported(exporter)[0])
+        assert "ConfigurationError: Missing period" in attributes["exception.stacktrace"]
+        assert attributes["app.failures"] == {"sleep": "http_502"}
+        assert list(attributes["app.synced"]) == ["steps"]
+        assert "synthetic-private" not in str(attributes)
 
     def test_exceptions_are_exported_as_exception_attributes(self, exporter: Any) -> None:
         try:
@@ -366,7 +382,7 @@ class TestPrivacyEdgeCases:
     def test_exceptions_in_extras_export_their_type_only(self, exporter: Any) -> None:
         logger.info("error object", extra={"error": ValueError("token=abc")})
 
-        assert "error" not in _attributes(_exported(exporter)[0])
+        assert _attributes(_exported(exporter)[0])["error"] == "ValueError"
 
     def test_model_serializers_cannot_hide_sensitive_fields(self, exporter: Any) -> None:
         class Wrapped(BaseModel):

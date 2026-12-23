@@ -53,6 +53,7 @@ from app.services.providers.sync_247_result import error_code_of
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.exceptions import REAUTH_REQUIRED, InvalidInputError, ReauthRequiredError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -213,7 +214,8 @@ class GoogleWebhookHandler(BaseWebhookHandler):
                 "Invalid Google webhook notification",
                 provider="google_health",
                 trace_id=trace_id,
-                error_type=type(exc).__name__,
+                item_keys=sorted(item.keys()) if isinstance(item, dict) else None,
+                error=describe_error(exc),
             )
             return {"status": "error", "error": f"Invalid payload: {exc}"}
 

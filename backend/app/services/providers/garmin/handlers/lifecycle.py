@@ -14,6 +14,7 @@ from app.schemas.auth import ConnectionStatus
 from app.services.outgoing_webhooks.events import on_connection_revoked
 from app.services.providers.api_client import get_valid_token, invalidate_cached_token
 from app.services.providers.garmin.oauth import GarminOAuth
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -50,7 +51,7 @@ def _current_grant_is_active(
             trace_id=trace_id,
             garmin_user_id=garmin_user_id,
             user_id=str(connection.user_id),
-            error_type=type(e).__name__,
+            error=describe_error(e),
         )
         return False
 

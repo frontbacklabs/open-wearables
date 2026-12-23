@@ -129,7 +129,7 @@ class TestLegacyOutputUnchanged:
                 "msg %s literal",
                 {"filename": "f.fit", "created": "c", "name": "n", "args": "a", "module": "m"},
                 '{"timestamp": "2026-01-02T03:04:05.123456+00:00", "level": "info", "message": "msg %s literal", '
-                '"provider": null, "filename": "f.fit", "created": "c", "name": "n", "module": "m"}',
+                '"provider": null, "created": "c", "name": "n", "module": "m"}',
             ),
             (
                 "info",
@@ -225,7 +225,7 @@ class TestLegacyOutputUnchanged:
             if "library.check" in line or "structured line" in line or "plain app" in line
         ]
         assert len(lines) == 3, result.stdout
-        assert re.fullmatch(r"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} - library\.check\] \(INFO\) stdlib %s", lines[0])
+        assert re.fullmatch(r"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} - library\.check\] \(INFO\) stdlib line", lines[0])
         assert re.fullmatch(
             r'\{"timestamp": "[^"]+", "level": "info", "message": "structured line", "provider": null\}', lines[1]
         )
@@ -304,7 +304,7 @@ class TestExceptions:
         logger.error("Sync failed", error="boom")
 
         entry = json.loads(capsys.readouterr().out)
-        assert "error" not in entry
+        assert entry["error"] == "boom"
         assert "traceback" not in entry
 
     def test_client_errors_are_warnings(self, capsys: pytest.CaptureFixture[str]) -> None:
@@ -438,9 +438,8 @@ class TestLogLevel:
             logging.getLogger("library.test_logging").error("library error")
 
         out = capsys.readouterr().out
-        assert "httpx" not in out
-        assert "library.test_logging" in out
-        assert "test_applies_to_loggers_with_their_own_level" in out
+        assert "httpx warning" not in out
+        assert "library error" in out
 
 
 class TestSettings:
@@ -494,7 +493,7 @@ class TestTextFormat:
         line = capsys.readouterr().out.rstrip("\n")
         assert re.fullmatch(
             r"\d\d:\d\d:\d\d\.\d{3} WARNING  app\.test_logging  Sync failed  "
-            r"provider=garmin user_id=u1",
+            r'provider=garmin user_id=u1 error="timed out after 30s" details=\{"retry":2\}',
             line,
         ), line
 

@@ -57,7 +57,7 @@ class Settings(BaseSettings):
 
     # None → derived in derive_access_log_level (prod: errors only, else: all)
     access_log_level: AccessLogLevel | None = None
-    # Legacy settings accepted for compatibility. Response bodies are always omitted.
+    # Include the rate-limited, scrubbed 4xx detail in the access log.
     log_error_response_body: bool = False
     log_error_response_body_max_bytes: int = 8192  # truncate a logged body
     log_error_response_body_max_per_minute: int = 60  # cap logged bodies/min
@@ -117,7 +117,7 @@ class Settings(BaseSettings):
     SENTRY_SAMPLES_RATE: float = 0.5
     SENTRY_ENV: str | None = None
     SENTRY_SERVER_NAME: str | None = None
-    # Affects PII masking only. Exception values, payloads and locals are always omitted.
+    # Affects PII masking only. Payloads and locals are always omitted.
     SENTRY_SEND_SENSITIVE_DATA: bool = False
     GIT_SHA: str | None = None
 

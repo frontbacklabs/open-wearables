@@ -17,6 +17,7 @@ import atexit
 import contextlib
 import copy
 import importlib.util
+import json
 import logging
 import os
 import re
@@ -121,6 +122,13 @@ def _export_value(value: Any, configured: frozenset[str]) -> Any:
         return value
     if isinstance(value, int):
         return value if _INT64_MIN <= value <= _INT64_MAX else str(value)
+    if isinstance(value, dict):
+        return {key: _export_attribute(key, item, configured) for key, item in value.items()}
+    if isinstance(value, list):
+        items = [_export_value(item, configured) for item in value]
+        if len({type(item) for item in items}) <= 1:
+            return items
+        return json.dumps(items)
     if isinstance(value, Enum):
         return _export_value(value.value, configured)
     if isinstance(value, (UUID, Decimal, datetime, date, time, timedelta, PurePath)):

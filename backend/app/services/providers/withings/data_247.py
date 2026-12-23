@@ -58,6 +58,7 @@ from app.services.providers.withings.handlers.timezone import local_day_start, z
 from app.services.providers.withings.sync_issue import record_pull_result  # fork: withings-plus-required
 from app.services.timeseries_service import timeseries_service
 from app.utils.context import denied_access_var, successful_workouts_var  # fork: withings-plus-required
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger, is_expected_error
 
 logger = get_logger(__name__)
@@ -156,7 +157,7 @@ class Withings247Data(Base247DataTemplate):
                     provider=self.provider_name,
                     action="measure_group_validation_failed",
                     user_id=str(user_id),
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 continue
             samples.extend(self._normalize_measure_group(parsed, user_id, user_connection_id, default_timezone))
@@ -242,7 +243,7 @@ class Withings247Data(Base247DataTemplate):
                     provider=self.provider_name,
                     action="activity_row_validation_failed",
                     user_id=str(user_id),
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 continue
             if activity.brand == _EXTERNAL_BRAND:
@@ -250,6 +251,7 @@ class Withings247Data(Base247DataTemplate):
                     "Skipping externally sourced Withings activity",
                     provider=self.provider_name,
                     user_id=str(user_id),
+                    date=activity.date.isoformat(),
                 )
                 continue
             activities.append(activity)
@@ -373,6 +375,7 @@ class Withings247Data(Base247DataTemplate):
                     provider=self.provider_name,
                     action="intraday_epoch_invalid",
                     user_id=str(user_id),
+                    epoch=str(epoch),
                 )
                 continue
             try:
@@ -383,7 +386,7 @@ class Withings247Data(Base247DataTemplate):
                     provider=self.provider_name,
                     action="intraday_slice_validation_failed",
                     user_id=str(user_id),
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 continue
             if activity_slice.model_id is not None and activity_slice.model_id >= _RELAYED_MODEL_ID_FLOOR:
@@ -462,7 +465,7 @@ class Withings247Data(Base247DataTemplate):
                     provider=self.provider_name,
                     action="withings_api_partial_data",
                     user_id=str(user_id),
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 break
         samples = self.normalize_intraday_activity(series, user_id, user_connection_id, timezones)
@@ -576,7 +579,7 @@ class Withings247Data(Base247DataTemplate):
                         "Withings sleep series failed with the HRV fields; retrying without them",
                         provider="withings",
                         user_id=str(user_id),
-                        error_type=type(e).__name__,
+                        error=describe_error(e),
                     )
                     data_fields = ""
                     continue

@@ -20,6 +20,7 @@ from app.services.event_record_service import event_record_service
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.dates import offset_to_iso
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -75,14 +76,14 @@ class OuraWorkouts(BaseWorkoutsTemplate):
                 logger.error(
                     "Error fetching Oura workout data",
                     action="oura_workout_fetch_error",
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                     user_id=str(user_id),
                 )
                 if all_workouts:
                     logger.warning(
                         "Returning partial workout data due to error",
                         action="oura_workout_partial_data",
-                        error_type=type(e).__name__,
+                        error=describe_error(e),
                         user_id=str(user_id),
                     )
                     break

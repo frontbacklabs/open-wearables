@@ -167,7 +167,6 @@ class MultipartUploadService:
             provider="apple_xml",
             action="multipart_upload_created",
             bucket=bucket,
-            key=key,
             upload_id=response["UploadId"],
         )
         return MultipartCreateResponse(
@@ -211,7 +210,6 @@ class MultipartUploadService:
             provider="apple_xml",
             action="multipart_upload_parts_signed",
             bucket=bucket,
-            key=key,
             upload_id=upload_id,
             part_count=len(part_numbers),
             expiration_seconds=expiration_seconds,
@@ -252,7 +250,6 @@ class MultipartUploadService:
             provider="apple_xml",
             action="multipart_upload_completed",
             bucket=bucket,
-            key=key,
             upload_id=upload_id,
         )
         return key
@@ -276,7 +273,6 @@ class MultipartUploadService:
             provider="apple_xml",
             action="multipart_upload_aborted",
             bucket=bucket,
-            key=key,
             upload_id=upload_id,
         )
 

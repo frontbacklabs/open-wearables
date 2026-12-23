@@ -221,6 +221,7 @@ class WithingsWebhookHandler(BaseWebhookHandler):
             provider="withings",
             appli=notification.appli,
             domain=domain,
+            user_ids=user_ids,
             items_processed=saved,
             trace_id=trace_id,
         )
@@ -275,6 +276,7 @@ class WithingsWebhookHandler(BaseWebhookHandler):
             provider="withings",
             action=notification.action,
             withings_user_id=notification.userid,
+            user_ids=user_ids,
             trace_id=trace_id,
         )
         return {

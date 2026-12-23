@@ -48,6 +48,7 @@ from app.schemas.providers.polar import PolarWebhookEvent, PolarWebhookEventType
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.exceptions import InvalidInputError, ReauthRequiredError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 if TYPE_CHECKING:
@@ -160,7 +161,7 @@ class PolarWebhookHandler(BaseWebhookHandler):
                 "Invalid Polar webhook payload",
                 provider="polar",
                 trace_id=trace_id,
-                error_type=type(exc).__name__,
+                error=describe_error(exc),
             )
             return {"status": "error", "error": f"Invalid payload: {exc}"}
 
@@ -203,6 +204,7 @@ class PolarWebhookHandler(BaseWebhookHandler):
             provider="polar",
             trace_id=trace_id,
             event=event.event,
+            path=path,
             user_id=str(user_id),
         )
 
@@ -232,6 +234,7 @@ class PolarWebhookHandler(BaseWebhookHandler):
                 trace_id=trace_id,
                 event=event.event,
                 polar_user_id=event.user_id,
+                path=path,
                 user_id=str(user_id),
             )
             return {"status": "error", "error": str(exc), "user_id": str(user_id)}

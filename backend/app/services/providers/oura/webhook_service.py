@@ -20,6 +20,7 @@ from app.schemas.responses.incoming_webhooks import (
     WebhookSubscriptionStatus,
 )
 from app.services.providers.templates.base_webhook_service import BaseWebhookService
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -116,7 +117,7 @@ class OuraWebhookService(BaseWebhookService):
                     "Failed to list existing Oura subscriptions",
                     provider="oura",
                     action="oura_webhook_subscription_list_error",
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 return [{"status": "error", "error": str(e)}]
 
@@ -151,7 +152,7 @@ class OuraWebhookService(BaseWebhookService):
                             data_type=data_type,
                             event_type=event_type,
                             subscription_id=sub_id,
-                            error_type=type(e).__name__,
+                            error=describe_error(e),
                             status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
                         )
                         results.append(
@@ -185,7 +186,7 @@ class OuraWebhookService(BaseWebhookService):
                         action="oura_webhook_subscription_register_error",
                         data_type=data_type,
                         event_type=event_type,
-                        error_type=type(e).__name__,
+                        error=describe_error(e),
                         status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
                     )
                     results.append(
@@ -225,7 +226,7 @@ class OuraWebhookService(BaseWebhookService):
                         "Failed to parse Oura webhook subscription",
                         provider="oura",
                         action="oura_webhook_subscription_parse_error",
-                        error_type=type(ve).__name__,
+                        error=describe_error(ve),
                     )
             return result
 
@@ -249,7 +250,7 @@ class OuraWebhookService(BaseWebhookService):
                         provider="oura",
                         action="oura_webhook_subscription_parse_error",
                         subscription_id=subscription_id,
-                        error_type=type(ve).__name__,
+                        error=describe_error(ve),
                     )
                     return None
         except httpx.HTTPError as e:
@@ -258,7 +259,7 @@ class OuraWebhookService(BaseWebhookService):
                 provider="oura",
                 action="oura_webhook_subscription_get_error",
                 subscription_id=subscription_id,
-                error_type=type(e).__name__,
+                error=describe_error(e),
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             return None
@@ -281,7 +282,7 @@ class OuraWebhookService(BaseWebhookService):
                 provider="oura",
                 action="oura_webhook_subscription_delete_error",
                 subscription_id=subscription_id,
-                error_type=type(e).__name__,
+                error=describe_error(e),
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             return WebhookOperationResult(
@@ -339,7 +340,7 @@ class OuraWebhookService(BaseWebhookService):
                 provider="oura",
                 action="oura_webhook_subscription_update_error",
                 subscription_id=subscription_id,
-                error_type=type(e).__name__,
+                error=describe_error(e),
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             return WebhookOperationResult(
@@ -397,7 +398,7 @@ class OuraWebhookService(BaseWebhookService):
                         provider="oura",
                         action="oura_webhook_subscription_renew_error",
                         subscription_id=sub_id,
-                        error_type=type(e).__name__,
+                        error=describe_error(e),
                         status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
                     )
                     results.append({"id": sub_id, "status": "error", "error": str(e)})

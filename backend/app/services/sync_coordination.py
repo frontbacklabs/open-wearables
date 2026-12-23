@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from app.config import settings
 from app.integrations.redis_client import get_redis_client
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -177,7 +178,7 @@ def bind_primary_lease(
                     action="lease_renew_error",
                     scope=scope,
                     user_id=str(user_id),
-                    error_type=type(exc).__name__,
+                    error=describe_error(exc),
                 )
                 continue
             if not held:

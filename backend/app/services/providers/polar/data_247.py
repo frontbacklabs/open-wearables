@@ -66,6 +66,7 @@ from app.services.timeseries_service import timeseries_service
 from app.utils.conversion import seconds_to_minutes, sum_optional
 from app.utils.dates import iso_to_timezone, offset_of, offset_to_iso
 from app.utils.exceptions import ProviderError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -158,7 +159,11 @@ class Polar247Data(Base247DataTemplate):
             return schema.model_validate(raw)
         except ValidationError as e:
             logger.warning(
-                "Polar validation error", provider="polar", user_id=str(user_id), error_type=type(e).__name__
+                "Polar validation error",
+                provider="polar",
+                context=context,
+                user_id=str(user_id),
+                error=describe_error(e),
             )
             return None
 
@@ -285,6 +290,7 @@ class Polar247Data(Base247DataTemplate):
                     "Sleep record missing date or start/end time",
                     provider="polar",
                     user_id=str(user_id),
+                    date=parsed.date,
                 )
                 continue
 

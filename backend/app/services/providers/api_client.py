@@ -28,6 +28,7 @@ from app.utils.exceptions import (
     provider_error_from_response,
     provider_label,
 )
+from app.utils.logging_setup import describe_error, provider_code
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -445,7 +446,7 @@ def make_authenticated_request(
                     "Invalid API response",
                     provider_name=provider_name,
                     status_code=response.status_code,
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 # e.g. an empty 204 body where the endpoint normally returns JSON
                 raise ProviderError(
@@ -465,6 +466,7 @@ def make_authenticated_request(
                 if has_error or has_error_code:
                     logger.error(
                         "API returned error in body",
+                        provider_code=provider_code(result.get("code")),
                         provider_name=provider_name,
                         status_code=response.status_code,
                     )
@@ -494,7 +496,7 @@ def make_authenticated_request(
                 "API error",
                 provider_name=provider_name,
                 user_id=str(user_id),
-                error_type=type(e).__name__,
+                error=describe_error(e),
                 status_code=e.response.status_code,
             )
             raise provider_error_from_response(provider_name, e.response.status_code, e.response.text) from e
@@ -503,7 +505,7 @@ def make_authenticated_request(
                 "API request failed",
                 provider_name=provider_name,
                 user_id=str(user_id),
-                error_type=type(e).__name__,
+                error=describe_error(e),
             )
             raise ProviderError(provider_name) from e
 

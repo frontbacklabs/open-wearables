@@ -49,6 +49,7 @@ from app.services.providers.garmin.workouts import GarminWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.exceptions import InvalidInputError, WebhookVerificationError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import CALLBACK_TOKEN_PARAM, provider_webhook_url, redact_callback_url
 
@@ -181,6 +182,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
                 action="garmin_webhook_without_token_accepted",
                 webhook_url=webhook_url_hint(),
                 docs=DOCS_URL,
+                path=request.url.path,
             )
         return True
 
@@ -200,11 +202,21 @@ class GarminWebhookHandler(BaseWebhookHandler):
         request_trace_id = str(uuid4())[:8]
 
         item_counts = {k: len(v) if isinstance(v, list) else 1 for k, v in payload.items()}
+        garmin_user_ids = list(
+            {
+                item.get("userId")
+                for items in payload.values()
+                if isinstance(items, list)
+                for item in items
+                if isinstance(item, dict) and item.get("userId")
+            }
+        )
         logger.info(
             "Received Garmin webhook",
             provider="garmin",
             trace_id=request_trace_id,
-            item_count=sum(item_counts.values()),
+            item_counts=item_counts,
+            garmin_user_ids=garmin_user_ids,
         )
 
         store_raw_payload(source="webhook", provider="garmin", payload=payload, trace_id=request_trace_id)
@@ -353,7 +365,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
                     "Failed to process permission changes",
                     provider="garmin",
                     trace_id=request_trace_id,
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 response["userPermissionsChange"] = {"updated": 0, "errors": [str(e)]}
 
@@ -367,7 +379,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
                     "Failed to process deregistrations",
                     provider="garmin",
                     trace_id=request_trace_id,
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
                 response["deregistrations"] = {"revoked": 0, "errors": [str(e)]}
 

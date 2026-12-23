@@ -10,6 +10,7 @@ from celery import Task, shared_task
 
 from app.constants.celery_tasks import CeleryTask
 from app.services.providers.oura.webhook_service import oura_webhook_service
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -33,14 +34,14 @@ def renew_oura_webhooks(self: Task) -> dict:
             "Oura webhook subscriptions renewed",
             action="renew_oura_webhooks_complete",
             renewed=renewed,
-            error_count=errors,
+            errors=errors,
         )
         return {"renewed": renewed, "errors": errors}
 
     except Exception as exc:
         logger.error(
             "Oura webhook renewal task failed, scheduling retry",
-            error_type=type(exc).__name__,
+            error=describe_error(exc),
             attempt=self.request.retries,
             max_retries=self.max_retries,
         )

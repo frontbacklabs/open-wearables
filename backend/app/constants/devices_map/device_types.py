@@ -236,6 +236,8 @@ def infer_device_type(
             "Device mapped to other",
             provider=provider.value,
             action="device_type_other",
+            device_model=device_model,
+            original_source_name=original_source_name,
             reported_type=reported_type,
         )
     return device_type

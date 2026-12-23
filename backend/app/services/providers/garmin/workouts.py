@@ -17,6 +17,7 @@ from app.services.event_record_service import event_record_service
 from app.services.providers.garmin.coverage import WORKOUT_ENERGY_SERIES
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.utils.dates import as_utc, offset_to_iso
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -95,7 +96,7 @@ class GarminWorkouts(BaseWorkoutsTemplate):
                     user_id=str(user_id),
                     chunk_start=current_start.isoformat(),
                     chunk_end=current_end.isoformat(),
-                    error_type=type(e).__name__,
+                    error=describe_error(e),
                 )
 
             current_start = current_end

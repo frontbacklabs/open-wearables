@@ -34,6 +34,7 @@ from app.utils.exceptions import (
     provider_error_from_response,
     provider_label,
 )
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -219,7 +220,7 @@ class BaseOAuthTemplate(ABC):
                 task="refresh_access_token",
                 user_id=str(user_id),
                 status_code=e.response.status_code,
-                error_type=type(e).__name__,
+                error=describe_error(e),
             )
             # 400/401 = refresh token is dead
             if e.response.status_code in (HTTP_400_BAD_REQUEST, HTTP_401_UNAUTHORIZED):
@@ -232,7 +233,7 @@ class BaseOAuthTemplate(ABC):
                 provider=self.provider_name,
                 task="refresh_access_token",
                 user_id=str(user_id),
-                error_type=type(e).__name__,
+                error=describe_error(e),
             )
             raise ProviderError(self.provider_name, f"{provider_label(self.provider_name)} token refresh failed") from e
 
@@ -489,7 +490,7 @@ class BaseOAuthTemplate(ABC):
                 provider=self.provider_name,
                 task="exchange_token",
                 status_code=e.response.status_code,
-                error_type=type(e).__name__,
+                error=describe_error(e),
             )
             # a 4xx rejects the code the callback brought; a 5xx or throttle is the provider's
             if e.response.is_server_error or e.response.status_code == HTTP_429_TOO_MANY_REQUESTS:
@@ -500,7 +501,7 @@ class BaseOAuthTemplate(ABC):
                 "Token exchange failed",
                 provider=self.provider_name,
                 task="exchange_token",
-                error_type=type(e).__name__,
+                error=describe_error(e),
             )
             raise ProviderError(
                 self.provider_name, f"{provider_label(self.provider_name)} token exchange failed"

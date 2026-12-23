@@ -29,6 +29,7 @@ from app.services.providers.templates.base_webhook_service import BaseWebhookSer
 from app.services.providers.withings.handlers.applis import SUBSCRIBED_APPLIS
 from app.services.providers.withings.handlers.rpc_client import withings_request
 from app.utils.exceptions import ProviderAuthRejectedError, ReauthRequiredError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import provider_webhook_url
 
@@ -260,7 +261,7 @@ class WithingsWebhookService(BaseWebhookService):
                     provider="withings",
                     action="notify_profile_validation_failed",
                     user_id=str(user_id),
-                    error_type=type(exc).__name__,
+                    error=describe_error(exc),
                 )
         return profiles
 

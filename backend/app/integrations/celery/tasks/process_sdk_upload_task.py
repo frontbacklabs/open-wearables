@@ -139,6 +139,7 @@ def process_sdk_upload(
                 action="load_payload_ref",
                 batch_id=batch_id,
                 user_id=user_id,
+                payload_ref=payload_ref,
             )
             raise
 

@@ -57,6 +57,7 @@ from app.schemas.responses.upload import UploadDataResponse
 from app.services.event_record_service import event_record_service
 from app.services.timeseries_service import timeseries_service
 from app.utils.dates import window_seconds
+from app.utils.logging_setup import validation_rules
 from app.utils.structured_logging import get_logger
 from app.utils.units import BloodGlucoseUnit, EnergyUnit, UnitConverter, VolumeUnit
 
@@ -162,11 +163,12 @@ def _sends_fraction_percentages(provider: str | None, sdk_version: str | None) -
 
 
 class InvalidRecord(TypedDict):
-    """A single record dropped by per-record validation (PII-free — only the location, no values)."""
+    """A rejected record. Only location and rule codes may be used for logging."""
 
     collection: str  # "records" | "sleep" | "workouts"
     index: int
     loc: str
+    rules: list[str]
     msg: str | None
     type: str | None
 
@@ -192,7 +194,7 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
     """Parse a raw payload into a SyncRequest, salvaging valid records when items fail.
 
     Fast path validates in one shot. On failure, valid records are kept and the per-item
-    failures returned (PII-free: loc/msg/type). Raises ValidationError when the envelope or
+    failures returned (loc/msg/type). Raises ValidationError when the envelope or
     a container shape is invalid — nothing salvageable, so the batch is rejected (400).
     """
     try:
@@ -221,6 +223,7 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
                         "index": idx,
                         "loc": ".".join(str(x) for x in err.get("loc", [])),
                         "msg": err.get("msg"),
+                        "rules": validation_rules(exc),
                         "type": err.get("type"),
                     }
                 )
@@ -407,6 +410,8 @@ class ImportService:
             logger.debug(
                 "Skipped workout samples with unsupported types or units",
                 workout_id=wjson.id,
+                types=dict(unknown_types),
+                units=dict(unexpected_units),
             )
         return result
 
@@ -915,13 +920,23 @@ class ImportService:
                 meals_saved=saved_counts["meals_saved"],
                 reproductive_health_saved=saved_counts["reproductive_health_saved"],
                 sleep_saved=saved_counts["sleep_saved"],
+                unsupported_types=saved_counts["unsupported_types"],
                 validation_ms=saved_counts["validation_ms"],
             )
 
             dropped = saved_counts.get("dropped") or []
             if dropped:
                 # Partial success: some records failed per-record validation. The good
-                # ones are already saved above. Report only the count and validation code.
+                # ones are already saved above. A validator message can echo a rejected value.
+                first_record = dropped[0]
+                first_loc = f"{first_record['collection']}[{first_record['index']}]"
+                if first_record["loc"]:
+                    first_loc += f".{first_record['loc']}"
+                rules = [
+                    f"{record['collection']}[{record['index']}].{rule}"
+                    for record in dropped
+                    for rule in record["rules"]
+                ]
                 with sentry_sdk.push_scope() as scope:
                     scope.set_level("warning")
                     scope.set_context(
@@ -931,7 +946,7 @@ class ImportService:
                             "user_id": user_id,
                             "provider": provider,
                             "dropped_count": len(dropped),
-                            "first_error_type": dropped[0].get("type"),
+                            "errors": rules[:20],
                         },
                     )
                     sentry_sdk.capture_message(f"{provider} SDK payload: dropped invalid records, kept the rest")
@@ -942,6 +957,9 @@ class ImportService:
                     batch_id=batch_id,
                     user_id=user_id,
                     dropped_count=len(dropped),
+                    errors=rules,
+                    first_error_loc=first_loc,
+                    first_error_type=first_record["type"],
                 )
 
             return UploadDataResponse(
@@ -975,6 +993,9 @@ class ImportService:
                 batch_id=batch_id,
                 user_id=user_id,
                 error_count=len(errors),
+                errors=validation_rules(e),
+                first_error_loc=".".join(map(str, first.get("loc", []))),
+                first_error_type=first.get("type"),
             )
             return UploadDataResponse(
                 status_code=400,

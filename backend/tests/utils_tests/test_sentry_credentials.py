@@ -147,8 +147,8 @@ def test_shipped_events_carry_no_outgoing_query_credentials(
     assert {p.get("type", "event") for p in payloads} == {"event", "transaction"}
     breadcrumbs = [b for p in payloads for b in p.get("breadcrumbs", {}).get("values", [])]
     spans = [s for p in payloads for s in p.get("spans", [])]
-    assert all("url" not in b.get("data", {}) for b in breadcrumbs)
-    assert all("url" not in s.get("data", {}) for s in spans)
+    assert any(b.get("data", {}).get("url") == "https://api.ouraring.com/oauth/revoke" for b in breadcrumbs)
+    assert any(s.get("data", {}).get("url") == "https://api.ouraring.com/oauth/revoke" for s in spans)
     assert FAKE_TOKEN not in json.dumps(payloads, default=str)
 
 

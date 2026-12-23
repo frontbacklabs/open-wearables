@@ -9,7 +9,7 @@ from sentry_sdk.scrubber import DEFAULT_DENYLIST, DEFAULT_PII_DENYLIST, EventScr
 from app import __version__
 from app.config import settings
 from app.utils.exceptions import ProviderError, is_provider_state_error
-from app.utils.logging_setup import APP_LOGGER, render_exception, scrub_text
+from app.utils.logging_setup import APP_LOGGER, describe_error, render_exception, safe_message, scrub_text
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import CALLBACK_TOKEN_PARAM, redact_callback_url
 
@@ -157,19 +157,32 @@ def _strip_payloads(event: "Event", hint: "Hint") -> None:
         for frame in (exc.get("stacktrace") or {}).get("frames") or []:
             frame.pop("vars", None)
     if (info := hint.get("exc_info")) and info[1] is not None:
+        if values := (event.get("exception") or {}).get("values"):
+            values[-1]["value"] = _scrub_text(describe_error(info[1]))
         event.setdefault("contexts", {})["failure"] = {"traceback": render_exception(info[1], info[2])}
     if "logentry" in event:
-        event["logentry"] = {"formatted": "Library diagnostic"}
+        record = hint.get("log_record")
+        event["logentry"] = {"formatted": _scrub_text(safe_message(record)) if record else "Library diagnostic"}
     event.pop("extra", None)
     # SQL and HTTP breadcrumbs/spans and Celery metadata can include parameters.
     if isinstance(crumbs := event.get("breadcrumbs"), dict):
-        crumbs["values"] = [item for item in crumbs.get("values", []) if item.get("category") == "raw_payload"]
+        kept = []
+        for item in crumbs.get("values", []):
+            if item.get("category") == "raw_payload":
+                kept.append(item)
+            elif url := (item.get("data") or {}).get("url"):
+                kept.append({"category": item.get("category"), "data": {"url": scrub_text(url)}})
+        crumbs["values"] = kept
     if isinstance(spans := event.get("spans"), list):
         for span in spans:
             span.pop("description", None)
-            span.pop("data", None)
+            data = span.pop("data", None)
+            if isinstance(data, dict) and isinstance(url := data.get("url"), str):
+                span["data"] = {"url": scrub_text(url)}
     if request := event.get("request"):
         request.pop("data", None)
+        if isinstance(url := request.get("url"), str):
+            request["url"] = scrub_text(url)
 
 
 def _before_send_sensitive(event: "Event", hint: "Hint") -> "Event | None":

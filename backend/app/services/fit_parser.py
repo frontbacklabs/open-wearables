@@ -133,6 +133,7 @@ def parse_fit_file(
         "FIT parsed",
         sample_count=len(result.samples),
         segment_count=len(result.segments),
+        developer_fields=result.developer_fields_found,
     )
     return result
 

@@ -237,10 +237,10 @@ def put_payload_to_s3(
             ContentType="application/json",
             Metadata=metadata,
         )
-        logger.debug("Stored payload to S3", bucket=_s3_bucket, key=key, size_bytes=len(body))
+        logger.debug("Stored payload to S3", bucket=_s3_bucket, size_bytes=len(body))
         return f"s3://{_s3_bucket}/{key}"
     except Exception as e:
-        logger.error("Failed to store payload to S3", exc_info=e, bucket=_s3_bucket, key=key)
+        logger.error("Failed to store payload to S3", exc_info=e, bucket=_s3_bucket)
         return None
 
 
@@ -274,6 +274,6 @@ def store_fit_file(
             ContentType="application/octet-stream",
             Metadata=metadata,
         )
-        logger.debug("Stored FIT file to S3", bucket=_s3_bucket, key=key, size_bytes=len(fit_bytes))
+        logger.debug("Stored FIT file to S3", bucket=_s3_bucket, size_bytes=len(fit_bytes))
     except Exception:
-        logger.error("Failed to store FIT file to S3", bucket=_s3_bucket, key=key)
+        logger.error("Failed to store FIT file to S3", bucket=_s3_bucket)

@@ -12,6 +12,7 @@ stdout handler with a matching formatter.
 """
 
 import copy
+import dis
 import json
 import logging
 import re
@@ -23,18 +24,29 @@ from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from types import TracebackType
+from types import CodeType, TracebackType
 from typing import Any, TextIO
 from uuid import UUID
 
+import httpx
+from botocore.exceptions import ConnectionClosedError, ReadTimeoutError
+from botocore.exceptions import ConnectionError as BotoConnectionError
 from celery.app.trace import LOG_FAILURE, LOG_IGNORED, LOG_RECEIVED, LOG_REJECTED, LOG_RETRY, LOG_SUCCESS
 from celery.utils.log import LoggingProxy
+from fastapi.exceptions import RequestValidationError
 from psycopg import Error as PsycopgError
+from psycopg import OperationalError
+from pydantic import ValidationError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from sqlalchemy.exc import StatementError
 
 from app.config import settings
 from app.integrations import otel
+from app.integrations.license_server import LicenseServerError, LicenseServerUnavailableError
 from app.utils.config_utils import LogFormat
+from app.utils.exceptions import AppError, ProviderError, UpstreamError
+from app.utils.webhook_callback import redact_callback_url
 
 APP_LOGGER = "app"
 # Record attribute holding what app code passed to the logger: {"provider", "attributes"}.
@@ -87,102 +99,249 @@ _UNSAFE_TAIL = re.compile(
     re.IGNORECASE,
 )
 _TOKEN = re.compile(r"\b(?:rt|sk)-[a-zA-Z0-9._~+/=-]+")
+# Query strings can contain OAuth secrets even in transport error messages.
+_URL = re.compile(r"""([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/'"?#\\]+)([^\s'"?#\\]*)(?:[?#][^\s'"\\]*)?""")
+_CREDENTIAL = re.compile(
+    r"(?i)\b(authorization|bearer|password|client_secret|api[_-]?key|access_token|refresh_token)"
+    r"(\s*[:=]\s*|\s+)(?:bearer\s+)?[^\s,;&\"']+"
+)
 _DROPPED_FIELDS = frozenset(
-    [
-        "error",
+    {
         "args",
         "kwargs",
+        "argsrepr",
+        "kwargsrepr",
         "result",
+        "return_value",
+        "headers",
+        "body",
         "request_body",
-        "error_response_body",
-        "parameters",
-        "failed_row",
-        "error_message",
-        "exception_message",
-        "exception.message",
-        "error_detail",
-        "error_msg",
-        "error_cause_msg",
-        "detail",
+        "payload",
+        "response",
         "response_body",
         "upstream_body",
-        "body",
         "body_preview",
         "interval_data",
         "sleep_stage",
         "value",
-        "response",
         "data_247",
-        "first_error_msg",
-        "first_error_loc",
-        "errors",
-        "results",
-        "params",
-        "reasons",
-        "context",
-        "failed_items",
-        "failures",
-        "filters",
-        "activity_name",
-        "score_state",
-        "recorded_at",
-        "epoch",
         "prompt",
-        "payload",
-        "headers",
-        "argsrepr",
-        "kwargsrepr",
-        "return_value",
-    ]
+        "failed_row",
+        "parameters",
+        "activity_name",
+        "activity_type",
+        "workout_type",
+        "sport_name",
+        "filename",
+        "file_name",
+        "file_key",
+        "object_key",
+        "cert_url",
+        "callback_url",
+        "error_msg",
+        "exception_message",
+        "exception.message",
+        "error_detail",
+        "first_error_msg",
+        "detail",
+        "input",
+        "ctx",
+    }
 )
-_SCALARS = (str, int, float, bool, UUID, date, time, timedelta, Decimal, Enum)
-_UVICORN_LIFECYCLE = (
-    "Waiting for application startup.",
-    "Application startup complete.",
-    "Waiting for application shutdown.",
-    "Application shutdown complete.",
-    "Shutting down",
-    "Application startup failed. Exiting.",
-    "Application shutdown failed. Exiting.",
+_FLAT_TYPES = (str, int, UUID)
+_CREDENTIAL_NAMES = frozenset(
+    {
+        "password",
+        "id_token",
+        "x-api-key",
+        "code_verifier",
+        "token",
+        "secret",
+        "client_secret",
+        "api_key",
+        "authorization",
+        "access_token",
+        "refresh_token",
+        "nexttoken",
+        "verification_token",
+        "hub.verify_token",
+        "callback_token",
+        "cookie",
+    }
 )
+
+
+class ResponseDetail(str):
+    """Only the access logger can opt a local, size-capped 4xx detail into response_body."""
 
 
 def scrub_text(text: str) -> str:
     match = _UNSAFE_TAIL.search(text)
     if match:
         text = text[: match.start()] + "[Filtered]"
+    if "://" in text:
+        text = _URL.sub(lambda m: m[1] + m[2].rsplit("@", 1)[-1] + m[3], text)
+    text = redact_callback_url(text)
+    text = _CREDENTIAL.sub(r"\1\2[Filtered]", text)
     return _TOKEN.sub("[Filtered]", text)
 
 
+def _explicit_app_raise(error: BaseException) -> CodeType | None:
+    # Look at the actual failing opcode. A CALL to float() or fromisoformat()
+    # in the very same frame can raise a ValueError containing rejected input.
+    tb = error.__traceback__
+    if tb is None:
+        return None
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    frame = tb.tb_frame
+    if (
+        frame.f_globals.get("__name__", "").startswith("app.")
+        and frame.f_code.co_code[tb.tb_lasti] == dis.opmap["RAISE_VARARGS"]
+    ):
+        return frame.f_code
+    return None
+
+
+def validation_rules(error: ValidationError | RequestValidationError) -> list[str]:
+    """Use only the field location and rule, including for custom validators."""
+    return [f"{'.'.join(map(str, item['loc']))}: {item['type']}" for item in error.errors()]
+
+
+def provider_code(value: object) -> str | None:
+    if isinstance(value, (str, int)) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,48}", str(value)):
+        return str(value)
+    return None
+
+
+# These raise sites build a client-facing message from a rejected value or
+# provider text. Keep its diagnostic prefix without changing the actual error.
+_UNSAFE_MESSAGES = (
+    "Fitbit startTime is missing timezone offset",
+    "Invalid date format for field",
+    "Invalid payload",
+    "Strava subscription list failed",
+    "Could not read google_service_account_file",
+    "Payload reference must be an s3:// URI",
+    "Malformed S3 payload reference",
+    "Invalid duration",
+    "Invalid datetime format",
+    "Invalid cursor format",
+    "Unsupported provider",
+    "Unknown provider",
+    "Unknown detail type",
+    "Unknown token type",
+    "Withings subscription sync failed",
+    "Unknown stage_profile",
+    "duration_min_minutes",
+    "Sum of max percentages",
+    "calories_range",
+)
+
+
+def _error_detail(error: BaseException) -> str:
+    if isinstance(error, (ValidationError, RequestValidationError)):
+        return "; ".join(validation_rules(error))
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    if isinstance(error, PsycopgError):
+        if isinstance(error, OperationalError) and not error.diag.message_detail and "DETAIL:" not in str(error):
+            return str(error)
+        return ""
+    if isinstance(error, OSError):
+        return error.strerror or str(error)
+    if isinstance(
+        error,
+        (
+            httpx.TransportError,
+            RedisConnectionError,
+            RedisTimeoutError,
+            BotoConnectionError,
+            ConnectionClosedError,
+            ReadTimeoutError,
+        ),
+    ):
+        return str(error)
+    if isinstance(error, (LicenseServerError, LicenseServerUnavailableError)) or (
+        isinstance(error, AppError) and isinstance(error.__cause__, LicenseServerError)
+    ):
+        code = provider_code(getattr(error.__cause__ or error, "code", None))
+        return f"License server request failed ({code})" if code else "License server request failed"
+    # An adapter may also construct an UpstreamError from a response. Only
+    # reuse detail that is a literal in the code that raised it.
+    if isinstance(error, UpstreamError) and (site := _explicit_app_raise(error)) and error.detail in site.co_consts:
+        return error.detail
+    if isinstance(error, ProviderError):
+        status_code = getattr(error, "withings_status", None) or error.upstream_status
+        status = f" (status {status_code})" if status_code is not None else ""
+        return f"{error.provider} API request failed{status}"
+    if isinstance(error, UpstreamError):
+        return "Upstream request failed"
+    if not (
+        isinstance(error, AppError)
+        or type(error).__module__.startswith("app.")
+        or (type(error).__module__ == "builtins" and _explicit_app_raise(error))
+    ):
+        return ""
+    detail = str(error)
+    for prefix in _UNSAFE_MESSAGES:
+        if detail.startswith(prefix):
+            return prefix
+    if detail.startswith("Field '") and "does not exist on model" in detail:
+        return "Unknown model field"
+    if detail.startswith("Documents version "):
+        return "Documents version is not current"
+    if "need 0 <= min" in detail:
+        return "Invalid stage distribution"
+    return detail
+
+
+def describe_error(error: BaseException) -> str:
+    """Describe the error for logs only, without changing its response or stored text."""
+    name = type(error).__name__
+    try:
+        detail = _error_detail(error)
+        return scrub_text(f"{name}: {detail}") if detail else name
+    except Exception:
+        return name
+
+
+def _flat_value(value: Any) -> Any:
+    return scrub_text(value) if isinstance(value, str) else value
+
+
 def safe_fields(attributes: dict[str, Any]) -> dict[str, Any]:
-    """Keep scalar metadata only. Payloads need explicit projection at the call site."""
-    fields = {}
+    """Keep scalar metadata and one level of simple labels, IDs and counts."""
+    fields: dict[str, Any] = {}
     for key, value in attributes.items():
-        if key.lower() in _DROPPED_FIELDS:
+        name = key.lower()
+        if name == "response_body" and isinstance(value, ResponseDetail):
+            fields[key] = value
+        elif name in _DROPPED_FIELDS:
             continue
-        # Only these two structured fields have reviewed schemas. Never pass
-        # through arbitrary additional keys, even on the watchdog records.
-        if key == "by_type" and isinstance(value, dict):
-            fields[key] = {scrub_text(k): n for k, n in value.items() if isinstance(k, str) and type(n) is int}
-            continue
-        if key == "active_tasks" and isinstance(value, list):
-            fields[key] = [
-                safe_fields({k: task[k] for k in ("name", "id", "runtime_seconds") if k in task})
-                for task in value
-                if isinstance(task, dict)
-            ]
-            continue
-        if isinstance(value, BaseException):
-            value = type(value).__name__
-        if isinstance(value, (date, time, timedelta, Decimal, Enum)) and not isinstance(value, (str, int)):
-            value = str(value)
-        if value is None or isinstance(value, _SCALARS):
-            fields[key] = scrub_text(value) if isinstance(value, str) else value
+        elif name in _CREDENTIAL_NAMES:
+            fields[key] = "[Filtered]"
+        elif isinstance(value, BaseException):
+            fields[key] = describe_error(value)
+        elif isinstance(value, (list, tuple)) and all(isinstance(item, _FLAT_TYPES) for item in value):
+            fields[key] = [_flat_value(item) for item in value]
+        elif isinstance(value, dict) and all(
+            isinstance(k, _FLAT_TYPES) and isinstance(v, _FLAT_TYPES) for k, v in value.items()
+        ):
+            fields[key] = {
+                scrub_text(str(k)): "[Filtered]" if str(k).lower() in _CREDENTIAL_NAMES else _flat_value(v)
+                for k, v in value.items()
+                if str(k).lower() not in _DROPPED_FIELDS
+            }
+        elif value is None or isinstance(value, (*_FLAT_TYPES, float)):
+            fields[key] = _flat_value(value)
+        elif isinstance(value, (date, time, timedelta, Decimal, Enum)):
+            fields[key] = scrub_text(str(value))
     return fields
 
 
 def render_exception(exc: BaseException, tb: TracebackType | None = None) -> str:
-    """Walk exception links without formatting messages, notes or frame locals."""
+    """Walk exception links without including exception notes or frame locals."""
     seen: set[int] = set()
     lines: list[str] = []
 
@@ -201,7 +360,7 @@ def render_exception(exc: BaseException, tb: TracebackType | None = None) -> str
             lines.append(f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}')
             if frame.line:
                 lines.append(f"    {frame.line}")
-        label = type(error).__name__
+        label = describe_error(error)
         db_error = error.orig if isinstance(error, StatementError) else error
         if isinstance(db_error, PsycopgError):
             if db_error.sqlstate:
@@ -248,7 +407,12 @@ def _celery_message(record: logging.LogRecord) -> str | None:
     # Consumer diagnostics use positional arguments including the *entire*
     # broker message. Only unregistered tasks supply a separate headers map.
     args = record.args
-    if record.name.startswith("celery.worker.consumer") and record.levelno >= logging.WARNING:
+    if record.name.startswith("celery.worker.consumer") and record.funcName in {
+        "on_unknown_task",
+        "on_unknown_message",
+        "on_invalid_task",
+        "on_decode_error",
+    }:
         if (
             record.funcName == "on_unknown_task"
             and isinstance(args, tuple)
@@ -261,8 +425,6 @@ def _celery_message(record: logging.LogRecord) -> str | None:
     if record.name == "celery.redirected":
         # LoggingProxy passes one already formatted (possibly partial) line at a time.
         return "Celery redirected output omitted"
-    if record.name == "celery.apps.worker" and record.msg == "%s ready." and isinstance(args, tuple) and len(args) == 1:
-        return f"{args[0]} ready."
     # Project only known task templates. Never format the attached payload,
     # even when the library adds new fields to its context.
     if (
@@ -275,30 +437,31 @@ def _celery_message(record: logging.LogRecord) -> str | None:
             return f"{task} received"
         if record.msg == LOG_SUCCESS:
             return f"{task} succeeded in {args.get('runtime')}s: <omitted>"
+        if record.msg == LOG_RETRY:
+            return f"{task} retry"
         return f"{task} failed" if "exc" in args else task
-    if record.name == "celery.app.trace":
-        return "Celery diagnostic"
     return None
 
 
 def safe_message(record: logging.LogRecord) -> str:
     if isinstance(record.msg, BaseException):
-        return type(record.msg).__name__
-    if from_app_code(record) and (getattr(record, STRUCTURED, None) or not (record.exc_info or record.exc_text)):
-        return scrub_text(record.getMessage())
+        return describe_error(record.msg)
+    if record.name == "py.warnings":
+        return record.funcName or "warning"
     if record.name.startswith("celery") and (diagnostic := _celery_message(record)):
         return scrub_text(diagnostic)
-    if record.exc_info or record.exc_text:
-        return kind.__name__ if (kind := _exception_type(record)) else "Library exception"
-    if record.name == "py.warnings" or not isinstance(record.msg, str):
-        return record.funcName or "<unknown>"
-    if record.name in ("uvicorn", "uvicorn.error") and record.msg in _UVICORN_LIFECYCLE:
-        return record.msg
-    # Library arguments may be whole requests. A warning without arguments
-    # may already have interpolated a value, so keep only its call site.
-    if not record.args and record.levelno >= logging.WARNING:
-        return record.funcName or "<unknown>"
-    return scrub_text(record.msg)
+    if not getattr(record, STRUCTURED, None) and (record.exc_info or record.exc_text):
+        # Some libraries already put the exception repr in the message.
+        return describe_error(record.exc_info[1]) if record.exc_info and record.exc_info[1] else "Library exception"
+    if isinstance(record.args, Mapping) and any(isinstance(arg, BaseException) for arg in record.args.values()):
+        mapped = {
+            key: describe_error(arg) if isinstance(arg, BaseException) else arg for key, arg in record.args.items()
+        }
+        return scrub_text(str(record.msg) % mapped)
+    if isinstance(record.args, tuple) and any(isinstance(arg, BaseException) for arg in record.args):
+        args = tuple(describe_error(arg) if isinstance(arg, BaseException) else arg for arg in record.args)
+        return scrub_text(str(record.msg) % args)
+    return scrub_text(record.getMessage())
 
 
 class SafeFormatter(logging.Formatter):
