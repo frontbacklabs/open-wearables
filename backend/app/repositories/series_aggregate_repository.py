@@ -653,6 +653,11 @@ def daily_activity(
             devices = {
                 (sources[r.data_source_id].device_model, sources[r.data_source_id].device_type) for r in day_rows
             }
+            # One provider total per metric. For overlapping legacy sample days,
+            # keep the same model tie-break as the summary priority lookup.
+            day_rows.sort(
+                key=lambda r: (r.computed_by != ComputedBy.PROVIDER, sources[r.data_source_id].device_model or "")
+            )
             if len(devices) == 1:
                 device_model, device_type = devices.pop()
         # end fork-provider: coros
@@ -666,6 +671,8 @@ def daily_activity(
         }
         for type_id, key in sum_keys.items():
             sums = [float(r.sum) for r in day_rows if r.series_type_definition_id == type_id and r.sum is not None]
+            if provider == ProviderName.COROS:  # fork-provider: coros
+                sums = sums[:1]
             if sums:
                 result[key] = round(sum(sums)) if key in _INT_SUMS else sum(sums)
         heart_rate = [r for r in day_rows if r.series_type_definition_id == heart_rate_id]

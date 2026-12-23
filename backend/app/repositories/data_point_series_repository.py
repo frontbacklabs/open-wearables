@@ -67,6 +67,7 @@ from app.repositories.sample_owners import (  # fork-provider: coros, eight_slee
 )
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.repositories.series_reconcile_repository import NOT_RECONCILED_SOURCE
+from app.repositories.unshared_sources import UNSHARED_PROVIDERS  # fork-provider: coros
 from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import (
     BUCKET_SIZES,
@@ -98,6 +99,14 @@ from app.utils.pagination import decode_bucket_cursor, decode_sample_cursor
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
+
+# Source names and models can coincide across providers. (fork-provider: coros)
+# Count each COROS minute once across watches, retaining the model on the daily row.
+_MINUTE_MODEL = case((DataSource.provider.is_distinct_from(ProviderName.COROS), DataSource.device_model)).label(
+    "device_model"
+)
+_MINUTE_GROUP = case((DataSource.provider.in_(UNSHARED_PROVIDERS), DataSource.provider)).label("sharing_group")
+# end fork-provider: coros
 
 
 class TypeCounts(NamedTuple):
@@ -1507,7 +1516,8 @@ class DataPointSeriesRepository(
             db_session.query(
                 local_date.label("activity_date"),
                 DataSource.source,
-                DataSource.device_model,
+                _MINUTE_MODEL,  # fork-provider: coros
+                _MINUTE_GROUP,  # fork-provider: coros
                 minute_trunc.label("minute_bucket"),
                 func.sum(self.model.value).label("steps_in_minute"),
             )
@@ -1520,7 +1530,8 @@ class DataPointSeriesRepository(
             .group_by(
                 local_date,
                 DataSource.source,
-                DataSource.device_model,
+                _MINUTE_MODEL,  # fork-provider: coros
+                _MINUTE_GROUP,  # fork-provider: coros
                 minute_trunc,
             )
             .subquery()
@@ -1532,6 +1543,7 @@ class DataPointSeriesRepository(
                 minute_bucket.c.activity_date,
                 minute_bucket.c.source,
                 minute_bucket.c.device_model,
+                minute_bucket.c.sharing_group,  # fork-provider: coros
                 # Count minutes where steps >= threshold (active)
                 func.sum(case((minute_bucket.c.steps_in_minute >= active_threshold, 1), else_=0)).label(
                     "active_minutes"
@@ -1543,6 +1555,7 @@ class DataPointSeriesRepository(
                 minute_bucket.c.activity_date,
                 minute_bucket.c.source,
                 minute_bucket.c.device_model,
+                minute_bucket.c.sharing_group,  # fork-provider: coros
             )
             .order_by(asc(minute_bucket.c.activity_date))
             .all()
@@ -1564,6 +1577,8 @@ class DataPointSeriesRepository(
                     "sedentary_minutes": sedentary,
                 }
             )
+            if row.sharing_group is not None:  # fork-provider: coros
+                aggregates[-1]["sharing_group"] = row.sharing_group  # fork-provider: coros
         return aggregates
 
     def get_daily_intensity_minutes(
@@ -1639,16 +1654,13 @@ class DataPointSeriesRepository(
         # Create minute bucket expression
         minute_trunc = func.date_trunc(literal_column("'minute'"), self.model.recorded_at)
 
-        # fork-provider: coros — bucket across models before averaging so each minute counts once.
-        intensity_model = case((DataSource.provider.is_distinct_from(ProviderName.COROS), DataSource.device_model))
-        # end fork-provider: coros
-
         # Subquery: bucket HR data by minute and get avg HR per minute
         minute_bucket = (
             db_session.query(
                 local_date.label("activity_date"),
                 DataSource.source,
-                intensity_model.label("device_model"),  # fork-provider: coros
+                _MINUTE_MODEL,  # fork-provider: coros
+                _MINUTE_GROUP,  # fork-provider: coros
                 minute_trunc.label("minute_bucket"),
                 func.avg(self.model.value).label("avg_hr_in_minute"),
             )
@@ -1661,7 +1673,8 @@ class DataPointSeriesRepository(
             .group_by(
                 local_date,
                 DataSource.source,
-                intensity_model,  # fork-provider: coros
+                _MINUTE_MODEL,  # fork-provider: coros
+                _MINUTE_GROUP,  # fork-provider: coros
                 minute_trunc,
             )
             .subquery()
@@ -1673,6 +1686,7 @@ class DataPointSeriesRepository(
                 minute_bucket.c.activity_date,
                 minute_bucket.c.source,
                 minute_bucket.c.device_model,
+                minute_bucket.c.sharing_group,  # fork-provider: coros
                 # Light: 50-63% of max HR
                 func.sum(
                     case(
@@ -1711,6 +1725,7 @@ class DataPointSeriesRepository(
                 minute_bucket.c.activity_date,
                 minute_bucket.c.source,
                 minute_bucket.c.device_model,
+                minute_bucket.c.sharing_group,  # fork-provider: coros
             )
             .order_by(asc(minute_bucket.c.activity_date))
             .all()
@@ -1728,6 +1743,8 @@ class DataPointSeriesRepository(
                     "vigorous_minutes": int(row.vigorous_minutes) if row.vigorous_minutes else 0,
                 }
             )
+            if row.sharing_group is not None:  # fork-provider: coros
+                aggregates[-1]["sharing_group"] = row.sharing_group  # fork-provider: coros
         return aggregates
 
     def get_latest_values_for_types(

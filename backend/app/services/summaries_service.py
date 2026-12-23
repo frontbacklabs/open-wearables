@@ -20,6 +20,7 @@ from app.repositories.series_aggregate_repository import (
     daily_activity,
     utc_date,
 )
+from app.repositories.unshared_sources import sharing_group  # fork-provider: coros
 from app.repositories.user_repository import UserRepository
 from app.schemas.enums import (
     SeriesType,
@@ -188,6 +189,14 @@ class SummariesService:
 
             entries_sorted = sorted(entries, key=sort_key)
             winner = dict(entries_sorted[0]) if fill else entries_sorted[0]
+            # Filter donors only after ranking so the winner stays the same. (fork-provider: coros)
+            group = sharing_group(winner.get("provider") or winner.get("source"))
+            entries_sorted = [
+                entry
+                for entry in entries_sorted[1:]
+                if sharing_group(entry.get("provider") or entry.get("source")) == group
+            ]
+            # end fork-provider: coros
             for keys in fill:
                 if all(winner.get(key) is None for key in keys):
                     donor = next((e for e in entries_sorted if any(e.get(key) is not None for key in keys)), None)
@@ -555,7 +564,8 @@ class SummariesService:
         # Build lookup for activity minutes
         activity_lookup: dict[tuple, ActiveMinutesResult] = {}
         for am in activity_minutes:
-            key = (am["activity_date"], am["source"], am.get("device_model"))
+            group = am.get("sharing_group")  # fork-provider: coros
+            key = (am["activity_date"], am["source"], am.get("device_model"), group)  # fork-provider: coros
             activity_lookup[key] = am
 
         # Get intensity minutes from HR data
@@ -576,22 +586,27 @@ class SummariesService:
         # Build lookup for intensity minutes
         intensity_lookup: dict[tuple, IntensityMinutesResult] = {}
         for im in intensity_minutes_data:
-            key = (im["activity_date"], im["source"], im.get("device_model"))
+            group = im.get("sharing_group")  # fork-provider: coros
+            key = (im["activity_date"], im["source"], im.get("device_model"), group)  # fork-provider: coros
             intensity_lookup[key] = im
 
         # Transform to schema
         data = []
         for result in results:
             # Look up workout data for this day/provider/device
-            result_key = (result["activity_date"], result["source"], result.get("device_model"))
+            # fork-provider: coros
+            result_key = (
+                result["activity_date"],
+                result["source"],
+                None if result.get("provider") == "coros" else result.get("device_model"),
+                sharing_group(result["provider"]),
+            )
+            # end fork-provider: coros
             workout_data = workout_lookup.get(
                 (result["activity_date"], result.get("provider"), result["source"], result.get("device_model")), {}
             )
             activity_data = activity_lookup.get(result_key, {})
-            intensity_key = result_key  # fork-provider: coros
-            if result.get("provider") == "coros":  # fork-provider: coros
-                intensity_key = (result["activity_date"], result["source"], None)  # fork-provider: coros
-            intensity_data = intensity_lookup.get(intensity_key, {})  # fork-provider: coros
+            intensity_data = intensity_lookup.get(result_key, {})  # fork-provider: coros
 
             # Get elevation from workouts
             elevation_meters = workout_data.get("elevation_meters")

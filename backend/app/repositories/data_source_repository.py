@@ -529,6 +529,13 @@ class DataSourceRepository(
             if source_id in data_source_ids
         }
 
+    # begin fork-provider: coros
+    def has_provider_scores(self, db: DbSession, user_id: str, provider: ProviderName) -> bool:
+        scores = select(HealthScore.id).where(HealthScore.user_id == user_id, HealthScore.provider == provider)
+        return bool(db.scalar(select(scores.exists())))
+
+    # end fork-provider: coros
+
     def delete_user_provider_data(
         self,
         db_session: DbSession,

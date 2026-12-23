@@ -37,6 +37,30 @@ _SVIX_ID_SAFE = re.compile(r"[^a-zA-Z0-9\-_.]")
 _SVIX_ID_MAX = 256  # Svix answers 422 for a longer eventId
 
 
+# begin fork-provider: coros
+# Let queued emits finish before purging health data. For one developer, budget 155 s of
+# backoff plus 6 attempts at both ensure_application and send (4 x 15 s + 0.35 s per call).
+# 900 s covers ~879 s and stays below Redis's default 3600 s visibility timeout.
+_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS = 900
+
+
+def schedule_webhook_payload_deletion(user_id: str | UUID) -> None:
+    """Allow queued emits to reach Svix before deleting the user's payloads."""
+    if not svix_service.is_enabled():
+        return
+    try:
+        celery_app.send_task(
+            CeleryTask.DELETE_USER_WEBHOOK_PAYLOADS,
+            args=[str(user_id)],
+            countdown=_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS,
+        )
+    except Exception:
+        logger.warning("Failed to schedule webhook payload deletion")
+
+
+# end fork-provider: coros
+
+
 def _safe_key(raw: str) -> str:
     """Replace characters forbidden in a Svix eventId with underscores."""
     return _SVIX_ID_SAFE.sub("_", raw)

@@ -10,6 +10,7 @@ RESOURCE = "https://mcpus.coros.com/mcp"
 class CorosOAuth(MCPOAuth):
     resource = RESOURCE
     issuer = "https://mcpus.coros.com"
+    introspection_url = "https://mcpus.coros.com/oauth2/introspect"
     revoke_url = "https://mcpus.coros.com/oauth2/revoke"
 
     @property

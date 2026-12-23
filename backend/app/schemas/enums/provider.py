@@ -52,6 +52,10 @@ class ProviderName(str, Enum):
         return cls.UNKNOWN
 
 
+# Internal opt-in only. Revoking these connections permanently removes their data.
+PURGE_ON_REVOKE = frozenset({ProviderName.COROS})  # fork-provider: coros
+
+
 # Default order for a fresh deployment. Covers every provider a user can connect;
 # UNKNOWN and INTERNAL are deliberately absent because they are not configurable.
 DEFAULT_PROVIDER_PRIORITY: dict[ProviderName, int] = {

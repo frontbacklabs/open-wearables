@@ -363,15 +363,12 @@ fork divergence.
     signal — publish-images targeted upstream's Docker Hub org and its nightly
     cron never ran on the fork anyway. Upstream still ships all three, so an
     upstream sync can restore them — keep them deleted on merge rather than
-    re-adopting them. The only workflows that survive on the fork are the
-    test-only `ci.yml` (rule 18) and the fork-added `paperclip-merge-hook.yml`.
+    re-adopting them. The fork's only workflow is the test-only `ci.yml` (rule 18).
     Keep upstream #2202's `pr-guidelines.yml` absent too. Its linked-issue
     and template checks would add a non-test gate.
-    The merge hook is fork-only automation: besides merge notifications it sends
-    Paperclip readiness signals for open/reopened/synchronized/ready-for-review
-    PRs, submitted reviews, Devin Review commit statuses, CI completion, and
-    still-closed unmerged PRs so terminal cards and `prs.md` entries can be
-    cleaned up. Upstream has no equivalent receiver or cleanup contract.
+    Paperclip receives merge and PR readiness events from the organization
+    webhook relay defined in `frontbacklabs/ren-infra` (`merge_hook_relay.tf`).
+    Restoring the old workflow on `main` would disable the relay for this repo.
 21. **`PersonalRecordResponse` has no `id`.** Upstream #1807 dropped the field
     when it rewrote the personal-record endpoints — `GET` returns an unsaved
     fallback record that has no id, so a required `id` 500s the no-record path.
@@ -498,6 +495,13 @@ fork divergence.
     resource-bound PKCE and the Streamable HTTP handshake. Preserve the read allowlists
     through adoption because Orion grants device control with sleep access. Dropping the
     shared code would break all three syncs. Candidate for upstreaming.
+    Backend Engineer (FRO-9655) — Preserve COROS-only `PURGE_ON_REVOKE` in
+    `user_connection_service.py`, hourly `sweep_revoked_task.py` and the
+    `invalid_grant` check in `mcp_common/oauth.py`. Term 9.5 requires deletion
+    within 24 hours. A client credential error must never trigger deletion.
+    Backend Engineer (FRO-9655) — Keep the nullable `user_connection.oauth_client_id`
+    migration and the locked check in `base_oauth.py`. A replacement registration
+    can return `invalid_grant` for a still-authorized user's token.
 
 34. **Provider priority reads.** Keep ProviderPriorityResponse able to return
     ranks above 100. Seeding appends new providers after the configured maximum,
@@ -575,3 +579,12 @@ fork divergence.
     longer than the retry window so late deliveries cannot repopulate purged health
     data during normal retries. Candidate for upstreaming.
 43. **Intensity-minute reads (Backend Engineer, FRO-9520).** Keep `get_daily_intensity_minutes` in `backend/app/repositories/data_point_series_repository.py` running one statement per bounded slice of local days. One statement over a whole page of raw heart rate can exceed the 15 s statement timeout. Keep the partial covering index `ix_series_sample_heart_rate_covering` for index-only scans and the literal heart-rate type in `_intensity_minutes_slice` so generic plans can prove the index predicate. Candidate for upstreaming.
+44. **COROS summary isolation (Backend Engineer, FRO-9708).**
+    <!-- fork-provider: coros -->
+    Keep `UNSHARED_PROVIDERS` in `backend/app/repositories/unshared_sources.py`
+    applied after ranking in `SummariesService._filter_by_priority`, in the other-device
+    arm of `event_record_repository._NIGHT_FROM_SAMPLES`, and in active and intensity
+    minute grouping and lookups even when device labels match. Ren attributes and
+    erases values by the named provider. Sharing across the COROS boundary in either
+    direction can retain disconnected data or erase another provider's readings.
+    <!-- end fork-provider: coros -->

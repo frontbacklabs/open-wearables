@@ -41,6 +41,7 @@ from .repair_condensed_series_task import repair_condensed_series
 from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
 from .strava_stream_retry_task import retry_strava_stream_ingest
+from .sweep_revoked_task import sweep_revoked  # fork-provider: coros
 from .sync_vendor_data_task import sync_vendor_data
 from .telemetry_task import send_telemetry_ping
 from .webhook_push_task import process_google_coalesced_webhook, process_webhook_push
@@ -72,6 +73,7 @@ __all__ = [
     "process_sdk_upload",
     "process_aws_upload",
     "process_xml_upload",
+    "sweep_revoked",  # fork-provider: coros
     "sync_vendor_data",
     "sync_all_users",
     "refresh_dashboard_total_data_points",
