@@ -363,15 +363,12 @@ fork divergence.
     signal — publish-images targeted upstream's Docker Hub org and its nightly
     cron never ran on the fork anyway. Upstream still ships all three, so an
     upstream sync can restore them — keep them deleted on merge rather than
-    re-adopting them. The only workflows that survive on the fork are the
-    test-only `ci.yml` (rule 18) and the fork-added `paperclip-merge-hook.yml`.
+    re-adopting them. The fork's only workflow is the test-only `ci.yml` (rule 18).
     Keep upstream #2202's `pr-guidelines.yml` absent too. Its linked-issue
     and template checks would add a non-test gate.
-    The merge hook is fork-only automation: besides merge notifications it sends
-    Paperclip readiness signals for open/reopened/synchronized/ready-for-review
-    PRs, submitted reviews, Devin Review commit statuses, CI completion, and
-    still-closed unmerged PRs so terminal cards and `prs.md` entries can be
-    cleaned up. Upstream has no equivalent receiver or cleanup contract.
+    Paperclip receives merge and PR readiness events from the organization
+    webhook relay defined in `frontbacklabs/ren-infra` (`merge_hook_relay.tf`).
+    Restoring the old workflow on `main` would disable the relay for this repo.
 21. **`PersonalRecordResponse` has no `id`.** Upstream #1807 dropped the field
     when it rewrote the personal-record endpoints — `GET` returns an unsaved
     fallback record that has no id, so a required `id` 500s the no-record path.
