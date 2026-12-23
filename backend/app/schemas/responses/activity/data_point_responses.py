@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import TypedDict
+from typing import NotRequired, TypedDict  # fork-provider: coros
 
 from pydantic import BaseModel
 
@@ -65,6 +65,7 @@ class ActiveMinutesResult(TypedDict):
     device_model: str | None
     active_minutes: int
     tracked_minutes: int
+    sharing_group: NotRequired[str]  # fork-provider: coros
     sedentary_minutes: int
 
 
@@ -77,3 +78,4 @@ class IntensityMinutesResult(TypedDict):
     light_minutes: int
     moderate_minutes: int
     vigorous_minutes: int
+    sharing_group: NotRequired[str]  # fork-provider: coros

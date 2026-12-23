@@ -45,6 +45,7 @@ from app.repositories.repositories import (
     source_filter_conditions,
     utc_bucket_start,
 )
+from app.repositories.unshared_sources import UNSHARED_PROVIDERS  # fork-provider: coros
 from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import (
     ComputedBy,
@@ -97,7 +98,13 @@ _NIGHT_FROM_SAMPLES = text("""
         (SELECT avg(s.value) FROM data_source other
          JOIN series_sample s ON s.data_source_id = other.id AND s.series_type_definition_id = m.type_id
             AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime
-         WHERE other.user_id = own.user_id AND other.id <> own.id)
+         -- fork-provider: coros
+         WHERE other.user_id = own.user_id AND other.id <> own.id
+           AND (other.provider = own.provider OR (
+               own.provider <> ALL(CAST(:unshared AS text[]))
+               AND other.provider <> ALL(CAST(:unshared AS text[]))
+           )))
+         -- end fork-provider: coros
     ) AS avg
     FROM unnest(CAST(:record_ids AS uuid[]), CAST(:type_ids AS integer[])) AS m(record_id, type_id)
     JOIN event_record er ON er.id = m.record_id
@@ -1719,7 +1726,13 @@ class EventRecordRepository(
         missing = {(record_id, type_id) for record_id in record_ids for type_id in type_ids} - set(averages)
         if missing:
             pairs = sorted(missing)
-            params = {"record_ids": [r for r, _ in pairs], "type_ids": [t for _, t in pairs]}
+            # fork-provider: coros
+            params = {
+                "record_ids": [r for r, _ in pairs],
+                "type_ids": [t for _, t in pairs],
+                "unshared": list(UNSHARED_PROVIDERS),
+            }
+            # end fork-provider: coros
             # The planner prices the correlated batch high enough to JIT-compile it; compilation costs
             # far more than the short index ranges the query actually reads.
             db_session.execute(text("SET LOCAL jit = off"))
