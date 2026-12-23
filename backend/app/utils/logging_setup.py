@@ -18,14 +18,16 @@ import re
 import sys
 import threading
 import traceback
+import warnings
 from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from types import TracebackType
-from typing import Any
+from typing import Any, TextIO
 from uuid import UUID
 
+from celery.app.trace import LOG_FAILURE, LOG_IGNORED, LOG_RECEIVED, LOG_REJECTED, LOG_RETRY, LOG_SUCCESS
 from celery.utils.log import LoggingProxy
 from psycopg import Error as PsycopgError
 from sqlalchemy.exc import StatementError
@@ -75,10 +77,11 @@ def _exception_type(record: logging.LogRecord) -> type[BaseException] | None:
 
 
 # Values after these markers can include arbitrary quoting, line breaks and
-# truncated reprs. Never try to find the end of a value in untrusted text.
+# truncated reprs. Match driver errors only at an exception delimiter so
+# logger names (psycopg.pool) and source paths (psycopg.py) survive.
 _UNSAFE_TAIL = re.compile(
     r"\[parameters:|DETAIL:|Failing row contains|input_value\s*=|"
-    r"\b(?:ERROR|FATAL):|\b(?:psycopg\w*|asyncpg)(?:\.\w+)+\)?\s*:?"
+    r"\b(?:ERROR|FATAL):|\b(?:psycopg\w*|asyncpg)(?:\.\w+)+(?:\)|\s*:)"
     r"|\b(?:invalid input syntax for type|invalid byte sequence|malformed array literal|"
     r"duplicate key value|new row for relation|value too long for type)\b",
     re.IGNORECASE,
@@ -133,18 +136,14 @@ _DROPPED_FIELDS = frozenset(
     ]
 )
 _SCALARS = (str, int, float, bool, UUID, date, time, timedelta, Decimal, Enum)
-_CELERY_PAYLOAD_ARGS = frozenset(
-    {
-        "return_value",
-        "args",
-        "kwargs",
-        "argsrepr",
-        "kwargsrepr",
-        "body",
-        "headers",
-        "exc",
-        "traceback",
-    }
+_UVICORN_LIFECYCLE = (
+    "Waiting for application startup.",
+    "Application startup complete.",
+    "Waiting for application shutdown.",
+    "Application shutdown complete.",
+    "Shutting down",
+    "Application startup failed. Exiting.",
+    "Application shutdown failed. Exiting.",
 )
 
 
@@ -224,41 +223,82 @@ def _thread_hook(args: threading.ExceptHookArgs) -> None:
         _exception_hook(args.exc_type, args.exc_value, args.exc_traceback)
 
 
-def _celery_message(record: logging.LogRecord) -> str:
+def _show_warning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    file: TextIO | None = None,
+    line: str | None = None,
+) -> None:
+    # Never invoke formatwarning: both the message and the source may contain input.
+    stream = file or sys.stderr
+    if isinstance(stream, LoggingProxy):
+        stream = sys.__stderr__
+    print(f"{filename}:{lineno}: {category.__name__}", file=stream)
+
+
+def _capture_warnings(capture: bool) -> None:
+    # Celery calls captureWarnings(True) *after* setup_logging. Both standard
+    # routes format the warning before the logger can discard its message.
+    warnings.showwarning = _show_warning  # ty: ignore[invalid-assignment]
+
+
+def _celery_message(record: logging.LogRecord) -> str | None:
     # Consumer diagnostics use positional arguments including the *entire*
     # broker message. Only unregistered tasks supply a separate headers map.
     args = record.args
     if record.name.startswith("celery.worker.consumer") and record.levelno >= logging.WARNING:
-        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], dict):
+        if (
+            record.funcName == "on_unknown_task"
+            and isinstance(args, tuple)
+            and len(args) >= 3
+            and isinstance(args[2], dict)
+        ):
             headers = args[2]
             return f"Received unregistered task {headers.get('task')}[{headers.get('id')}]"
         return f"Celery consumer message rejected ({record.funcName})"
     if record.name == "celery.redirected":
         # LoggingProxy passes one already formatted (possibly partial) line at a time.
         return "Celery redirected output omitted"
-    if isinstance(args, Mapping) and _CELERY_PAYLOAD_ARGS.intersection(args):
+    if record.name == "celery.apps.worker" and record.msg == "%s ready." and isinstance(args, tuple) and len(args) == 1:
+        return f"{args[0]} ready."
+    # Project only known task templates. Never format the attached payload,
+    # even when the library adds new fields to its context.
+    if (
+        record.name in ("celery.worker.strategy", "celery.app.trace")
+        and record.msg in (LOG_RECEIVED, LOG_SUCCESS, LOG_FAILURE, LOG_REJECTED, LOG_RETRY, LOG_IGNORED)
+        and isinstance(args, Mapping)
+    ):
         task = f"Task {args.get('name')}[{args.get('id')}]"
-        if "return_value" in args:
+        if record.msg == LOG_RECEIVED:
+            return f"{task} received"
+        if record.msg == LOG_SUCCESS:
             return f"{task} succeeded in {args.get('runtime')}s: <omitted>"
         return f"{task} failed" if "exc" in args else task
-    if record.name == "celery.app.trace" or record.exc_info or record.levelno != logging.INFO:
+    if record.name == "celery.app.trace":
         return "Celery diagnostic"
-    return record.getMessage()
+    return None
 
 
 def safe_message(record: logging.LogRecord) -> str:
-    if record.name.startswith(("celery", "kombu", "billiard")):
-        return scrub_text(_celery_message(record))
     if isinstance(record.msg, BaseException):
         return type(record.msg).__name__
-    if not getattr(record, STRUCTURED, None):
-        if record.exc_info or record.exc_text or record.name == "asyncio":
-            return kind.__name__ if (kind := _exception_type(record)) else "Library exception"
-        if record.name.startswith(("httpx", "httpcore", "urllib3", "sqlalchemy", "uvicorn.access")):
-            return "Library request"
-        if record.name.startswith("uvicorn") and (record.args or record.levelno >= logging.WARNING):
-            return "ASGI diagnostic"
-    return scrub_text(record.getMessage())
+    if from_app_code(record) and (getattr(record, STRUCTURED, None) or not (record.exc_info or record.exc_text)):
+        return scrub_text(record.getMessage())
+    if record.name.startswith("celery") and (diagnostic := _celery_message(record)):
+        return scrub_text(diagnostic)
+    if record.exc_info or record.exc_text:
+        return kind.__name__ if (kind := _exception_type(record)) else "Library exception"
+    if record.name == "py.warnings" or not isinstance(record.msg, str):
+        return record.funcName or "<unknown>"
+    if record.name in ("uvicorn", "uvicorn.error") and record.msg in _UVICORN_LIFECYCLE:
+        return record.msg
+    # Library arguments may be whole requests. A warning without arguments
+    # may already have interpolated a value, so keep only its call site.
+    if not record.args and record.levelno >= logging.WARNING:
+        return record.funcName or "<unknown>"
+    return scrub_text(record.msg)
 
 
 class SafeFormatter(logging.Formatter):
@@ -418,6 +458,8 @@ def configure_logging() -> None:
     does the Celery ``setup_logging`` signal after it set up the ``celery`` logger.
     """
     otel.check_dependencies()
+    logging.captureWarnings = _capture_warnings  # ty: ignore[invalid-assignment]
+    _capture_warnings(True)
     sys.excepthook = _exception_hook
     threading.excepthook = _thread_hook
     # StreamHandler.handleError otherwise dumps the original msg and args on stderr.

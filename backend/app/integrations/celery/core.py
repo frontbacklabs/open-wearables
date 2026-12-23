@@ -2,6 +2,7 @@ import logging
 import socket
 import ssl
 import sys
+from collections.abc import Mapping
 from logging import LogRecord, StreamHandler, getLogger
 from typing import Any, cast
 
@@ -41,8 +42,7 @@ class _WebhookTraceFilter(logging.Filter):
     def filter(self, record: LogRecord) -> bool:
         if record.levelno >= logging.ERROR:
             return True
-        msg = record.getMessage()
-        return CeleryTask.EMIT_WEBHOOK_EVENT not in msg
+        return not isinstance(record.args, Mapping) or record.args.get("name") != CeleryTask.EMIT_WEBHOOK_EVENT
 
 
 @signals.setup_logging.connect

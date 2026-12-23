@@ -3,8 +3,10 @@
 import ast
 import json
 import logging
+import re
 import sys
 import threading
+import warnings
 from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
@@ -15,11 +17,12 @@ from uuid import uuid4
 import httpx
 import pytest
 from celery import Celery
+from celery.app.trace import LOG_RECEIVED, LOG_SUCCESS
 from celery.utils.log import LoggingProxy
 from celery.worker.consumer.consumer import Consumer
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from pytest_mock import MockerFixture
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -59,6 +62,8 @@ def output(
     monkeypatch.setattr(settings, "log_format", request.param)
     monkeypatch.setattr(settings, "log_level", None)
     monkeypatch.setattr(logging, "raiseExceptions", True)
+    monkeypatch.setattr(warnings, "showwarning", warnings.showwarning)
+    monkeypatch.setattr(logging, "captureWarnings", logging.captureWarnings)
     monkeypatch.setattr(sys, "excepthook", sys.__excepthook__)
     monkeypatch.setattr(threading, "excepthook", threading.__excepthook__)
     for name in (
@@ -132,6 +137,102 @@ def test_renderer() -> None:
         "raise ValueError(MARKER)",
     ):
         assert part in rendered
+
+
+@pytest.mark.filterwarnings("always::UserWarning")
+def test_serializer_warning(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    class Sample(BaseModel):
+        hr: int
+
+    logs = start_logs()
+    for capture in (None, True, False, True):
+        # Celery enables warning capture after running our setup_logging receiver.
+        if capture is not None:
+            logging.captureWarnings(capture)
+        Sample.model_construct(hr=MARKER).model_dump_json()
+        line = checked(logs)
+        assert re.fullmatch(r".+\.py:\d+: UserWarning\n", line)
+    warnings.showwarning(UserWarning(MARKER), UserWarning, "probe.py", 12, line=MARKER)
+    assert checked(logs) == "probe.py:12: UserWarning\n"
+
+
+def test_warning_logger(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    warning_logger = logging.getLogger("py.warnings")
+    warning_logger.warning("%s", MARKER)
+    preformatted = f"invalid {MARKER}"
+    warning_logger.warning(preformatted)
+    line = checked(logs)
+    assert "py.warnings" in line
+    assert "test_warning_logger" in line
+    assert "%s" not in line
+
+
+def test_library_arguments(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    for name in ("botocore", "redis", "invented.library", "uvicorn.error", "celery.worker", "asyncio"):
+        library = logging.getLogger(name)
+        library.warning("bad %s", MARKER)
+        library.error("bad %(field)s", {"field": MARKER})
+        line = checked(logs)
+        assert name in line
+        assert "bad %s" in line
+        assert "bad %(field)s" in line
+
+
+def test_library_preformatted(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    preformatted = f"failed {MARKER}"
+    for level in (logging.WARNING, logging.ERROR, logging.CRITICAL):
+        logging.getLogger("invented.library").log(level, preformatted)
+        line = checked(logs)
+        assert "invented.library" in line
+        assert logging.getLevelName(level) in line.upper()
+        assert "test_library_preformatted" in line
+
+
+def test_lifecycle(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    logs = start_logs()
+    for message in ("Application startup complete.", "Application shutdown complete."):
+        logging.getLogger("uvicorn.error").warning(message)
+        assert message in checked(logs)
+    logging.getLogger("celery.apps.worker").info("%s ready.", "fake-worker")
+    assert "fake-worker ready." in checked(logs)
+    context = {"name": "fake.task", "id": "task-id", "args": MARKER, "kwargs": MARKER}
+    logging.getLogger("celery.worker.strategy").info(LOG_RECEIVED, context)
+    assert "fake.task[task-id] received" in checked(logs)
+    logging.getLogger("celery.app.trace").info(LOG_SUCCESS, {**context, "runtime": 0.2, "return_value": MARKER})
+    assert "fake.task[task-id] succeeded in 0.2s" in checked(logs)
+
+
+def test_driver_diagnostics(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:
+    def fail() -> None:
+        raise RuntimeError(MARKER)
+
+    logs = start_logs()
+    driver = logging.getLogger("psycopg.pool")
+    driver.warning("pool unavailable %s", MARKER)
+    line = checked(logs)
+    assert "psycopg.pool" in line
+    assert "pool unavailable %s" in line
+    path = "/fake/sqlalchemy/dialects/postgresql/psycopg.py"
+    fail.__code__ = fail.__code__.replace(co_filename=path)
+    try:
+        fail()
+    except RuntimeError:
+        driver.exception("driver failure")
+    line = checked(logs)
+    assert path in line
+    assert "in fail" in line
+    assert "RuntimeError" in line
+    for prefix in (
+        "psycopg.errors.InvalidTextRepresentation: ",
+        "(psycopg.errors.CheckViolation) ",
+        "asyncpg.DataError: ",
+    ):
+        message = prefix + MARKER
+        logger.info(message)
+        assert "[Filtered]" in checked(logs)
 
 
 def test_handlers(start_logs: Callable[[], pytest.CaptureFixture[str]]) -> None:

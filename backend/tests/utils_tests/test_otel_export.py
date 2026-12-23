@@ -230,7 +230,7 @@ class TestStdlibExport:
             uvicorn_logger.propagate = propagate
 
         [item] = _exported(exporter)
-        assert item.log_record.body == "ASGI diagnostic"
+        assert item.log_record.body == "Application startup complete."
         assert "color_message" not in _attributes(item)
 
     def test_opentelemetry_own_logs_are_not_exported(self, exporter: Any) -> None:

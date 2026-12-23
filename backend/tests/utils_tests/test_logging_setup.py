@@ -225,7 +225,7 @@ class TestLegacyOutputUnchanged:
             if "library.check" in line or "structured line" in line or "plain app" in line
         ]
         assert len(lines) == 3, result.stdout
-        assert re.fullmatch(r"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} - library\.check\] \(INFO\) stdlib line", lines[0])
+        assert re.fullmatch(r"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} - library\.check\] \(INFO\) stdlib %s", lines[0])
         assert re.fullmatch(
             r'\{"timestamp": "[^"]+", "level": "info", "message": "structured line", "provider": null\}', lines[1]
         )
@@ -438,8 +438,9 @@ class TestLogLevel:
             logging.getLogger("library.test_logging").error("library error")
 
         out = capsys.readouterr().out
-        assert "httpx warning" not in out
-        assert "library error" in out
+        assert "httpx" not in out
+        assert "library.test_logging" in out
+        assert "test_applies_to_loggers_with_their_own_level" in out
 
 
 class TestSettings:
