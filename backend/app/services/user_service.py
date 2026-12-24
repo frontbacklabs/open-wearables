@@ -31,6 +31,7 @@ from app.services.services import AppService
 from app.services.sync_coordination import release_stale_primary
 from app.services.user_connection_service import user_connection_service
 from app.utils.exceptions import ConflictError, ResourceNotFoundError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -107,7 +108,7 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
                     "Failed to deregister user",
                     user_id=user.id,
                     provider=connection.provider,
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         # Release any Redis locks held by this user before DB deletion.
@@ -122,7 +123,7 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
             logger.warning(
                 "Failed to release Redis locks on user deletion",
                 user_id=user.id,
-                error=str(e),
+                error=describe_error(e),
             )
 
         user_id = user.id
@@ -139,7 +140,9 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
         try:
             release_app_seat.apply_async(args=[str(user_id)])
         except Exception as e:
-            logger.warning("Failed to schedule app seat release on user deletion", user_id=user_id, error=str(e))
+            logger.warning(
+                "Failed to schedule app seat release on user deletion", user_id=user_id, error=describe_error(e)
+            )
 
     def get_detail(
         self,

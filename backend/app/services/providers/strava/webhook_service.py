@@ -22,6 +22,7 @@ from app.schemas.responses.incoming_webhooks import (
     WebhookSubscriptionStatus,
 )
 from app.services.providers.templates.base_webhook_service import BaseWebhookService
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import callback_url as build_callback_url
 from app.utils.webhook_callback import redact_callback_url
@@ -85,7 +86,7 @@ class StravaWebhookService(BaseWebhookService):
                     "Failed to list existing Strava subscriptions",
                     provider="strava",
                     action="strava_webhook_subscription_list_error",
-                    error=self._error_message(e),
+                    error=describe_error(e),
                 )
                 return [{"status": "error", "error": self._error_message(e)}]
 
@@ -122,7 +123,7 @@ class StravaWebhookService(BaseWebhookService):
                         provider="strava",
                         action="strava_webhook_subscription_delete_error",
                         subscription_id=sub_id,
-                        error=self._error_message(e),
+                        error=describe_error(e),
                         status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
                     )
                     return [{"subscription_id": sub_id, "status": "error", "error": self._error_message(e)}]
@@ -158,7 +159,7 @@ class StravaWebhookService(BaseWebhookService):
                     "Failed to create Strava webhook subscription",
                     provider="strava",
                     action="strava_webhook_subscription_create_error",
-                    error=str(e),
+                    error=describe_error(e),
                     status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
                 )
                 return [{"status": "error", "error": str(e)}]
@@ -195,7 +196,7 @@ class StravaWebhookService(BaseWebhookService):
                         "Failed to parse Strava webhook subscription",
                         provider="strava",
                         action="strava_webhook_subscription_parse_error",
-                        error=str(ve),
+                        error=describe_error(ve),
                     )
             return result
 
@@ -217,7 +218,7 @@ class StravaWebhookService(BaseWebhookService):
                 provider="strava",
                 action="strava_webhook_subscription_delete_error",
                 subscription_id=subscription_id,
-                error=self._error_message(e),
+                error=describe_error(e),
                 status_code=e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None,
             )
             return WebhookOperationResult(

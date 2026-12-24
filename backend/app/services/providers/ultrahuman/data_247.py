@@ -26,6 +26,7 @@ from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
 from app.utils.conversion import as_int, seconds_to_minutes
 from app.utils.exceptions import ProviderConnectionError, ProviderError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -120,7 +121,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                 provider="ultrahuman",
                 task="fetch_daily_metrics",
                 date=date_str,
-                error=e.detail,
+                error=describe_error(e),
             )
             raise
         except ProviderError as e:
@@ -131,7 +132,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                     task="fetch_daily_metrics",
                     date=date_str,
                     upstream_status=e.upstream_status,
-                    error=e.detail,
+                    error=describe_error(e),
                 )
                 raise
             # Recoverable errors - log and continue with next day
@@ -141,7 +142,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                 task="fetch_daily_metrics",
                 date=date_str,
                 upstream_status=e.upstream_status,
-                error=e.detail,
+                error=describe_error(e),
             )
             return []
         except Exception as e:
@@ -151,7 +152,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                 provider="ultrahuman",
                 task="fetch_daily_metrics",
                 date=date_str,
-                error=str(e),
+                error=describe_error(e),
             )
             return []
 
@@ -493,7 +494,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                         series=key,
                         user_id=str(user_id),
                         recorded_at=recorded_at_str or "unknown time",
-                        error=str(e),
+                        error=describe_error(e),
                     )
 
         return samples

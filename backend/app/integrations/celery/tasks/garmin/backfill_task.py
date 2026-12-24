@@ -63,6 +63,7 @@ from app.services.sync_status_service import (
     emit_sync_started,
     last_backfill_requested_until,
 )
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -101,7 +102,7 @@ def _release_shared_backfill_primary(user_id: str, *, overall_status: SyncStatus
             "Failed to notify backfill secondaries; proceeding with lock release",
             provider="garmin",
             user_id=user_id,
-            error=str(exc),
+            error=describe_error(exc),
         )
 
     release_primary_for_user("garmin", provider_user_id, user_id, scope="backfill")
@@ -125,7 +126,7 @@ def start_full_backfill(user_id: str, since: str | None = None) -> dict[str, Any
         logger.error(
             "Invalid user_id",
             user_id=user_id,
-            error=str(e),
+            error=describe_error(e),
         )
         return {"error": f"Invalid user_id: {e}"}
 
@@ -261,7 +262,7 @@ def start_full_backfill(user_id: str, since: str | None = None) -> dict[str, Any
                 "Failed to notify linked profiles of backfill start; continuing",
                 provider="garmin",
                 user_id=user_id,
-                error=str(exc),
+                error=describe_error(exc),
             )
 
     # Check for existing state (resume detection)

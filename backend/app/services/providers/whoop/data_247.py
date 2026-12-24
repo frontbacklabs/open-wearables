@@ -33,6 +33,7 @@ from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
 from app.utils.conversion import kilojoules_to_kcal, seconds_to_minutes
 from app.utils.dates import parse_iso_datetime, to_rfc3339
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -167,7 +168,7 @@ class Whoop247Data(Base247DataTemplate):
                     provider="whoop",
                     task=task,
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
                 # Page 1 failing means we have nothing to save, so let it propagate.
                 if not all_records:
@@ -178,7 +179,7 @@ class Whoop247Data(Base247DataTemplate):
                     task=task,
                     action="whoop_api_partial_data",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
                 return all_records, True
 
@@ -400,7 +401,7 @@ class Whoop247Data(Base247DataTemplate):
                 task="save_sleep_data",
                 user_id=str(user_id),
                 sleep_id=str(sleep_id),
-                error=str(e),
+                error=describe_error(e),
             )
 
     def get_sleep_record(
@@ -447,7 +448,7 @@ class Whoop247Data(Base247DataTemplate):
                 provider="whoop",
                 task="load_single_sleep",
                 sleep_id=sleep_id,
-                error=str(e),
+                error=describe_error(e),
             )
             return 0, closed_at
 
@@ -476,7 +477,7 @@ class Whoop247Data(Base247DataTemplate):
                     provider="whoop",
                     task="load_and_save_sleep",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
         if health_scores:
             health_score_service.bulk_create(db, health_scores)
@@ -552,7 +553,7 @@ class Whoop247Data(Base247DataTemplate):
                 provider="whoop",
                 task="get_body_measurement",
                 user_id=str(user_id),
-                error=str(e),
+                error=describe_error(e),
             )
             return {}
 
@@ -617,7 +618,7 @@ class Whoop247Data(Base247DataTemplate):
                     provider="whoop",
                     task="load_and_save_body_measurement",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         # Save weight (already in kilograms) if changed
@@ -643,7 +644,7 @@ class Whoop247Data(Base247DataTemplate):
                     provider="whoop",
                     task="load_and_save_body_measurement",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         counts = WriteCounts(0, 0)
@@ -802,7 +803,7 @@ class Whoop247Data(Base247DataTemplate):
                         task="save_recovery_data",
                         user_id=str(user_id),
                         field=field_name,
-                        error=str(e),
+                        error=describe_error(e),
                     )
 
         counts = WriteCounts(0, 0)
@@ -853,7 +854,7 @@ class Whoop247Data(Base247DataTemplate):
                 provider="whoop",
                 task="load_single_recovery",
                 cycle_id=cycle_id,
-                error=str(e),
+                error=describe_error(e),
             )
             return WriteCounts(0, 0)
 
@@ -882,7 +883,7 @@ class Whoop247Data(Base247DataTemplate):
                     provider="whoop",
                     task="load_and_save_recovery",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
                 continue
             if normalized:  # Skip unscored records
@@ -906,7 +907,7 @@ class Whoop247Data(Base247DataTemplate):
                     provider="whoop",
                     task="load_and_save_recovery",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         if health_scores:
@@ -984,7 +985,7 @@ class Whoop247Data(Base247DataTemplate):
                 provider="whoop",
                 task="load_closed_cycle",
                 cycle_id=raw.get("id"),
-                error=str(e),
+                error=describe_error(e),
             )
             return 0
 
@@ -1090,7 +1091,7 @@ class Whoop247Data(Base247DataTemplate):
                     provider="whoop",
                     task="load_and_save_cycles",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         counts = WriteCounts(0, 0)

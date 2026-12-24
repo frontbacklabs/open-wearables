@@ -40,6 +40,7 @@ from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
 from app.utils.conversion import energy_difference, seconds_to_minutes
 from app.utils.dates import as_utc
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger, is_expected_error
 
 logger = get_logger(__name__)
@@ -106,7 +107,7 @@ class SensorBio247Data(Base247DataTemplate):
                 provider="sensorbio",
                 user_id=str(user_id),
                 context=context,
-                error=str(e),
+                error=describe_error(e),
             )
             return None
 
@@ -154,7 +155,7 @@ class SensorBio247Data(Base247DataTemplate):
                     provider="sensorbio",
                     task="get_sleep_data",
                     date=current_date.isoformat(),
-                    error=str(e),
+                    error=describe_error(e),
                 )
             current_date += timedelta(days=1)
 
@@ -170,7 +171,7 @@ class SensorBio247Data(Base247DataTemplate):
                 provider="sensorbio",
                 task="get_sleep_data",
                 date=day.isoformat(),
-                error=str(e),
+                error=describe_error(e),
             )
             return None
         if not isinstance(response, dict):
@@ -316,7 +317,7 @@ class SensorBio247Data(Base247DataTemplate):
                 provider="sensorbio",
                 task="save_sleep_data",
                 sleep_id=str(sleep_id),
-                error=str(e),
+                error=describe_error(e),
             )
             return False
 
@@ -335,7 +336,7 @@ class SensorBio247Data(Base247DataTemplate):
                     "Failed to save sleep data",
                     provider="sensorbio",
                     task="load_and_save_sleep",
-                    error=str(e),
+                    error=describe_error(e),
                 )
         return count
 
@@ -369,7 +370,7 @@ class SensorBio247Data(Base247DataTemplate):
                     provider="sensorbio",
                     task="get_recovery_data",
                     date=current_date.isoformat(),
-                    error=str(e),
+                    error=describe_error(e),
                 )
             current_date += timedelta(days=1)
 
@@ -444,7 +445,7 @@ class SensorBio247Data(Base247DataTemplate):
                     "Failed to bulk-save recovery metrics",
                     provider="sensorbio",
                     task="save_recovery_data",
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         health_scores: list[HealthScoreCreate] = []
@@ -494,7 +495,7 @@ class SensorBio247Data(Base247DataTemplate):
                     "Failed to bulk-save recovery health scores",
                     provider="sensorbio",
                     task="save_recovery_data",
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         return written
@@ -515,7 +516,7 @@ class SensorBio247Data(Base247DataTemplate):
                     "Failed to save recovery data",
                     provider="sensorbio",
                     task="load_and_save_recovery",
-                    error=str(e),
+                    error=describe_error(e),
                 )
         logger.info(
             "Sensor Bio recovery sync complete",
@@ -566,7 +567,7 @@ class SensorBio247Data(Base247DataTemplate):
                     "Error fetching Sensor Bio biometrics",
                     provider="sensorbio",
                     task="get_activity_samples",
-                    error=str(e),
+                    error=describe_error(e),
                 )
                 if all_samples:
                     break
@@ -629,7 +630,7 @@ class SensorBio247Data(Base247DataTemplate):
                     provider="sensorbio",
                     task="save_activity_samples",
                     count=len(all_samples),
-                    error=str(e),
+                    error=describe_error(e),
                 )
         return WriteCounts(0, 0)
 
@@ -672,7 +673,6 @@ class SensorBio247Data(Base247DataTemplate):
                     endpoint=endpoint,
                     date=current_date.isoformat(),
                     user_id=str(user_id),
-                    error=str(e),
                 )
             current_date += timedelta(days=1)
         return all_stats
@@ -757,7 +757,7 @@ class SensorBio247Data(Base247DataTemplate):
                     provider="sensorbio",
                     task="save_daily_activity",
                     count=len(samples),
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         return WriteCounts(0, 0)
@@ -783,7 +783,7 @@ class SensorBio247Data(Base247DataTemplate):
                     "Failed to save daily activity data",
                     provider="sensorbio",
                     task="load_and_save_daily_activity",
-                    error=str(e),
+                    error=describe_error(e),
                 )
         return total_count
 

@@ -7,6 +7,7 @@ from fastapi import HTTPException, Request, status
 from redis.exceptions import RedisError
 
 from app.integrations.redis_client import get_redis_client
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -30,7 +31,7 @@ def rate_limit(scope: str, limit: Callable[[], int], window_seconds: int = 60) -
             if count == 1:
                 redis.expire(key, window_seconds)
         except RedisError as exc:
-            logger.warning("Rate limiter unavailable", scope=scope, error=str(exc))
+            logger.warning("Rate limiter unavailable", scope=scope, error=describe_error(exc))
             return
 
         if count > limit():

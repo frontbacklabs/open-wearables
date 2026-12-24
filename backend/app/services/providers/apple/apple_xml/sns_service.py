@@ -14,6 +14,7 @@ from app.integrations.celery.tasks.process_aws_upload_task import process_aws_up
 from app.schemas.providers.apple.apple_xml import SNSNotification
 from app.schemas.responses.upload import UploadDataResponse
 from app.services.providers.apple.apple_xml.aws_service import get_sns_client
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -59,7 +60,6 @@ class SNSService:
                 "Untrusted signing cert URL",
                 provider="apple_xml",
                 task="sns_notification",
-                cert_url=cert_url,
             )
             return False
 
@@ -75,7 +75,7 @@ class SNSService:
                 "Failed to fetch SNS signing certificate",
                 provider="apple_xml",
                 task="sns_notification",
-                error=str(e),
+                error=describe_error(e),
             )
             return False
         except Exception as e:
@@ -83,7 +83,7 @@ class SNSService:
                 "Failed to parse SNS signing certificate or decode signature",
                 provider="apple_xml",
                 task="sns_notification",
-                error=str(e),
+                error=describe_error(e),
             )
             return False
 
@@ -132,7 +132,7 @@ class SNSService:
                 "Error confirming SNS subscription",
                 provider="apple_xml",
                 task="sns_notification",
-                error=str(e),
+                error=describe_error(e),
             )
             # The boto error names the topic ARN and account: logged above, never answered
             return UploadDataResponse(
@@ -175,7 +175,6 @@ class SNSService:
                     "No user_id found in object key",
                     provider="apple_xml",
                     task="sns_notification",
-                    object_key=object_key,
                 )
                 continue
 
@@ -190,7 +189,6 @@ class SNSService:
                 "Dispatched processing",
                 provider="apple_xml",
                 task="sns_notification",
-                object_key=object_key,
                 user_id=user_id,
             )
 

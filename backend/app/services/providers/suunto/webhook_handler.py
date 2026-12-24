@@ -33,6 +33,7 @@ from app.services.providers.suunto.workouts import SuuntoWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.exceptions import InvalidInputError, is_unique_violation
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -253,7 +254,7 @@ class SuuntoWebhookHandler(BaseWebhookHandler):
                 trace_id=trace_id,
                 workout_key=str(workout_key),
                 user_id=str(user_id),
-                error=str(exc),
+                error=describe_error(exc),
             )
             raise
 
@@ -272,7 +273,7 @@ class SuuntoWebhookHandler(BaseWebhookHandler):
                     provider="suunto",
                     trace_id=trace_id,
                     user_id=str(user_id),
-                    error=str(exc),
+                    error=describe_error(exc),
                 )
         return {"status": "saved", "saved_count": saved, "total_samples": len(samples)}
 
@@ -289,7 +290,7 @@ class SuuntoWebhookHandler(BaseWebhookHandler):
                 provider="suunto",
                 trace_id=trace_id,
                 user_id=str(user_id),
-                error=str(exc),
+                error=describe_error(exc),
             )
             raise
 
@@ -307,6 +308,6 @@ class SuuntoWebhookHandler(BaseWebhookHandler):
                     provider="suunto",
                     trace_id=trace_id,
                     user_id=str(user_id),
-                    error=str(exc),
+                    error=describe_error(exc),
                 )
         return {"status": "saved", "saved_count": saved, "total_samples": len(samples)}

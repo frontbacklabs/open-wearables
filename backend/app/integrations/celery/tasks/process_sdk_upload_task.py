@@ -213,7 +213,6 @@ def process_sdk_upload(
             user_id=user_id,
             provider=provider,
             status_code=result.get("status_code"),
-            response=result.get("response"),
             # Include counts from result if available
             records_saved=result.get("records_saved", 0),
             workouts_saved=result.get("workouts_saved", 0),

@@ -44,6 +44,7 @@ from app.services.providers.garmin.handlers.backfill import GarminBackfillServic
 from app.services.providers.garmin.oauth import GarminOAuth
 from app.services.sync_status_service import record_requested_window
 from app.utils.exceptions import ProviderConnectionError, ProviderError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -247,7 +248,7 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
                 type_trace_id=type_trace_id,
                 data_type=data_type,
                 status_code=status_code,
-                error=error,
+                error=describe_error(e),
                 user_id=user_id,
             )
             mark_type_failed(user_id, data_type, error)

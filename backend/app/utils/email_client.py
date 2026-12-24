@@ -9,6 +9,7 @@ import resend
 from pydantic import EmailStr, TypeAdapter, ValidationError
 
 from app.config import settings
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -124,7 +125,7 @@ def _send_checked(
     try:
         _send_email(to_email, subject=subject, html=html, text=text, attachments=attachments)
     except Exception as e:
-        logger.error("Failed to send email", provider="email", task=task, error=str(e))
+        logger.error("Failed to send email", provider="email", task=task, error=describe_error(e))
         return False
     return True
 

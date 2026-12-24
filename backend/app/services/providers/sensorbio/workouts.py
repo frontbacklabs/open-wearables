@@ -17,6 +17,7 @@ from app.services.event_record_service import event_record_service
 from app.services.providers.api_client import make_authenticated_request
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.raw_payload_storage import store_raw_payload
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -139,14 +140,14 @@ class SensorBioWorkouts(BaseWorkoutsTemplate):
                     "Error fetching Sensor Bio workout data",
                     provider="sensorbio",
                     task="get_workouts",
-                    error=str(e),
+                    error=describe_error(e),
                 )
                 if all_workouts:
                     logger.warning(
                         "Returning partial workout data due to error",
                         provider="sensorbio",
                         task="get_workouts",
-                        error=str(e),
+                        error=describe_error(e),
                     )
                     break
                 raise

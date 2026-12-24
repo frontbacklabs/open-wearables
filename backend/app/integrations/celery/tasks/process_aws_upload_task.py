@@ -246,7 +246,6 @@ def _process_aws_upload(bucket_name: str, object_key: str, user_id: str) -> dict
             "S3 client unavailable in process_aws_upload task",
             exc_info=err,
             bucket_name=bucket_name,
-            object_key=object_key,
             user_id=user_id,
         )
         raise err

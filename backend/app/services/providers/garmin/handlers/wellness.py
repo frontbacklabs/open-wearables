@@ -15,6 +15,7 @@ from app.services.providers.garmin.backfill_state import get_trace_id
 from app.services.providers.garmin.data_247 import Garmin247Data
 from app.services.sync_status_service import emit_sync_completed, new_run_id
 from app.utils.context import sync_run_context
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -128,7 +129,7 @@ def process_wellness_items(
                 trace_id=trace_id,
                 summary_type=summary_type,
                 user_id=str(uid),
-                error=str(e),
+                error=describe_error(e),
             )
             errors.append(f"{summary_type} error: {e}")
 

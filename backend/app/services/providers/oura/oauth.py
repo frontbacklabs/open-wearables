@@ -12,6 +12,7 @@ from app.schemas.model_crud.credentials import (
 )
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.utils.exceptions import ProviderError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -66,7 +67,7 @@ class OuraOAuth(BaseOAuthTemplate):
             logger.error(
                 "Oura API connection error fetching user info",
                 action="oura_connection_error",
-                error=str(e),
+                error=describe_error(e),
             )
             return {"user_id": None, "username": None}
 

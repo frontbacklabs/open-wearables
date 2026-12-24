@@ -23,7 +23,6 @@ class PresignedURLService:
             "Generated Apple XML file key",
             provider="apple_xml",
             action="file_key_generated",
-            file_key=file_key,
         )
         return file_key
 
@@ -88,7 +87,6 @@ class PresignedURLService:
                 provider="apple_xml",
                 action="presigned_post_generated",
                 bucket=bucket,
-                file_key=file_key,
             )
 
             return PresignedURLResponse(

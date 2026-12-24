@@ -46,6 +46,7 @@ from app.services.providers.oura.workouts import OuraWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.exceptions import InvalidInputError, WebhookVerificationError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import LogContext, get_logger
 
 logger = get_logger(__name__)
@@ -189,7 +190,7 @@ class OuraWebhookHandler(BaseWebhookHandler):
                 trace_id=trace_id,
                 provider_user_id=payload.get("user_id", "unknown"),
                 data_type=payload.get("data_type", "unknown"),
-                error=str(exc),
+                error=describe_error(exc),
             )
             return {"status": "error", "error": f"Invalid payload: {exc}"}
 

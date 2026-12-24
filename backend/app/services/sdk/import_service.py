@@ -57,6 +57,7 @@ from app.schemas.responses.upload import UploadDataResponse
 from app.services.event_record_service import event_record_service
 from app.services.timeseries_service import timeseries_service
 from app.utils.dates import window_seconds
+from app.utils.logging_setup import validation_rules
 from app.utils.structured_logging import get_logger
 from app.utils.units import BloodGlucoseUnit, EnergyUnit, UnitConverter, VolumeUnit
 
@@ -162,11 +163,12 @@ def _sends_fraction_percentages(provider: str | None, sdk_version: str | None) -
 
 
 class InvalidRecord(TypedDict):
-    """A single record dropped by per-record validation (PII-free — only the location, no values)."""
+    """A rejected record. Only location and rule codes may be used for logging."""
 
     collection: str  # "records" | "sleep" | "workouts"
     index: int
     loc: str
+    rules: list[str]
     msg: str | None
     type: str | None
 
@@ -192,7 +194,7 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
     """Parse a raw payload into a SyncRequest, salvaging valid records when items fail.
 
     Fast path validates in one shot. On failure, valid records are kept and the per-item
-    failures returned (PII-free: loc/msg/type). Raises ValidationError when the envelope or
+    failures returned (loc/msg/type). Raises ValidationError when the envelope or
     a container shape is invalid — nothing salvageable, so the batch is rejected (400).
     """
     try:
@@ -221,6 +223,7 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
                         "index": idx,
                         "loc": ".".join(str(x) for x in err.get("loc", [])),
                         "msg": err.get("msg"),
+                        "rules": validation_rules(exc),
                         "type": err.get("type"),
                     }
                 )
@@ -924,8 +927,16 @@ class ImportService:
             dropped = saved_counts.get("dropped") or []
             if dropped:
                 # Partial success: some records failed per-record validation. The good
-                # ones are already saved above; report the exact field errors to Sentry
-                # (PII-free: loc/msg/type) so we keep full visibility into what was lost.
+                # ones are already saved above. A validator message can echo a rejected value.
+                first_record = dropped[0]
+                first_loc = f"{first_record['collection']}[{first_record['index']}]"
+                if first_record["loc"]:
+                    first_loc += f".{first_record['loc']}"
+                rules = [
+                    f"{record['collection']}[{record['index']}].{rule}"
+                    for record in dropped
+                    for rule in record["rules"]
+                ]
                 with sentry_sdk.push_scope() as scope:
                     scope.set_level("warning")
                     scope.set_context(
@@ -935,17 +946,10 @@ class ImportService:
                             "user_id": user_id,
                             "provider": provider,
                             "dropped_count": len(dropped),
-                            "errors": dropped[:20],
+                            "errors": rules[:20],
                         },
                     )
                     sentry_sdk.capture_message(f"{provider} SDK payload: dropped invalid records, kept the rest")
-                # Compose the full location (collection[index].field) so the log one-liner
-                # says which record failed, not just the field — the per-record `loc` is
-                # relative to a single record. The full breakdown is in the Sentry context.
-                first = dropped[0]
-                first_loc = f"{first['collection']}[{first['index']}]"
-                if first.get("loc"):
-                    first_loc += f".{first['loc']}"
                 logger.warning(
                     "SDK dropped invalid records",
                     provider=f"{provider}",
@@ -953,8 +957,9 @@ class ImportService:
                     batch_id=batch_id,
                     user_id=user_id,
                     dropped_count=len(dropped),
+                    errors=rules,
                     first_error_loc=first_loc,
-                    first_error_msg=first["msg"],
+                    first_error_type=first_record["type"],
                 )
 
             return UploadDataResponse(
@@ -980,9 +985,6 @@ class ImportService:
             # load_data and handled above as a partial success. Report + 400 the whole batch.
             errors = e.errors()
             first = errors[0] if errors else {}
-            # Drop `input` (raw record value — may contain health data/PII) and `url`
-            # before sending to Sentry; keep loc/msg/type. Preserve the 20-error cap.
-            safe_errors = [{k: v for k, v in err.items() if k not in ("input", "url")} for err in errors[:20]]
             logger.error(
                 "SDK payload validation failed",
                 exc_info=e,
@@ -991,9 +993,9 @@ class ImportService:
                 batch_id=batch_id,
                 user_id=user_id,
                 error_count=len(errors),
-                errors=safe_errors,
-                first_error_loc=".".join(str(x) for x in first.get("loc", [])),
-                first_error_msg=first.get("msg"),
+                errors=validation_rules(e),
+                first_error_loc=".".join(map(str, first.get("loc", []))),
+                first_error_type=first.get("type"),
             )
             return UploadDataResponse(
                 status_code=400,

@@ -6,6 +6,7 @@ from app.config import settings
 from app.schemas.auth import AuthenticationMethod
 from app.schemas.model_crud.credentials import OAuthTokenResponse, ProviderCredentials, ProviderEndpoints
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -72,7 +73,7 @@ class SensorBioOAuth(BaseOAuthTemplate):
                 provider="sensorbio",
                 task="get_provider_user_info",
                 user_id=user_id,
-                error=str(e),
+                error=describe_error(e),
             )
             return {"user_id": None, "username": None}
         except Exception as e:
@@ -81,6 +82,6 @@ class SensorBioOAuth(BaseOAuthTemplate):
                 provider="sensorbio",
                 task="get_provider_user_info",
                 user_id=user_id,
-                error=str(e),
+                error=describe_error(e),
             )
             return {"user_id": None, "username": None}

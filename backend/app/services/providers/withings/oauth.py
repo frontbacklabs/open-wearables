@@ -21,6 +21,7 @@ from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.withings.handlers.errors import withings_token_error
 from app.services.providers.withings.webhook_service import WithingsWebhookService
 from app.utils.exceptions import ProviderError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -91,7 +92,7 @@ class WithingsOAuth(BaseOAuthTemplate):
                 provider=self.provider_name,
                 task=task,
                 status_code=e.response.status_code,
-                response_body=e.response.text,
+                error=describe_error(e),
             )
             raise withings_token_error(
                 task=task,
@@ -103,7 +104,7 @@ class WithingsOAuth(BaseOAuthTemplate):
                 "Token request failed",
                 provider=self.provider_name,
                 task=task,
-                error=str(e),
+                error=describe_error(e),
             )
             raise ProviderError(self.provider_name, "Withings token request failed") from e
 
@@ -162,7 +163,7 @@ class WithingsOAuth(BaseOAuthTemplate):
                 "Withings notify subscription scheduling failed",
                 provider=self.provider_name,
                 user_id=str(user_id),
-                error=str(e),
+                error=describe_error(e),
             )
 
     def deregister_user(self, access_token: str, provider_user_id: str | None = None) -> None:

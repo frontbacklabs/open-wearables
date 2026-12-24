@@ -21,6 +21,7 @@ from app.services.providers.withings.handlers.rpc_client import paginate
 from app.services.providers.withings.handlers.timezone import zone_offset_at
 from app.services.providers.withings.sync_issue import standalone_pull  # fork: withings-plus-required
 from app.utils.context import successful_workouts_var  # fork: withings-plus-required
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -90,7 +91,7 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                 "Unparseable Withings workout date; falling back to the default window",
                 provider="withings",
                 action="workout_date_parse_failed",
-                value=str(value),
+                value_type=type(value).__name__,
             )
             return None
 
@@ -166,7 +167,7 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                     provider=self.provider_name,
                     action="workout_validation_failed",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
                 skipped += 1
                 continue
@@ -182,7 +183,6 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                     provider=self.provider_name,
                     action="workout_category_unknown",
                     user_id=str(user_id),
-                    category_id=workout.category,
                 )
                 warned_unknown_categories.add(workout.category)
             try:
@@ -194,7 +194,7 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                     action="workout_normalization_failed",
                     user_id=str(user_id),
                     workout_id=workout.id,
-                    error=str(e),
+                    error=describe_error(e),
                 )
                 skipped += 1
                 continue

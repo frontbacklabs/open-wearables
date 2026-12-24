@@ -29,6 +29,7 @@ from app.services.providers.templates.base_webhook_service import BaseWebhookSer
 from app.services.providers.withings.handlers.applis import SUBSCRIBED_APPLIS
 from app.services.providers.withings.handlers.rpc_client import withings_request
 from app.utils.exceptions import ProviderAuthRejectedError, ReauthRequiredError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import provider_webhook_url
 
@@ -255,14 +256,12 @@ class WithingsWebhookService(BaseWebhookService):
             try:
                 profiles.append(WithingsNotifyProfile.model_validate(raw_profile))
             except ValidationError as exc:
-                callback_url = raw_profile.get("callbackurl") if isinstance(raw_profile, dict) else None
                 logger.warning(
                     "Skipping invalid Withings notify profile",
                     provider="withings",
                     action="notify_profile_validation_failed",
                     user_id=str(user_id),
-                    error=exc.errors(include_input=False),
-                    callback_url=_redact(callback_url) if isinstance(callback_url, str) else None,
+                    error=describe_error(exc),
                 )
         return profiles
 

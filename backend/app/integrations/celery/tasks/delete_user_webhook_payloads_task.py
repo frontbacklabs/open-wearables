@@ -70,7 +70,6 @@ def delete_user_webhook_payloads(self: Any, user_id: str) -> dict[str, Any]:
                 exc_info=exc,
                 user_id=user_id,
                 app_id=app_id,
-                error=str(exc),
             )
             errors.append(app_id)
 

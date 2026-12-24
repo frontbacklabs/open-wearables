@@ -17,6 +17,7 @@ from app.constants.celery_tasks import CeleryTask
 from app.database import SessionLocal
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.withings.webhook_service import WithingsWebhookService
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -48,7 +49,7 @@ def sync_user_subscriptions(self: Task, user_id: str) -> dict:
             "Withings user subscription sync failed, scheduling retry",
             provider="withings",
             user_id=user_id,
-            error=str(exc),
+            error=describe_error(exc),
             attempt=self.request.retries,
             max_retries=self.max_retries,
         )
@@ -60,7 +61,8 @@ def sync_user_subscriptions(self: Task, user_id: str) -> dict:
             "Withings user subscription sync had failures",
             provider="withings",
             user_id=user_id,
-            failed_items=failed,
+            failed_items=[item["appli"] for item in failed if "appli" in item],
+            failed_count=len(failed),
             attempt=self.request.retries,
             max_retries=self.max_retries,
         )
@@ -71,6 +73,6 @@ def sync_user_subscriptions(self: Task, user_id: str) -> dict:
         "Withings user subscriptions synced",
         provider="withings",
         user_id=user_id,
-        results=results,
+        results=[f"{item.get('appli', 'subscription')}: {item.get('status', 'unknown')}" for item in results],
     )
     return {"provider": "withings", "user_id": user_id, "results": results}

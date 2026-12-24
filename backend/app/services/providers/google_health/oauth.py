@@ -13,6 +13,7 @@ from app.schemas.model_crud.credentials import (
     ProviderEndpoints,
 )
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -97,6 +98,6 @@ class GoogleOAuth(BaseOAuthTemplate):
                 task="get_provider_user_info",
                 user_id=user_id,
                 field=field,
-                error=str(e),
+                error=describe_error(e),
             )
             return None

@@ -25,6 +25,7 @@ from app.schemas.providers.mobile_sdk import (
     SyncRequestData,
 )
 from app.utils.dates import window_seconds
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 from app.utils.units import EnergyUnit, UnitConverter
 
@@ -120,7 +121,7 @@ class XMLService:
                 "Failed to parse decimal value for metric type",
                 provider="apple_xml",
                 metric_type=metric_type,
-                error=str(e),
+                error=describe_error(e),
             )
             return None
 
@@ -202,7 +203,7 @@ class XMLService:
                 "Failed to parse date for metric type",
                 provider="apple_xml",
                 metric_type=metric_type,
-                error=str(e),
+                error=describe_error(e),
             )
             self.stats.records.skip(f"invalid_date:{metric_type}")
             return None
@@ -424,7 +425,7 @@ class XMLService:
                             logger.warning(
                                 "Skipping sleep record with unsupported stage",
                                 provider="apple_xml",
-                                sleep_stage=record.get("value"),
+                                stage_present="value" in record,
                             )
                             self.stats.sleep.skip(f"unknown_sleep_stage:{record.get('value')}")
                         elem.clear()
@@ -441,7 +442,7 @@ class XMLService:
                         "Unexpected error parsing record - skipping",
                         provider="apple_xml",
                         metric_type=metric_type,
-                        error=str(e),
+                        error=describe_error(e),
                     )
                     self.stats.records.skip(f"unexpected_error:{type(e).__name__}")
                 finally:
@@ -476,12 +477,10 @@ class XMLService:
                     self.stats.workouts.mark_processed()
                 except Exception as e:
                     # Catch any unexpected errors to prevent entire import from failing
-                    workout_type = elem.attrib.get("workoutActivityType", "unknown")
                     logger.warning(
                         "Unexpected error parsing workout - skipping",
                         provider="apple_xml",
-                        workout_type=workout_type,
-                        error=str(e),
+                        error=describe_error(e),
                     )
                     self.stats.workouts.skip(f"unexpected_error:{type(e).__name__}")
                 finally:
@@ -531,11 +530,20 @@ class XMLService:
             )
 
             # Log breakdown of skip reasons
-            for type, reasons in self.stats.get_skip_summary().items():
+            for skip_type, reasons in self.stats.get_skip_summary().items():
+                if skip_type == "sleep":
+                    # Keep the task's original statistics intact. Its keys include
+                    # raw stage values, so combine those counts for the log only.
+                    counts = self.stats.sleep.reasons
+                    unknown = sum(n for reason, n in counts.items() if reason.startswith("unknown_sleep_stage:"))
+                    safe = {reason: n for reason, n in counts.items() if not reason.startswith("unknown_sleep_stage:")}
+                    if unknown:
+                        safe["unknown_sleep_stage"] = unknown
+                    reasons = ", ".join(f"{reason}: {n}" for reason, n in sorted(safe.items()))
                 logger.warning(
                     "Skipped items during XML import",
                     provider="apple_xml",
                     task="process_xml_upload",
-                    skip_type=type,
+                    skip_type=skip_type,
                     reasons=reasons,
                 )

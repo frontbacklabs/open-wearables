@@ -49,6 +49,7 @@ from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_fit_file
 from app.utils.conversion import seconds_to_minutes, sum_optional, to_decimal
 from app.utils.dates import offset_to_iso
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -194,7 +195,7 @@ class Garmin247Data(Base247DataTemplate):
                     endpoint=endpoint,
                     chunk_start=current_start.isoformat(),
                     chunk_end=current_end.isoformat(),
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
             current_start = current_end
@@ -235,7 +236,7 @@ class Garmin247Data(Base247DataTemplate):
                 except (KeyError, TypeError, ValueError):
                     logger.warning(
                         "Invalid sleep stage interval data",
-                        interval_data=iv,
+                        interval_type=type(iv).__name__,
                         provider="garmin",
                         task="extract_sleep_stages_from_map",
                     )
@@ -473,7 +474,7 @@ class Garmin247Data(Base247DataTemplate):
                 task="save_sleep_data",
                 user_id=str(user_id),
                 sleep_id=str(normalized_sleep["id"]),
-                error=str(e),
+                error=describe_error(e),
             )
 
     # -------------------------------------------------------------------------
@@ -1006,7 +1007,7 @@ class Garmin247Data(Base247DataTemplate):
                         provider="garmin",
                         user_id=str(user_id),
                         offset=offset_str,
-                        error=str(e),
+                        error=describe_error(e),
                     )
 
         return samples
@@ -1136,7 +1137,7 @@ class Garmin247Data(Base247DataTemplate):
             event_record_service.create_detail(db, detail, detail_type=EventCategory.WORKOUT)
             return 1
         except Exception as e:
-            logger.debug("Activity may already exist", provider="garmin", user_id=str(user_id), error=str(e))
+            logger.debug("Activity may already exist", provider="garmin", user_id=str(user_id), error=describe_error(e))
             return 0
 
     # -------------------------------------------------------------------------
@@ -1833,7 +1834,7 @@ class Garmin247Data(Base247DataTemplate):
                                     task="process_items_batch",
                                     user_id=str(user_id),
                                     activity_id=activity_id,
-                                    error=str(e),
+                                    error=describe_error(e),
                                 )
                     case "activityFiles":
                         if item.get("fileType") != "FIT":
@@ -1871,7 +1872,7 @@ class Garmin247Data(Base247DataTemplate):
                                 task="process_items_batch",
                                 user_id=str(user_id),
                                 activity_id=activity_id,
-                                error=str(e),
+                                error=describe_error(e),
                             )
                             continue
                         store_fit_file(
@@ -1889,7 +1890,7 @@ class Garmin247Data(Base247DataTemplate):
                                 task="process_items_batch",
                                 user_id=str(user_id),
                                 activity_id=activity_id,
-                                error=str(e),
+                                error=describe_error(e),
                             )
                             continue
                         if fit_result.segments or fit_result.hr_zones or fit_result.power_zones:
@@ -1909,7 +1910,7 @@ class Garmin247Data(Base247DataTemplate):
                                     task="process_items_batch",
                                     user_id=str(user_id),
                                     activity_id=activity_id,
-                                    error=str(e),
+                                    error=describe_error(e),
                                 )
                         fit_samples: list[TimeSeriesSampleCreate] = []
                         if settings.ingest_workout_samples:
@@ -1945,7 +1946,7 @@ class Garmin247Data(Base247DataTemplate):
                     task="process_items_batch",
                     user_id=str(user_id),
                     summary_type=summary_type,
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         if epoch_items:

@@ -28,6 +28,7 @@ from app.utils.exceptions import (
     provider_error_from_response,
     provider_label,
 )
+from app.utils.logging_setup import describe_error, provider_code
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -441,6 +442,12 @@ def make_authenticated_request(
             try:
                 result = response.json()
             except ValueError as e:
+                logger.error(
+                    "Invalid API response",
+                    provider_name=provider_name,
+                    status_code=response.status_code,
+                    error=describe_error(e),
+                )
                 # e.g. an empty 204 body where the endpoint normally returns JSON
                 raise ProviderError(
                     provider_name,
@@ -457,11 +464,11 @@ def make_authenticated_request(
                 has_error_code = "code" in result and result.get("code") not in (200, None)
 
                 if has_error or has_error_code:
-                    error_msg = result.get("message") or result.get("error") or str(result)
                     logger.error(
                         "API returned error in body",
+                        provider_code=provider_code(result.get("code")),
                         provider_name=provider_name,
-                        error_msg=error_msg,
+                        status_code=response.status_code,
                     )
                     raise provider_error_from_response(provider_name, _body_status(result), response.text)
 
@@ -489,7 +496,8 @@ def make_authenticated_request(
                 "API error",
                 provider_name=provider_name,
                 user_id=str(user_id),
-                error=e.response.text,
+                error=describe_error(e),
+                status_code=e.response.status_code,
             )
             raise provider_error_from_response(provider_name, e.response.status_code, e.response.text) from e
         except httpx.RequestError as e:
@@ -497,7 +505,7 @@ def make_authenticated_request(
                 "API request failed",
                 provider_name=provider_name,
                 user_id=str(user_id),
-                error=str(e),
+                error=describe_error(e),
             )
             raise ProviderError(provider_name) from e
 

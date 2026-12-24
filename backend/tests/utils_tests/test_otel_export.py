@@ -78,7 +78,7 @@ class TestStructuredExport:
         attributes = _attributes(item)
         assert attributes["app.provider"] == "garmin"
         assert attributes["app.user_id"] == "00000000-0000-0000-0000-000000000001"
-        assert attributes["app.filename"] == "activity.fit"
+        assert "app.filename" not in attributes
         assert attributes["app.retries"] == 2
         assert list(attributes["app.tags"]) == ["a", "b"]
         assert attributes["app.huge"] == str(2**70)
@@ -115,15 +115,10 @@ class TestStructuredExport:
             )
 
         attributes = _attributes(_exported(exporter)[0])
-        for key in ("app.access_token", "app.client_secret", "app.id_token", "app.email", "app.body_preview"):
+        for key in ("app.access_token", "app.client_secret", "app.id_token", "app.email"):
             assert attributes[key] == "REDACTED", key
-        payload = attributes["app.payload"]
-        assert payload["device_serial"] == "REDACTED"
-        assert payload["X-Api-Key"] == "REDACTED"
-        assert payload["Cookie"] == "REDACTED"
-        assert payload["kept"] == "yes"
-        # A list of maps is not a valid attribute value, so it is exported as JSON.
-        assert payload["nested"] == '[{"password": "REDACTED"}]'
+        assert "app.body_preview" not in attributes
+        assert "app.payload" not in attributes
 
     def test_objects_are_redacted_by_field_or_reduced_to_their_type(self, exporter: Any) -> None:
         class Credentials(BaseModel):
@@ -150,9 +145,23 @@ class TestStructuredExport:
         )
 
         attributes = _attributes(_exported(exporter)[0])
-        assert attributes["account"] == {"user": "u", "access_token": "REDACTED"}
-        assert attributes["login"] == {"user": "u", "password": "REDACTED"}
-        assert attributes["opaque"] == "<Opaque>"
+        assert {"account", "login", "opaque"}.isdisjoint(attributes)
+
+    def test_safe_details_reach_export(self, exporter: Any) -> None:
+        from app.utils.exceptions import ConfigurationError
+
+        app_logger.error(
+            "sync failed",
+            exc_info=ConfigurationError("Missing period"),
+            synced=["steps"],
+            failures={"sleep": "http_502"},
+            body="synthetic-private",
+        )
+        attributes = _attributes(_exported(exporter)[0])
+        assert "ConfigurationError: Missing period" in attributes["exception.stacktrace"]
+        assert attributes["app.failures"] == {"sleep": "http_502"}
+        assert list(attributes["app.synced"]) == ["steps"]
+        assert "synthetic-private" not in str(attributes)
 
     def test_exceptions_are_exported_as_exception_attributes(self, exporter: Any) -> None:
         try:
@@ -162,6 +171,8 @@ class TestStructuredExport:
 
         attributes = _attributes(_exported(exporter)[0])
         assert attributes["exception.type"] == "ValueError"
+        assert "exception.message" not in attributes
+        assert "ValueError" in attributes["exception.stacktrace"]
         assert attributes["app.user_id"] == "u1"
         assert not any(key.startswith("app.") and key.endswith("traceback") for key in attributes)
 
@@ -371,7 +382,7 @@ class TestPrivacyEdgeCases:
     def test_exceptions_in_extras_export_their_type_only(self, exporter: Any) -> None:
         logger.info("error object", extra={"error": ValueError("token=abc")})
 
-        assert _attributes(_exported(exporter)[0])["error"] == "<ValueError>"
+        assert _attributes(_exported(exporter)[0])["error"] == "ValueError"
 
     def test_model_serializers_cannot_hide_sensitive_fields(self, exporter: Any) -> None:
         class Wrapped(BaseModel):
@@ -383,7 +394,7 @@ class TestPrivacyEdgeCases:
 
         logger.info("model", extra={"wrapped": Wrapped(data={"password": "PW"})})
 
-        assert _attributes(_exported(exporter)[0])["wrapped"] == {"data": {"password": "REDACTED"}}
+        assert "wrapped" not in _attributes(_exported(exporter)[0])
 
     def test_one_unconvertible_field_does_not_drop_the_record(self, exporter: Any) -> None:
         @dataclasses.dataclass
@@ -398,7 +409,6 @@ class TestPrivacyEdgeCases:
 
         [item] = _exported(exporter)
         attributes = _attributes(item)
-        assert item.log_record.body == "failed x"
-        assert attributes["holder"]["safe"] == "kept"
-        assert attributes["holder"]["lock"].startswith("<")
+        assert item.log_record.body == "RuntimeError"
+        assert "holder" not in attributes
         assert attributes["exception.type"] == "RuntimeError"

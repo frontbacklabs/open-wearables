@@ -37,6 +37,7 @@ from app.utils.license_tokens import (
     public_key_of,
     seat_request,
 )
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -86,7 +87,7 @@ class AppRegistrationService:
             try:
                 registration = self._refresh_status(db, registration)
             except (LicenseServerUnavailableError, LicenseServerError) as exc:
-                logger.warning("Could not check the registration with the license server", error=str(exc))
+                logger.warning("Could not check the registration with the license server", error=describe_error(exc))
         return self._read(registration)
 
     def register(self, db: DbSession, payload: AppRegistrationCreate) -> AppRegistrationRead:

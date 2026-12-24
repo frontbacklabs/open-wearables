@@ -43,7 +43,8 @@ def _build_client(level: AccessLogLevel) -> TestClient:
 
     @app.get("/boom")
     async def boom() -> None:
-        raise RuntimeError("kaboom")
+        message = "kaboom"
+        raise RuntimeError(message)
 
     with patch.object(settings, "access_log_level", level):
         add_access_log_middleware(app)
@@ -131,7 +132,7 @@ class TestAccessLogMiddleware:
             client.get("/ok", params={"callback_url": callback})
         path = mock.call_args_list[0].kwargs["path"]
         assert "s3cret" not in path
-        assert "callback_url=https%3A%2F%2Fexample.com%2Fapi%2Fv1%2Fproviders%2Fstrava%2Fwebhooks%2Fredacted" in path
+        assert "callback_url=REDACTED" in path
 
     def test_sdk_attribution_headers_are_logged(self) -> None:
         client = _build_client(AccessLogLevel.ALL)
@@ -177,4 +178,5 @@ class TestAccessLogMiddleware:
             client.get("/boom")
 
         assert "exc_info" not in mock.call_args.kwargs
-        assert "RuntimeError: kaboom" in mock.call_args.kwargs["traceback"]
+        assert "RuntimeError" in mock.call_args.kwargs["traceback"]
+        assert "kaboom" not in mock.call_args.kwargs["traceback"]

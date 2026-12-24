@@ -592,3 +592,12 @@ fork divergence.
     erases values by the named provider. Sharing across the COROS boundary in either
     direction can retain disconnected data or erase another provider's readings.
     <!-- end fork-provider: coros -->
+45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
+    Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
+    in `backend/app/database.py` and `backend/migrations/env.py`. Keep `describe_error`,
+    `render_exception`, `safe_fields`, the warning hook and final scrubber in
+    `backend/app/utils/logging_setup.py` across API, access, Celery, Sentry and OTel.
+    Review upstream changes for rejected values in exceptions, validator messages,
+    provider bodies, URLs, task arguments and results. Preserve the production guard
+    against raw payload logging and `test_log_privacy.py`. Upstream defaults can
+    print whole uploads and rejected database rows. Candidate for upstreaming.

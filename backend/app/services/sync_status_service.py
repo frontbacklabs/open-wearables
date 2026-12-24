@@ -59,6 +59,7 @@ from app.schemas.sync_status import (
 )
 from app.services.outgoing_webhooks import events as outgoing
 from app.utils.context import trace_id_var
+from app.utils.logging_setup import describe_error
 from app.utils.sse import format_comment, format_event
 from app.utils.structured_logging import get_logger
 
@@ -199,7 +200,7 @@ def try_persist_run(event: SyncStatusEvent) -> None:
             action="sync_run_persist_failed",
             run_id=event.run_id,
             user_id=str(event.user_id),
-            error=str(exc),
+            error=describe_error(exc),
         )
 
 
@@ -229,7 +230,7 @@ def try_record_data_types(run_key: str, outcomes: list[DataTypeOutcome], *, scop
             "Failed to record sync run data types",
             action="sync_run_data_types_failed",
             run_id=run_key,
-            error=str(exc),
+            error=describe_error(exc),
         )
 
 
@@ -354,7 +355,10 @@ def record_requested_window(run_key: str, window_start: datetime, window_end: da
             sync_run_repository.record_window(db, run_key, window_start, window_end)
     except Exception as exc:
         logger.warning(
-            "Failed to record requested window", action="sync_run_window_failed", run_id=run_key, error=str(exc)
+            "Failed to record requested window",
+            action="sync_run_window_failed",
+            run_id=run_key,
+            error=describe_error(exc),
         )
 
 
@@ -512,7 +516,7 @@ def emit(event: SyncStatusEvent) -> None:
     by Redis problems.
     """
     # Mirror the SSE event into the structured logs so sync outcome metadata
-    # (status, item counts, inserted/updated split, message) is queryable in the
+    # (status, item counts, inserted/updated split) is queryable in the
     # deployment logs, not only on the frontend stream.
     match event.status:
         case SyncStatus.FAILED:
@@ -529,8 +533,6 @@ def emit(event: SyncStatusEvent) -> None:
             "inserted": event.metadata.get("inserted"),
             "updated": event.metadata.get("updated"),
             "types": event.metadata.get("types"),
-            "detail": event.message,
-            "error": event.error,
         }.items()
         if value is not None
     }
@@ -720,7 +722,7 @@ def last_event_at(run_ids: list[str]) -> dict[str, datetime] | None:
         logger.warning(
             "Failed to read sync run liveness",
             action="sync_run_liveness_failed",
-            error=str(exc),
+            error=describe_error(exc),
         )
         return None
 

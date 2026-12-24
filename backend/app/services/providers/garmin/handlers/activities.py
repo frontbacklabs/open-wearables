@@ -20,6 +20,7 @@ from app.services.providers.garmin.workouts import GarminWorkouts
 from app.services.sync_status_service import emit_sync_completed, new_run_id
 from app.utils.context import sync_run_context
 from app.utils.exceptions import integrity_violation, is_unique_violation
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -76,7 +77,7 @@ def process_activity_notification(
             provider="garmin",
             trace_id=request_trace_id,
             activity_id=activity_id,
-            error=str(e),
+            error=describe_error(e),
         )
         err_result = {**base_result, "status": "validation_error", "error": f"Invalid activity data: {e}"}
         return [err_result for _ in connections]
@@ -95,8 +96,6 @@ def process_activity_notification(
             "New Garmin activity received",
             provider="garmin",
             trace_id=trace_id,
-            activity_name=activity_name,
-            activity_type=activity_type,
             activity_id=activity_id,
             garmin_user_id=garmin_user_id,
             user_id=str(internal_user_id),

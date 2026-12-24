@@ -39,6 +39,7 @@ from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
 from app.utils.conversion import as_int, seconds_to_minutes, sum_optional
 from app.utils.dates import align_tz_awareness, offset_of, parse_iso_datetime
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -156,7 +157,7 @@ class Suunto247Data(Base247DataTemplate):
                     user_id=str(user_id),
                     chunk_start=current_start.isoformat(),
                     chunk_end=current_end.isoformat(),
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
             current_start = current_end
@@ -319,7 +320,7 @@ class Suunto247Data(Base247DataTemplate):
                 task="save_sleep_data",
                 user_id=str(user_id),
                 sleep_id=str(sleep_id),
-                error=str(e),
+                error=describe_error(e),
             )
             return False
 
@@ -370,7 +371,7 @@ class Suunto247Data(Base247DataTemplate):
                 provider="suunto",
                 task="persist_sleep_series",
                 user_id=str(user_id),
-                error=str(e),
+                error=describe_error(e),
             )
 
     # ------------------------------------------------------------------
@@ -488,7 +489,7 @@ class Suunto247Data(Base247DataTemplate):
                     provider="suunto",
                     task="load_and_save_recovery",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
         return total_count
@@ -642,7 +643,7 @@ class Suunto247Data(Base247DataTemplate):
                     user_id=str(user_id),
                     chunk_start=current_start.isoformat(),
                     chunk_end=current_end.isoformat(),
-                    error=str(e),
+                    error=describe_error(e),
                 )
 
             current_start = current_end
@@ -751,7 +752,7 @@ class Suunto247Data(Base247DataTemplate):
                     provider="suunto",
                     task="load_and_save_sleep",
                     user_id=str(user_id),
-                    error=str(e),
+                    error=describe_error(e),
                 )
         return saved, skipped
 

@@ -43,6 +43,7 @@ from app.config import settings
 from app.constants.webhooks.test_payloads import get_test_payload
 from app.extensions import collect_webhook_event_types
 from app.schemas.webhooks.event_types import EVENT_TYPE_DESCRIPTIONS, WebhookEventType
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -161,7 +162,10 @@ def register_event_types() -> bool:
             )
         }
     except Exception as e:
-        logger.warning("Svix unreachable during startup — skipping event-type sync (reruns next boot).", error=str(e))
+        logger.warning(
+            "Svix unreachable during startup — skipping event-type sync (reruns next boot).",
+            error=describe_error(e),
+        )
         return False
 
     all_ok = True

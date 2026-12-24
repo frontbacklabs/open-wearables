@@ -38,7 +38,7 @@ from app.utils.exceptions import (
     describe_integrity_error,
     status_code_name,
 )
-from app.utils.logging_setup import configure_logging
+from app.utils.logging_setup import configure_logging, describe_error, scrub_text
 from app.utils.problem import (
     INTERNAL_ERROR,
     VALIDATION_ERROR,
@@ -136,16 +136,13 @@ def _capture_error_body(request: Request, status_code: int, detail: object) -> N
     """Stash a 4xx response body on request.state for the access log (flag-gated, byte-capped)."""
     if settings.log_error_response_body and 400 <= status_code < 500:
         # truncate on the byte limit; errors="ignore" drops a partial codepoint at the cut
-        truncated = str(detail).encode("utf-8")[: settings.log_error_response_body_max_bytes]
+        truncated = scrub_text(str(detail)).encode("utf-8")[: settings.log_error_response_body_max_bytes]
         request.state.error_response_body = truncated.decode("utf-8", errors="ignore")
 
 
 def _record_cause(request: Request, cause: BaseException) -> None:
     request.state.error_cause_type = type(cause).__name__
-    try:
-        request.state.error_cause_msg = str(cause)[:300]
-    except Exception:
-        request.state.error_cause_msg = "<unavailable>"
+    request.state.error_cause_msg = describe_error(cause)[:300]
 
 
 def _problem(
@@ -157,7 +154,7 @@ def _problem(
     errors: list[ValidationErrorItem] | None = None,
     extensions: Mapping[str, Any] | None = None,
 ) -> Response:
-    _capture_error_body(request, status_code, detail)
+    _capture_error_body(request, status_code, getattr(request.state, "error_cause_msg", detail))
     return problem_response(status_code, detail, code, headers, errors, extensions)
 
 
@@ -187,11 +184,8 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
     detail = f"{_location(first.loc)}: {first.msg}"
     if len(errors) > 1:
         detail += f" (and {len(errors) - 1} more)"
-    response = _problem(request, status.HTTP_422_UNPROCESSABLE_CONTENT, detail, VALIDATION_ERROR, errors=errors)
-    # which field failed, never str(exc): it carries the submitted values
-    request.state.error_cause_type = type(exc).__name__
-    request.state.error_cause_msg = _location(first.loc)
-    return response
+    _record_cause(request, exc)
+    return _problem(request, status.HTTP_422_UNPROCESSABLE_CONTENT, detail, VALIDATION_ERROR, errors=errors)
 
 
 @api.exception_handler(AppError)

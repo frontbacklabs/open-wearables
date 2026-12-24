@@ -258,7 +258,6 @@ def _parse_workout_types(raw: list[str]) -> frozenset[WorkoutType]:
                 "Unknown workout type in series_type_config.yaml",
                 provider="seed_data_service",
                 task="load_config",
-                workout_type=wt,
             )
     return frozenset(result)
 

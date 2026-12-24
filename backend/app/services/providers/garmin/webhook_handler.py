@@ -49,6 +49,7 @@ from app.services.providers.garmin.workouts import GarminWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.exceptions import InvalidInputError, WebhookVerificationError
+from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import CALLBACK_TOKEN_PARAM, provider_webhook_url, redact_callback_url
 
@@ -364,7 +365,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
                     "Failed to process permission changes",
                     provider="garmin",
                     trace_id=request_trace_id,
-                    error=str(e),
+                    error=describe_error(e),
                 )
                 response["userPermissionsChange"] = {"updated": 0, "errors": [str(e)]}
 
@@ -378,7 +379,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
                     "Failed to process deregistrations",
                     provider="garmin",
                     trace_id=request_trace_id,
-                    error=str(e),
+                    error=describe_error(e),
                 )
                 response["deregistrations"] = {"revoked": 0, "errors": [str(e)]}
 

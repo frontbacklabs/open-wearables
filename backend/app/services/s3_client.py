@@ -46,6 +46,5 @@ def create_s3_client(endpoint_url: str | None = None) -> Any:
         logger.warning(
             "Cannot create S3 client",
             error_type=type(e).__name__,
-            error=str(e),
         )
         return None

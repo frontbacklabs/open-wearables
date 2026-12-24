@@ -2,7 +2,6 @@ import asyncio
 import contextlib
 import logging
 import time
-import traceback
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
@@ -15,6 +14,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.config import settings
 from app.services.endpoint_usage import caller_type, endpoint_usage, route_key
 from app.utils.config_utils import AccessLogLevel
+from app.utils.logging_setup import ResponseDetail, describe_error, render_exception, scrub_text
 from app.utils.sdk_request_metadata import sdk_request_metadata
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import redact_callback_url
@@ -27,7 +27,20 @@ logger = get_logger("app.access")
 #   token              - Withings notify callback (unsigned notifications)
 #   verification_token - Oura subscription verification
 #   hub.verify_token   - Strava subscription validation
-_REDACTED_QUERY_KEYS = frozenset({"token", "verification_token", "hub.verify_token"})
+_REDACTED_QUERY_KEYS = frozenset(
+    {
+        "token",
+        "verification_token",
+        "hub.verify_token",
+        "callback_url",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "password",
+        "api_key",
+        "code",
+    }
+)
 _REDACTED = "REDACTED"  # plain word: urlencode would percent-encode brackets
 
 
@@ -43,9 +56,7 @@ def _log_path(request: Request) -> str:
         # Unparseable query: drop it wholesale rather than risk logging a secret.
         return f"{path}?{_REDACTED}"
     # A value can itself be a callback URL (?callback_url= of the subscription endpoints).
-    masked = [
-        (key, _REDACTED if key.lower() in _REDACTED_QUERY_KEYS else redact_callback_url(value)) for key, value in pairs
-    ]
+    masked = [(key, _REDACTED if key.lower() in _REDACTED_QUERY_KEYS else scrub_text(value)) for key, value in pairs]
     return f"{path}?{urlencode(masked)}"
 
 
@@ -113,7 +124,7 @@ def add_access_log_middleware(app: FastAPI) -> None:
                 attributes["request_bytes"] = content_length
         attributes |= sdk_request_metadata(request.headers)
         if response_body is not None:
-            attributes["response_body"] = response_body
+            attributes["response_body"] = ResponseDetail(response_body)
         if status >= 400:
             # Extra 4xx/5xx context: content headers + the underlying cause of a body-parse
             # HTTPException (stashed on request.state by the exception handler).
@@ -128,19 +139,10 @@ def add_access_log_middleware(app: FastAPI) -> None:
                 attributes["error_cause_type"] = cause_type
                 attributes["error_cause_msg"] = getattr(request.state, "error_cause_msg", None)
         if error is not None:
-            # Attach the cause so a 500 is diagnosable from our own logs (stdout),
-            # which — unlike Sentry — is not subject to rate-limiting/quota drops.
-            # Formatting runs before the suppress() block below, so guard it here: a
-            # broken __str__/__repr__ must not raise and mask the original exception.
-            try:
-                error_message = str(error)
-                formatted_traceback = "".join(traceback.format_exception(error))
-            except Exception:
-                error_message = "<unavailable>"
-                formatted_traceback = "<unavailable>"
             attributes["error_type"] = type(error).__name__
-            attributes["error_message"] = error_message
-            attributes["traceback"] = formatted_traceback
+            with contextlib.suppress(Exception):
+                attributes["error_message"] = describe_error(error)
+                attributes["traceback"] = render_exception(error)
         # a logging failure must never break request handling
         with contextlib.suppress(Exception):
             logger.log(logging.ERROR if status >= 400 else logging.INFO, "http_request", **attributes)
