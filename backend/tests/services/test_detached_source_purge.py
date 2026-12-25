@@ -14,7 +14,7 @@ import pytest
 from anyio.from_thread import BlockingPortal
 from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
-from sqlalchemy import Engine, event, text
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.constants.celery_tasks import CeleryTask
@@ -99,8 +99,18 @@ type Sessions = sessionmaker[Session]
 
 
 @pytest.fixture
-def sessions(engine: Engine, session_factory: Sessions, mocker: MockerFixture) -> Generator[Sessions]:
+def committing_engine(engine: Engine) -> Generator[Engine]:
+    """An own pool on the test database: idle connections left in the shared one would change which connection
+    other tests get after a commit."""
+    own = create_engine(engine.url)
+    yield own
+    own.dispose()
+
+
+@pytest.fixture
+def sessions(committing_engine: Engine, mocker: MockerFixture) -> Generator[Sessions]:
     """Sessions that really commit, for the test, its factories and the purge task."""
+    session_factory = sessionmaker(autocommit=False, autoflush=False, bind=committing_engine)
     mocker.patch.object(purge_detached_sources_task, "SessionLocal", session_factory)
     with session_factory() as seeding:
         token = factories.session_provider.set(lambda: seeding)
@@ -111,7 +121,7 @@ def sessions(engine: Engine, session_factory: Sessions, mocker: MockerFixture) -
             seeding.rollback()
             factories.session_provider.reset(token)
             factories.BaseFactory.reset_session()
-            with engine.begin() as conn:
+            with committing_engine.begin() as conn:
                 conn.execute(text('TRUNCATE "user", developer, provider_priority, data_source CASCADE'))
 
 
@@ -238,7 +248,7 @@ def record_deletes(engine: Engine, deletes: list[tuple[str, int]]) -> Callable[.
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("path", ["provider", "user"])
 def test_large_source_is_deleted_in_the_background(
-    engine: Engine, sessions: Sessions, seeding: Session, http: TestClient, send_task: MagicMock, path: str
+    committing_engine: Engine, sessions: Sessions, seeding: Session, http: TestClient, send_task: MagicMock, path: str
 ) -> None:
     """The request deletes no sample whatever the size of the source; the purge does, a bounded batch at a time."""
     user, other = UserFactory(), UserFactory()
@@ -252,7 +262,7 @@ def test_large_source_is_deleted_in_the_background(
     seeding.commit()
 
     deletes: list[tuple[str, int]] = []
-    listener = record_deletes(engine, deletes)
+    listener = record_deletes(committing_engine, deletes)
     try:
         url = f"/api/v1/users/{user_id}"
         response = http.delete(f"{url}/connections/oura/data" if path == "provider" else url)
@@ -270,7 +280,7 @@ def test_large_source_is_deleted_in_the_background(
         deletes.clear()
         run_purge()
     finally:
-        event.remove(engine, "after_cursor_execute", listener)
+        event.remove(committing_engine, "after_cursor_execute", listener)
 
     survivors = {other_user} | ({other_provider} if path == "provider" else set())
     with sessions() as db:
