@@ -128,6 +128,32 @@ def test_connect_answers_throne_failure_and_stores_nothing(
     delay.assert_not_called()
 
 
+def test_connect_rate_limit_rounds_message_and_header_alike(
+    client: TestClient, db: Session, strategy: ThroneStrategy, mocker: MockerFixture
+) -> None:
+    retry_at = "Tue, 20 Jan 2026 00:00:18 GMT"
+    wire_strategy(strategy, lambda request: httpx.Response(429, headers={"Retry-After": retry_at}), [])
+    # An HTTP date gives a fractional wait that depends on the clock, so pin it.
+    parse = mocker.patch("app.services.providers.throne.client._parse_retry_after", return_value=17.8)
+    mocker.patch("app.api.routes.v1.connections.factory.get_provider", return_value=strategy)
+    delay = mocker.patch("app.integrations.celery.tasks.sync_vendor_data.delay")
+    user = UserFactory()
+
+    response = client.post(
+        f"/api/v1/users/{user.id}/connections/throne",
+        json={"api_key": TEST_TOKEN},
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+    )
+
+    parse.assert_called_once_with(retry_at)
+    assert response.status_code == 429, response.text
+    assert response.headers["Retry-After"] == "18"
+    assert "retry after 18 seconds" in response.json()["detail"]
+    assert TEST_TOKEN not in response.text
+    assert db.query(UserConnection).filter_by(user_id=user.id).count() == 0
+    delay.assert_not_called()
+
+
 def test_same_throne_account_on_another_user_conflicts(db: Session, strategy: ThroneStrategy) -> None:
     wire_strategy(strategy, lambda request: me_response(), [])
     first = strategy.connect_with_api_key(db, UserFactory().id, TEST_TOKEN)
