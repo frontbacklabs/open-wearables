@@ -389,7 +389,7 @@ class EventRecordRepository(
         if record.category == EventCategory.SLEEP and record.end_datetime != old_end:
             # The provider's sleep score sits at the night's end, so the one at the old end would stay as a second
             HealthScoreRepository(HealthScore).drop_provider_sleep_score(db_session, record.data_source_id, old_end)
-        self._record_coverage(db_session, [(creator, provider)])
+        self._record_coverage(db_session, [(creator, provider, record.data_source_id)])
         mark_dirty_days(
             db_session,
             [
@@ -560,7 +560,7 @@ class EventRecordRepository(
                 data_type_coverage_repository.refresh_events(
                     db_session, [(creator.user_id, provider.value, creator.category.value)]
                 )
-            self._record_coverage(db_session, [(creator, provider)])
+            self._record_coverage(db_session, [(creator, provider, data_source_id)])
             mark_dirty_days(
                 db_session,
                 [
@@ -592,7 +592,7 @@ class EventRecordRepository(
             return refreshed
         try:
             db_session.add(creation)
-            self._record_coverage(db_session, [(creator, provider)])
+            self._record_coverage(db_session, [(creator, provider, data_source_id)])
             mark_dirty_days(
                 db_session,
                 local_days(data_source_id, creator.start_datetime, creator.end_datetime, creator.zone_offset),
@@ -627,7 +627,7 @@ class EventRecordRepository(
             ):
                 return existing
             raise
-        self._record_coverage(db_session, [(creator, provider)])
+        self._record_coverage(db_session, [(creator, provider, data_source_id)])
         mark_dirty_days(
             db_session, local_days(data_source_id, creator.start_datetime, creator.end_datetime, creator.zone_offset)
         )
@@ -708,8 +708,10 @@ class EventRecordRepository(
             result = db_session.execute(stmt.returning(self.model.id))
             inserted_ids.update(row[0] for row in result.fetchall())
 
+        source_ids = {values["id"]: values["data_source_id"] for values in values_list}
         self._record_coverage(
-            db_session, [(c, self.data_source_repo.provider_of(c)) for c in creators if c.id in inserted_ids]
+            db_session,
+            [(c, self.data_source_repo.provider_of(c), source_ids[c.id]) for c in creators if c.id in inserted_ids],
         )
         mark_dirty_days(
             db_session,
@@ -727,9 +729,12 @@ class EventRecordRepository(
         stored |= {record_id: record_id for record_id in inserted_ids}
         return stored | {copy: stored[last] for copy, last in copies.items() if last in stored}
 
-    @staticmethod
-    def _record_coverage(db_session: DbSession, records: list[tuple[EventRecordCreate, ProviderName]]) -> None:
-        """Widen what we hold per event category, in the caller's transaction."""
+    def _record_coverage(
+        self, db_session: DbSession, records: list[tuple[EventRecordCreate, ProviderName, UUID]]
+    ) -> None:
+        """Widen what we hold per event category, in the caller's transaction. Fork: not for a source detached
+        since it was resolved, whose records are being purged."""
+        attached = self.data_source_repo.attached_sources(db_session, {source_id for _, _, source_id in records})
         data_type_coverage_repository.record(
             db_session,
             (
@@ -741,8 +746,8 @@ class EventRecordRepository(
                     start=creator.start_datetime,
                     end=creator.end_datetime,
                 )
-                for creator, provider in records
-                if creator.category
+                for creator, provider, source_id in records
+                if creator.category and source_id in attached
             ),
         )
 
@@ -796,8 +801,13 @@ class EventRecordRepository(
             for creator, values in chunk:
                 result[creator.id] = stored[(values["data_source_id"], values["external_id"])]
         db_session.flush()
-        upserted = [creators_by_id[creator_id] for creator_id in result]
-        self._record_coverage(db_session, [(c, self.data_source_repo.provider_of(c)) for c in upserted])
+        self._record_coverage(
+            db_session,
+            [
+                (creator, self.data_source_repo.provider_of(creator), values["data_source_id"])
+                for creator, values in entries
+            ],
+        )
         return result
 
     def get_record_with_details(

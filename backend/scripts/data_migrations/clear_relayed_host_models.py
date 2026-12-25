@@ -43,6 +43,7 @@ def clear_relayed_host_models(db: Session, *, dry_run: bool) -> Counter[str]:
             DataSource.provider == ProviderName.APPLE,
             DataSource.source_app_id.isnot(None),
             DataSource.device_id.is_(None),
+            DataSource.user_id.is_not(None),
         )
         .all()
     )

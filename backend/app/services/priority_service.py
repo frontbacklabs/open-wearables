@@ -76,14 +76,14 @@ class PriorityService:
         user_id: str,
     ) -> DataSourceListResponse:
         sources = self.data_source_repo.get_user_data_sources(db_session, user_id)
-        items = [self._to_data_source_response(ds) for ds in sources]
+        items = [self._to_data_source_response(ds, user_id) for ds in sources]
         return DataSourceListResponse(items=items, total=len(items))
 
-    def _to_data_source_response(self, ds: DataSource) -> DataSourceResponse:
+    def _to_data_source_response(self, ds: DataSource, user_id: str) -> DataSourceResponse:
         device_name = resolve_device_name(ds.device_model)
         return DataSourceResponse(
             id=ds.id,
-            user_id=ds.user_id,
+            user_id=user_id,
             provider=ds.provider,
             user_connection_id=ds.user_connection_id,
             device_model=ds.device_model,

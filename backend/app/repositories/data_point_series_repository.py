@@ -484,7 +484,9 @@ class DataPointSeriesRepository(
             {(row.data_source_id, local_date(row.recorded_at, row.zone_offset)) for row in sample_rows},
         )
 
-        # 3. Widen what we hold per type, under the same provider the sources resolved to
+        # 3. Widen what we hold per type, under the same provider the sources resolved to. Fork: a source detached
+        # since it was resolved is being purged, so it holds nothing for the user.
+        attached = self.data_source_repo.attached_sources(db_session, owners)
         data_type_coverage_repository.record(
             db_session,
             (
@@ -497,6 +499,7 @@ class DataPointSeriesRepository(
                     end=span.end,
                 )
                 for (source_id, type_id), span in spans.items()
+                if source_id in attached
             ),
         )
         return counts

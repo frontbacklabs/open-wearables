@@ -247,7 +247,7 @@ class EventRecordService(
         A shorter one is not narrowed here: that recount takes the global coverage lock, too much for every webhook.
         """
         data_source = self.data_source_repo.get(db_session, session.data_source_id)
-        if data_source is None:
+        if data_source is None or data_source.user_id is None:  # Fork: a detached source is being purged
             return
         span = CoverageSpan(
             data_source.user_id,
@@ -401,6 +401,8 @@ class EventRecordService(
             if svix_service.is_enabled() and result.data_source_id is not None:
                 data_source = self.data_source_repo.get(db_session, result.data_source_id)
                 if data_source is not None:
+                    if data_source.user_id is None:  # Fork: detached since the write, its data is being purged
+                        return result
                     device_type = data_source.device_type
 
             on_sleep_created(
@@ -720,7 +722,9 @@ class EventRecordService(
         sync: dict[str, str] | None = None,
     ) -> None:
         """Fire the appropriate outgoing webhook for a newly created event record."""
-        if not svix_service.is_enabled():
+        user_id = data_source.user_id
+        # Fork: a source without an owner was detached by a deletion; its data is no one's to be told about.
+        if user_id is None or not svix_service.is_enabled():
             return
         category = (record.category or "").lower()
         provider = str(data_source.provider)
@@ -740,7 +744,7 @@ class EventRecordService(
                 )
                 on_sleep_created(
                     record_id=record.id,
-                    user_id=data_source.user_id,
+                    user_id=user_id,
                     provider=provider,
                     device=device,
                     start_time=record.start_datetime.isoformat(),
@@ -775,7 +779,7 @@ class EventRecordService(
                 mcd = detail if isinstance(detail, MenstrualCycleDetailCreate) else None
                 on_menstrual_cycle_created(
                     record_id=record.id,
-                    user_id=data_source.user_id,
+                    user_id=user_id,
                     provider=provider,
                     device=device,
                     start_time=record.start_datetime.isoformat(),
@@ -795,7 +799,7 @@ class EventRecordService(
                 )
                 on_workout_created(
                     record_id=record.id,
-                    user_id=data_source.user_id,
+                    user_id=user_id,
                     provider=provider,
                     device=device,
                     workout_type=record.type,
@@ -817,7 +821,7 @@ class EventRecordService(
                 calories_kcal, macros, water_ml = _meal_summary(detail.nutrients)
                 on_meal_created(
                     record_id=record.id,
-                    user_id=data_source.user_id,
+                    user_id=user_id,
                     provider=provider,
                     device=device,
                     start_time=record.start_datetime.isoformat(),
@@ -834,7 +838,7 @@ class EventRecordService(
             case EventCategory.REPRODUCTIVE_HEALTH if isinstance(detail, ReproductiveHealthDetailCreate):
                 on_reproductive_health_created(
                     record_id=record.id,
-                    user_id=data_source.user_id,
+                    user_id=user_id,
                     provider=provider,
                     device=device,
                     entry_type=record.type,
@@ -1408,9 +1412,7 @@ class EventRecordService(
         # Read before the delete: without the night, a nap of that day may be its main sleep now
         source_id, wake_date = record.data_source_id, local_date(record.end_datetime, record.zone_offset)
         self.crud.delete_flush(db_session, record)
-        data_type_coverage_repository.refresh_events(
-            db_session, [(data_source.user_id, data_source.provider, record.category)]
-        )
+        data_type_coverage_repository.refresh_events(db_session, [(user_id, data_source.provider, record.category)])
         if category == EventCategory.SLEEP:
             self.reclassify_sleep_naps(db_session, user_id, source_id, {wake_date})
         db_session.commit()

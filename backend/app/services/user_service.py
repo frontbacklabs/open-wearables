@@ -7,9 +7,8 @@ from pydantic import ValidationError
 from app.database import DbSession
 from app.integrations.celery.tasks.release_app_seat_task import release_app_seat
 from app.models import User
-from app.repositories.sample_owners import (
-    delete_samples_before_cascade,  # fork-provider: coros, eight_sleep, orion_sleep, throne
-)
+from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.detached_sources import deletion_lock_timeout
 from app.repositories.user_repository import UserRepository
 from app.schemas.model_crud.user_management import (
     UserConnectionSummary,
@@ -24,6 +23,7 @@ from app.schemas.model_crud.user_management import (
 )
 from app.schemas.utils import OldPaginatedResponse
 from app.services.app_registration_service import app_registration_service
+from app.services.detached_source_purge import schedule_detached_purge
 from app.services.outgoing_webhooks.events import schedule_webhook_payload_deletion  # fork-provider: coros
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.garmin.backfill_state import force_release_backfill_lock
@@ -44,6 +44,7 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
             model=User,
             **kwargs,
         )
+        self.data_source_crud = DataSourceRepository()
 
     def get_count_in_range(self, db_session: DbSession, start_date: datetime, end_date: datetime) -> int:
         """Get count of users created within a date range."""
@@ -90,7 +91,11 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
         return self.crud.update(db_session, user, internal_updater)
 
     def delete(self, db_session: DbSession, object_id: UUID | str | int, raise_404: bool = False) -> User | None:
-        """Delete a user by ID."""
+        """Delete a user by ID.
+
+        Their data sources are detached in the same transaction, so the cascade reaches no samples or events:
+        those are out of reach when this returns, and ``purge_detached_sources`` erases them.
+        """
         user = self.get(db_session, object_id, raise_404=raise_404)
         if not user:
             return None
@@ -127,8 +132,11 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
             )
 
         user_id = user.id
-        delete_samples_before_cascade(db_session, user_id)  # fork-provider: coros, eight_sleep, orion_sleep, throne
-        deleted = self.crud.delete(db_session, user)
+        with deletion_lock_timeout(db_session):
+            detached = self.data_source_crud.detach_sources(db_session, user_id)
+            deleted = self.crud.delete(db_session, user)
+        if detached:
+            schedule_detached_purge()
         schedule_webhook_payload_deletion(user_id)  # fork-provider: coros
         self._schedule_app_seat_release(db_session, user_id)
         return deleted

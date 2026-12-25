@@ -215,7 +215,12 @@ def delete_provider_data_endpoint(
     db: DbSession,
     _api_key: ApiKeyDep,
 ) -> Response:
-    """Delete all of a user's data for a provider and revoke the connection."""
+    """Delete all of a user's data for a provider and revoke the connection.
+
+    The data is out of the user's reach when the call returns. Erasing the stored rows finishes in
+    the background and is retried until done. A `503` means a sync held the data for too long and
+    none of it was deleted: send the request again.
+    """
     strategy = ProviderFactory().get_provider(provider.value)
     user_connection_service.purge_provider_data(db, user_id, provider.value, oauth=strategy.oauth)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

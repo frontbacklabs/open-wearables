@@ -4,20 +4,18 @@ from collections.abc import Iterable, Sequence
 from typing import NamedTuple, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import CursorResult, and_, delete, select, text
+from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.constants.devices_map import infer_device_type, is_host_model
 from app.constants.devices_map.device_types import APPLE_SOURCE_APP_PREFIX
 from app.constants.sdk_providers import SDK_PROVIDERS
 from app.database import DbSession
-from app.models import DataSource, EventRecord, HealthScore, ProviderPriority
+from app.models import DataSource, EventRecord, HealthScore, ProviderPriority, UserConnection
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
+from app.repositories.detached_sources import deletion_lock_timeout
 from app.repositories.provider_priority_repository import ProviderPriorityRepository
 from app.repositories.repositories import CrudRepository
-from app.repositories.sample_owners import (
-    delete_samples_before_cascade,  # fork-provider: coros, eight_sleep, orion_sleep, throne
-)
 from app.repositories.series_reconcile_repository import NOT_RECONCILED_SOURCE
 from app.schemas.enums import DeviceType, EventCategory, ProviderName
 from app.schemas.model_crud.activities import EventRecordCreate, TimeSeriesSampleCreate
@@ -53,8 +51,8 @@ class DataSourceIdentity(NamedTuple):
 
     @classmethod
     def of(cls, obj: SourceCreator | DataSource) -> "DataSourceIdentity":
-        """Identity of a record creator or a stored row."""
-        return cls(obj.user_id, obj.device_model, obj.source, obj.device_id, obj.source_app_id)
+        """Identity of a record creator or a stored row, which has an owner: rows are loaded by user."""
+        return cls(cast(str, obj.user_id), obj.device_model, obj.source, obj.device_id, obj.source_app_id)
 
     def with_clean_ids(self) -> "DataSourceIdentity":
         """Blank or whitespace-only ids count as absent."""
@@ -351,7 +349,7 @@ class DataSourceRepository(
         values = [{field: getattr(row, field) for field in _INSERT_FIELDS} for row in pending]
         db_session.execute(insert(self.model).values(values).on_conflict_do_nothing())
         # Re-read so a row a concurrent sync inserted first is returned instead of the transient one
-        stored = self._load(db_session, provider, {row.user_id for row in pending})
+        stored = self._load(db_session, provider, {row.user_id for row in pending if row.user_id is not None})
         pending_ids = {id(row) for row in pending}
         for identity, row in resolved.items():
             if id(row) in pending_ids:
@@ -480,7 +478,11 @@ class DataSourceRepository(
             .where(EventRecord.data_source_id == self.model.id, EventRecord.category == EventCategory.SLEEP)
             .exists()
         )
-        query = select(self.model.id, self.model.user_id).where(self.model.provider.in_(list(providers)), has_sleep)
+        query = select(self.model.id, self.model.user_id).where(
+            self.model.provider.in_(list(providers)),
+            self.model.user_id.is_not(None),
+            has_sleep,
+        )
         if after is not None:
             query = query.where(self.model.id > after)
         return [(row.id, row.user_id) for row in db_session.execute(query.order_by(self.model.id).limit(limit))]
@@ -488,7 +490,7 @@ class DataSourceRepository(
     def apple_app_sources(self, db_session: DbSession, after: UUID | None, limit: int) -> list[tuple[UUID, str, str]]:
         """(id, user id, source app id) of the data sources Apple's own apps wrote, by id after ``after``."""
         query = select(self.model.id, self.model.user_id, self.model.source_app_id).where(
-            self.model.source_app_id.like(f"{APPLE_SOURCE_APP_PREFIX}%")
+            self.model.source_app_id.like(f"{APPLE_SOURCE_APP_PREFIX}%"), self.model.user_id.is_not(None)
         )
         if after is not None:
             query = query.where(self.model.id > after)
@@ -519,7 +521,7 @@ class DataSourceRepository(
         owners = select(self.model.user_id).where(self.model.id.in_(data_source_ids))
         rows = db_session.query(self.model).filter(self.model.user_id.in_(owners)).all()
         writers = {row.id: (row.user_id, row.provider, row.source_app_id or row.source) for row in rows}
-        by_writer: dict[tuple[str, str, str | None], list[UUID]] = defaultdict(list)
+        by_writer: dict[tuple[str | None, str, str | None], list[UUID]] = defaultdict(list)
         for source_id, writer in writers.items():
             by_writer[writer].append(source_id)
         # A source with neither an app id nor a source name has no writer to share
@@ -536,35 +538,67 @@ class DataSourceRepository(
 
     # end fork-provider: coros
 
+    def attached_sources(self, db_session: DbSession, source_ids: Iterable[UUID]) -> set[UUID]:
+        """The sources that still have an owner, as committed now: a sync can hold the id of a detached one."""
+        ids = set(source_ids)
+        if not ids:
+            return set()
+        owned = select(self.model.id).where(self.model.id.in_(ids), self.model.user_id.is_not(None))
+        return set(db_session.scalars(owned))
+
+    def detach_sources(self, db_session: DbSession, user_id: str, provider: ProviderName | None = None) -> list[UUID]:
+        """Take the user's sources, of one provider or all, out of their reach; the purge task erases the rows.
+
+        Runs in the caller's transaction, under ``deletion_lock_timeout``. Waits for syncs that hold the user's
+        source lock or update a source, but not for running sample inserts: their key-share lock on the source
+        does not conflict with this update, as no plain unique index covers ``user_id``.
+        """
+        owned = select(self.model.id).where(self.model.user_id == user_id)
+        if provider is not None:
+            providers = {provider}
+            owned = owned.where(self.model.provider == provider)
+        else:
+            stored = db_session.scalars(select(self.model.provider).where(self.model.user_id == user_id).distinct())
+            providers = {ProviderName(slug) for slug in stored}
+        for slug in sorted(providers):
+            self.lock_users(db_session, slug, {user_id})
+        source_ids = list(db_session.scalars(owned.order_by(self.model.id).with_for_update(key_share=True)))
+        db_session.execute(
+            update(self.model).where(self.model.id.in_(source_ids)).values(user_id=None, user_connection_id=None)
+        )
+        return source_ids
+
     def delete_user_provider_data(
         self,
         db_session: DbSession,
         user_id: str,
         provider: ProviderName,
     ) -> int:
-        """Delete all of a user's data for a single provider.
+        """Put all of a user's data for a single provider out of reach, in one short transaction.
 
-        Deletes the user's health_score rows for the provider (some are not linked to
-        a data_source), then samples in batches and finally the data_source rows. ON DELETE CASCADE on the data_source
-        FK removes every dependent row - event_records, series_sample (+ archive),
-        event/sleep/workout/menstrual details and health_scores linked via data_source
-        or event_record. Returns the number of data_source rows deleted.
+        Detaches the data sources, so every user-scoped read loses their samples and events at this commit and a
+        reconnect starts new sources. The caller queues ``purge_detached_sources`` to erase the rows. Health
+        scores carry their own user id, so the provider's and those computed from its sources go here. Clearing
+        ``last_synced_at`` with the coverage makes a reconnect pull the full window.
+        Returns the number of data_source rows detached. Raises ServiceUnavailableError, with nothing changed,
+        when a sync holds the locks for too long.
         """
-        db_session.execute(
-            delete(HealthScore).where(
-                and_(HealthScore.user_id == user_id, HealthScore.provider == provider),
-            ),
-        )
-        # fork-provider: coros, eight_sleep, orion_sleep, throne
-        delete_samples_before_cascade(db_session, user_id, provider)
-        result = cast(
-            CursorResult,
+        with deletion_lock_timeout(db_session):
+            source_ids = self.detach_sources(db_session, user_id, provider)
+            scores = delete(HealthScore).where(HealthScore.user_id == user_id)
             db_session.execute(
-                delete(self.model).where(
-                    and_(self.model.user_id == user_id, self.model.provider == provider),
-                ),
-            ),
-        )
-        data_type_coverage_repository.delete_for_provider(db_session, user_id, provider)
-        db_session.commit()
-        return result.rowcount
+                scores.where(or_(HealthScore.provider == provider, HealthScore.data_source_id.in_(source_ids)))
+            )
+            db_session.execute(
+                scores.where(
+                    HealthScore.event_record_id == EventRecord.id, EventRecord.data_source_id.in_(source_ids)
+                ).execution_options(synchronize_session=False)
+            )
+            db_session.execute(
+                update(UserConnection)
+                .where(UserConnection.user_id == user_id, UserConnection.provider == provider.value)
+                .values(last_synced_at=None)
+            )
+            data_type_coverage_repository.delete_for_provider(db_session, user_id, provider)
+            db_session.commit()
+        return len(source_ids)

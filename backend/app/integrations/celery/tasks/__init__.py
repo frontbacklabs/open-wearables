@@ -34,6 +34,7 @@ from .process_aws_upload_task import complete_and_process_aws_upload, process_aw
 from .process_sdk_upload_task import process_sdk_upload
 from .process_xml_upload_task import process_xml_upload
 from .provider_webhooks_task import reconcile_provider_webhooks
+from .purge_detached_sources_task import purge_detached_sources
 from .refresh_dashboard_stats_task import refresh_dashboard_total_data_points
 from .release_app_seat_task import release_app_seat
 from .renew_oura_webhooks_task import renew_oura_webhooks
@@ -75,6 +76,7 @@ __all__ = [
     "save_sdk_sleep",
     "process_aws_upload",
     "process_xml_upload",
+    "purge_detached_sources",
     "sweep_revoked",  # fork-provider: coros
     "sync_vendor_data",
     "sync_all_users",

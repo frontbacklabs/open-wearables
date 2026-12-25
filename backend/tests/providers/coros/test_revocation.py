@@ -31,6 +31,7 @@ from app.models import (
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import AggregationMethod, ComputedBy, PeriodKind, ProviderName
 from app.schemas.model_crud.credentials import OAuthState, OAuthTokenResponse
+from app.services.detached_source_purge import purge_detached_sources
 from app.services.outgoing_webhooks.events import schedule_webhook_payload_deletion
 from app.services.providers import api_client
 from app.services.providers.coros.strategy import CorosStrategy
@@ -81,6 +82,12 @@ def seed(status: ConnectionStatus = ConnectionStatus.ACTIVE, provider: str = "co
 def sweep(db: Session) -> None:
     db.commit()
     sweep_revoked_task.sweep_revoked()
+    purge(db)
+
+
+def purge(db: Session) -> None:
+    """Run the background purge: a deletion only detaches the data sources."""
+    assert purge_detached_sources(db, budget_seconds=60)
     db.expire_all()
 
 
@@ -167,6 +174,11 @@ def test_disconnect(
     db.expire_all()
     assert conn.status == ConnectionStatus.REVOKED
     assert conn.refresh_token is None
+    # Out of the user's reach at once, erased by the purge.
+    assert db.query(DataSource).filter_by(user_id=user.id, provider="coros").count() == 0
+    assert db.query(HealthScore).count() == db.query(DataTypeCoverage).count() == 0
+    send.assert_any_call(CeleryTask.PURGE_DETACHED_SOURCES, countdown=0)
+    purge(db)
     assert {ds.id for ds in db.query(DataSource)} == ids
     assert {row.data_source_id for row in db.query(SeriesSample)} == ids
     for table in (
@@ -551,6 +563,7 @@ def test_disconnect_old_client(client: TestClient, db: Session) -> None:
         f"/api/v1/users/{conn.user_id}/connections/coros", headers=api_key_headers(ApiKeyFactory().plain_key)
     )
     assert response.status_code == 204
+    purge(db)
     assert not db.query(SeriesSample).count()
 
 
