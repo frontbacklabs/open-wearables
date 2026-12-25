@@ -566,7 +566,7 @@ fork divergence.
     enqueue was lost. Taking upstream's cascading `DELETE` in either path
     brings the timeout back, and its NOT NULL `user_id` breaks the detach.
     Code that loads a source by id or walks all sources must skip a NULL owner
-    (`attached_sources`): otherwise webhooks, coverage, scores or rollups run
+    (`DataSourceRepository.attached_sources`): otherwise webhooks, coverage, scores or rollups run
     for no user, and the coverage backfill fails on its primary key. Never
     reattach a detached source: a reconnect starts a new one, which is what
     keeps its data out of the purge. Keep `TimeSeriesSampleCreate.owner_id` in

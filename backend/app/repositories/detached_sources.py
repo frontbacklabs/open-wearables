@@ -6,13 +6,12 @@ from typing import NamedTuple, cast
 from uuid import UUID
 
 from psycopg.errors import DeadlockDetected, LockNotAvailable
-from sqlalchemy import CursorResult, TextClause, bindparam, select, text
+from sqlalchemy import CursorResult, TextClause, bindparam, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.exc import OperationalError
 
 from app.database import DbSession
-from app.models import DataSource
 from app.utils.exceptions import ServiceUnavailableError
 
 # Each sample costs an owner FK check and often a random read, so a statement stays far below the
@@ -73,14 +72,6 @@ def deletion_lock_timeout(db: DbSession) -> Generator[None]:
         if isinstance(exc.orig, LockNotAvailable | DeadlockDetected):
             raise ServiceUnavailableError("A sync is writing this data. No data was deleted, try again.") from exc
         raise
-
-
-def attached_sources(db: DbSession, source_ids: Iterable[UUID]) -> set[UUID]:
-    """The sources that still have an owner, as committed now: a sync can hold the id of a detached one."""
-    ids = set(source_ids)
-    if not ids:
-        return set()
-    return set(db.scalars(select(DataSource.id).where(DataSource.id.in_(ids), DataSource.user_id.is_not(None))))
 
 
 class PurgedBatch(NamedTuple):

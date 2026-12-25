@@ -64,6 +64,7 @@ from app.schemas.model_crud.activities import (
 from app.services import detached_source_purge
 from app.services.archival_service import archival_service
 from app.services.event_record_service import event_record_service
+from app.services.providers.factory import ProviderFactory
 from app.services.sleep_naps import reclassify_naps
 from app.services.user_connection_service import user_connection_service
 from app.services.user_service import user_service
@@ -512,6 +513,49 @@ def test_late_writer_is_purged_and_stays_silent(
     with sessions() as db:
         assert db.query(DataSource).count() == 0
         assert set(row_counts(db).values()) == {0}
+
+
+def test_whoop_score_after_a_detach_is_not_stored(
+    sessions: Sessions, seeding: Session, send_task: MagicMock, mocker: MockerFixture
+) -> None:
+    """A score names its user itself, so one stored for a detached workout would show until the purge."""
+    user = UserFactory()
+    seeding.commit()
+    raw = {
+        "id": str(uuid4()),
+        "user_id": 1,
+        "created_at": START.isoformat(),
+        "updated_at": START.isoformat(),
+        "start": START.isoformat(),
+        "end": (START + timedelta(hours=1)).isoformat(),
+        "timezone_offset": "+00:00",
+        "sport_name": "running",
+        "score_state": "SCORED",
+        "score": {"strain": 8.2, "average_heart_rate": 120, "max_heart_rate": 150, "kilojoule": 900.0},
+    }
+    workouts = ProviderFactory().get_provider("whoop").webhooks.workouts
+    mocker.patch.object(workouts, "get_workout_detail_from_api", autospec=True, return_value=raw)
+    warning = mocker.patch("app.services.providers.whoop.workouts.logger.warning")
+
+    with sessions() as db:
+        assert workouts.load_single_workout(db, user.id, raw["id"]) == 1
+        assert db.query(HealthScore).filter_by(user_id=user.id).count() == 1  # stored while nothing is deleted
+    assert detach(sessions, user.id, ProviderName.WHOOP) == 1
+
+    create_detail = event_record_service.create_detail
+
+    def detach_after_storing(*args: Any, **kwargs: Any) -> Any:
+        stored = create_detail(*args, **kwargs)
+        assert detach(sessions, user.id, ProviderName.WHOOP) == 1
+        return stored
+
+    mocker.patch.object(event_record_service, "create_detail", detach_after_storing)
+    with sessions() as db:
+        assert workouts.load_single_workout(db, user.id, raw["id"]) == 1
+    with sessions() as db:
+        assert db.query(EventRecord).count() == 2  # both detached, neither purged yet
+        assert db.query(HealthScore).count() == 0
+    warning.assert_not_called()  # load_single_workout logs a failure instead of raising it
 
 
 def test_samples_added_between_batches_are_purged(

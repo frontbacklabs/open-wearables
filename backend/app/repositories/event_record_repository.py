@@ -37,7 +37,6 @@ from app.models import DataSource, EventRecord, EventRecordAggregate, HealthScor
 from app.models.event_record import EXTERNAL_ID_KEYED_CATEGORIES, EXTERNAL_ID_KEYED_WHERE, TIME_KEYED_WHERE
 from app.repositories.data_source_repository import DATA_SOURCE_FIELDS, DataSourceIdentity, DataSourceRepository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
-from app.repositories.detached_sources import attached_sources
 from app.repositories.health_score_repository import HealthScoreRepository
 from app.repositories.local_day import utc_midnight
 from app.repositories.repositories import (
@@ -730,11 +729,12 @@ class EventRecordRepository(
         stored |= {record_id: record_id for record_id in inserted_ids}
         return stored | {copy: stored[last] for copy, last in copies.items() if last in stored}
 
-    @staticmethod
-    def _record_coverage(db_session: DbSession, records: list[tuple[EventRecordCreate, ProviderName, UUID]]) -> None:
+    def _record_coverage(
+        self, db_session: DbSession, records: list[tuple[EventRecordCreate, ProviderName, UUID]]
+    ) -> None:
         """Widen what we hold per event category, in the caller's transaction. Fork: not for a source detached
         since it was resolved, whose records are being purged."""
-        attached = attached_sources(db_session, {source_id for _, _, source_id in records})
+        attached = self.data_source_repo.attached_sources(db_session, {source_id for _, _, source_id in records})
         data_type_coverage_repository.record(
             db_session,
             (

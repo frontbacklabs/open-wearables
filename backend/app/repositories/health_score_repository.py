@@ -103,6 +103,12 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
         )
         return [(score, data_source) for score, data_source in rows], total_count
 
+    def create(self, db_session: DbSession, creator: HealthScoreCreate) -> HealthScore | None:
+        """Store one score and commit. Fork: None, with nothing stored, when it belongs to a detached source."""
+        if not self._without_detached(db_session, [creator]):
+            return None
+        return super().create(db_session, creator)
+
     def bulk_create(self, db_session: DbSession, creators: list[HealthScoreCreate]) -> WriteCounts:
         """Bulk insert health scores, doing nothing on conflict with the unique constraint.
 

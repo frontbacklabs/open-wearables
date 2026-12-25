@@ -538,6 +538,14 @@ class DataSourceRepository(
 
     # end fork-provider: coros
 
+    def attached_sources(self, db_session: DbSession, source_ids: Iterable[UUID]) -> set[UUID]:
+        """The sources that still have an owner, as committed now: a sync can hold the id of a detached one."""
+        ids = set(source_ids)
+        if not ids:
+            return set()
+        owned = select(self.model.id).where(self.model.id.in_(ids), self.model.user_id.is_not(None))
+        return set(db_session.scalars(owned))
+
     def detach_sources(self, db_session: DbSession, user_id: str, provider: ProviderName | None = None) -> list[UUID]:
         """Take the user's sources, of one provider or all, out of their reach; the purge task erases the rows.
 
