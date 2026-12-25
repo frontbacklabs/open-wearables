@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Bash",
+      "Agent",
+      "Monitor",
+      "WebSearch",
+      "Edit(//tmp/**)"
+    ],
+    "deny": [
+      "mcp__*",
+      "AskUserQuestion"
+    ]
+  },
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  }
+}
