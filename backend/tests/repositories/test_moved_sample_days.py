@@ -1,7 +1,7 @@
 """A re-sent sample whose new zone_offset puts it on another local day: the day it left is recalculated too."""
 
 from collections.abc import Generator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -296,49 +296,109 @@ def test_the_lookup_probes_the_unique_index(db: Session, repo: DataPointSeriesRe
         assert "uq_series_sample_source_type_time" in plan
 
 
-def test_a_sample_changed_while_waiting_for_the_rollup_leaves_its_latest_day(engine: Engine) -> None:
-    """The writer holding the lock moves the sample on and rolls that day up: that is the day it leaves."""
-    # The db fixture wraps commits in savepoints. Use independent real transactions here, on connections of their
-    # own: idle ones left in the shared pool change which backend another test's session gets after a commit.
-    engine = create_engine(engine.url, poolclass=NullPool)
+@contextmanager
+def _committed_user(shared: Engine) -> Generator[tuple[Engine, str]]:
+    """A user in real transactions (the db fixture wraps commits in savepoints), on connections of their own: idle
+    ones left in the shared pool change which backend another test's session gets after a commit."""
+    engine = create_engine(shared.url, poolclass=NullPool)
     user_id = f"race-{uuid4()}"
-    repo = DataPointSeriesRepository(SeriesSample)
-
-    def resend(holder_waits_for: list[int]) -> None:
-        with Session(engine) as writer:
-            holder_waits_for.append(writer.scalar(text("SELECT pg_backend_pid()")))
-            _import(writer, repo, [_sample(user_id, 11, 100, "-12:00")])
-
-    with Session(engine) as db, ThreadPoolExecutor(max_workers=1) as pool:
+    with Session(engine) as db:
         had_priority = db.query(ProviderPriority).filter_by(provider=ProviderName.APPLE).first() is not None
-        try:
-            db.add(User(id=user_id))
-            db.commit()
-            _import(db, repo, [_sample(user_id, 11, 100, "+00:00")])
-            source_id = _source(db, user_id)
-            pop_dirty_days(10)
-
-            DataSourceRepository.lock_users(db, ProviderName.APPLE, {user_id})
-            pids: list[int] = []
-            worker = pool.submit(resend, pids)
-            deadline = monotonic() + 4
-            blocked = text("SELECT cardinality(pg_blocking_pids(:pid)) > 0")
-            while not (pids and db.scalar(blocked, {"pid": pids[0]})):
-                assert monotonic() < deadline, "the import never waited for the writer lock"
-                sleep(0.01)
-            db.execute(
-                text("UPDATE series_sample SET zone_offset = '+13:00' WHERE data_source_id = :id"), {"id": source_id}
-            )
-            SeriesRollupRepository().roll_up(db, source_id, [AFTER])
-            assert set(_rows(db)) == {AFTER}
-            db.commit()
-            worker.result(timeout=5)
-
-            assert _rows(db) == {}
-            assert set(pop_dirty_days(10)) == {(source_id, BEFORE), (source_id, AFTER)}
-        finally:
-            db.rollback()
+        db.add(User(id=user_id))
+        db.commit()
+    try:
+        yield engine, user_id
+    finally:
+        with Session(engine) as db:
             db.query(User).filter(User.id == user_id).delete()
             if not had_priority:
                 db.query(ProviderPriority).filter_by(provider=ProviderName.APPLE).delete()
             db.commit()
+
+
+def _pid(db: Session) -> int:
+    return db.execute(text("SELECT pg_backend_pid()")).scalar_one()
+
+
+def _wait_until_blocked(db: Session, pids: list[int]) -> None:
+    """Until the backend named in ``pids``, once it is, waits for a lock ``db`` holds."""
+    blocked = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))")
+    deadline = monotonic() + 4
+    while not (pids and db.scalar(blocked, {"pid": pids[0]})):
+        assert monotonic() < deadline, "the other upload never waited"
+        sleep(0.01)
+
+
+def test_a_sample_changed_while_waiting_for_the_rollup_leaves_its_latest_day(engine: Engine) -> None:
+    """The writer holding the lock moves the sample on and rolls that day up: that is the day it leaves."""
+    repo = DataPointSeriesRepository(SeriesSample)
+    pids: list[int] = []
+
+    def resend(own: Engine, user_id: str) -> None:
+        with Session(own) as writer:
+            pids.append(_pid(writer))
+            _import(writer, repo, [_sample(user_id, 11, 100, "-12:00")])
+
+    with _committed_user(engine) as (own, user_id), ThreadPoolExecutor(1) as pool, Session(own) as db:
+        _import(db, repo, [_sample(user_id, 11, 100, "+00:00")])
+        source_id = _source(db, user_id)
+        pop_dirty_days(10)
+
+        DataSourceRepository.lock_users(db, ProviderName.APPLE, {user_id})
+        worker = pool.submit(resend, own, user_id)
+        _wait_until_blocked(db, pids)
+        db.execute(
+            text("UPDATE series_sample SET zone_offset = '+13:00' WHERE data_source_id = :id"), {"id": source_id}
+        )
+        SeriesRollupRepository().roll_up(db, source_id, [AFTER])
+        assert set(_rows(db)) == {AFTER}
+        db.commit()
+        worker.result(timeout=5)
+
+        assert _rows(db) == {}
+        db.commit()
+        assert set(pop_dirty_days(10)) == {(source_id, BEFORE), (source_id, AFTER)}
+
+
+def test_an_upload_that_moves_nothing_cannot_deadlock_with_one_that_does(engine: Engine, mocker: MockerFixture) -> None:
+    """Both re-send 01:00 and 02:00. Only 02:00 moves, and only in the first upload, which locks before it merges."""
+    moving, staying = DataPointSeriesRepository(SeriesSample), DataPointSeriesRepository(SeriesSample)
+    lock_moving_samples = moving._lock_moving_samples
+    pids: list[int] = []
+
+    def resend(own: Engine, user_id: str) -> None:
+        with Session(own) as writer:
+            pids.append(_pid(writer))
+            _import(writer, staying, [_sample(user_id, 1, 110, "+00:00"), _sample(user_id, 2, 220, "+00:00")])
+
+    with _committed_user(engine) as (own, user_id), ThreadPoolExecutor(1) as pool, Session(own) as db:
+        _import(db, moving, _steps(user_id, "+00:00", 1, 2))
+        source_id = _source(db, user_id)
+        SeriesRollupRepository().roll_up(db, source_id, [DAY])
+        db.commit()
+        pop_dirty_days(10)
+        workers: list[Future[None]] = []
+
+        def lock_then_let_the_other_upload_in(session: Session) -> dict[int, set[tuple[UUID, date]]]:
+            left_days = lock_moving_samples(session)
+            workers.append(pool.submit(resend, own, user_id))
+            _wait_until_blocked(session, pids)
+            return left_days
+
+        mocker.patch.object(moving, "_lock_moving_samples", side_effect=lock_then_let_the_other_upload_in)
+        _import(db, moving, [_sample(user_id, 1, 100, "+00:00"), _sample(user_id, 2, 200, "-04:00")])
+        workers[0].result(timeout=5)
+
+        # The waiting upload merges last, so its samples stand.
+        stored = db.query(SeriesSample.recorded_at, SeriesSample.zone_offset, SeriesSample.value)
+        assert [
+            (at.astimezone(timezone.utc).hour, *rest) for at, *rest in stored.order_by(SeriesSample.recorded_at)
+        ] == [
+            (1, "+00:00", 110),
+            (2, "+00:00", 220),
+        ]
+        queued = pop_dirty_days(10)
+        assert set(queued) == {(source_id, BEFORE), (source_id, DAY)}
+        SeriesRollupRepository().roll_up(db, source_id, [day for _, day in queued])
+        assert _rows(db) == {DAY: (330, 2)}
+        db.commit()

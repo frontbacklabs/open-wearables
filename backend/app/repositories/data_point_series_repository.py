@@ -365,29 +365,34 @@ _DELETE_EMPTIED_DAYS = text("""
             AND ((s.recorded_at AT TIME ZONE 'UTC') + coalesce(s.zone_offset, '+00:00')::interval)::date = g.day
       )
 """)
-# The stored samples a staged row moves to another local day. LATERAL with OFFSET 0 or FOR UPDATE is never flattened
-# into a join: every staged key is one probe of the unique index, whatever the planner makes of a large batch.
-_MOVING = f"""
+# The stored sample of a staged row's key. LATERAL with OFFSET 0 or FOR UPDATE is never flattened into a join: every
+# staged key is one probe of the unique index, whatever the planner makes of a large batch.
+_STORED = f"""
     SELECT s.data_source_id, s.series_type_definition_id, {sample_day_sql("s")} AS day
     FROM series_sample s
     WHERE s.data_source_id = staged.data_source_id
         AND s.series_type_definition_id = staged.series_type_definition_id
         AND s.recorded_at = staged.recorded_at
-        AND {sample_day_sql("s")} != {sample_day_sql("staged")}
 """
 _MOVING_SOURCES = text(f"""
-    SELECT DISTINCT moving.data_source_id
+    SELECT DISTINCT stored.data_source_id
     FROM series_sample_staging staged
-    CROSS JOIN LATERAL ({_MOVING} OFFSET 0) moving
+    CROSS JOIN LATERAL ({_STORED} OFFSET 0) stored
+    WHERE stored.day != {sample_day_sql("staged")}
 """)
-# Locked in key order, the merge's own, so two batches re-sending the same samples can't deadlock.
+# Locks every stored sample the merge will touch, not only the moving ones, in the merge's key order: with a part of
+# them locked, a batch merging the same samples could hold an earlier one while it waits for ours, and we for it.
+# MATERIALIZED keeps the filter on moves out of the locking read, which would otherwise skip the samples that stay.
 _LOCK_MOVING_DAYS = text(f"""
-    SELECT DISTINCT moving.data_source_id, moving.series_type_definition_id, moving.day
-    FROM (
-        SELECT data_source_id, series_type_definition_id, recorded_at, zone_offset FROM series_sample_staging
-        ORDER BY data_source_id, series_type_definition_id, recorded_at
-    ) staged
-    CROSS JOIN LATERAL ({_MOVING} FOR UPDATE) moving
+    WITH locked AS MATERIALIZED (
+        SELECT stored.*, {sample_day_sql("staged")} AS new_day
+        FROM (
+            SELECT data_source_id, series_type_definition_id, recorded_at, zone_offset FROM series_sample_staging
+            ORDER BY data_source_id, series_type_definition_id, recorded_at
+        ) staged
+        CROSS JOIN LATERAL ({_STORED} FOR UPDATE) stored
+    )
+    SELECT DISTINCT data_source_id, series_type_definition_id, day FROM locked WHERE day != new_day
 """)
 _RESTORE_REPLACED = text("""
     UPDATE series_sample s SET value = k.value, window_seconds = NULL
@@ -765,7 +770,7 @@ class DataPointSeriesRepository(
 
     def _lock_moving_samples(self, db_session: DbSession) -> dict[int, set[tuple[UUID, date]]]:
         """The (source, local day) pairs, per series type id, that stored samples leave once the staged rows are
-        merged. Those samples stay locked until commit; a batch that moves none takes no lock."""
+        merged. If any moves, every stored sample of the batch stays locked until commit; else none is."""
         # The planner prices a big batch high and JIT-compiles it, which costs more than running it.
         db_session.execute(text("SET LOCAL jit = off"))
         source_ids = list(db_session.execute(_MOVING_SOURCES).scalars())

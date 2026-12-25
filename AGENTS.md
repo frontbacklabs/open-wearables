@@ -608,7 +608,10 @@ fork divergence.
     `_insert_data_points`, and the queueing and `delete_emptied_day_aggregates` call in
     `bulk_create`. Upstream queues only the incoming day, so both days count the sample.
     Keep the writer lock before the merge: the rollup could otherwise write back a removed
-    row. Keep `OFFSET 0` and `FOR UPDATE` inside the `LATERAL`, so a large history import
+    row. When a sample moves, lock every stored sample of the batch in the merge's key
+    order, not only the moving ones: a partial lock deadlocks with an upload re-sending the
+    same samples. `AS MATERIALIZED` keeps the filter on moves out of that locking read.
+    Keep `OFFSET 0` and `FOR UPDATE` inside the `LATERAL`, so a large history import
     probes the unique index per staged key. Keep the retention guard in the repository
     method, source marks before the global cutoff, because importers call it without
     `TimeSeriesService`. Candidate for upstreaming.
