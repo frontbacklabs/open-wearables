@@ -1,4 +1,5 @@
-from collections.abc import Collection, Iterable, Sequence
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, LiteralString, NamedTuple, overload
@@ -35,7 +36,9 @@ from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
 from sqlalchemy.orm import Query
 from sqlalchemy.schema import CreateTable
 
+from app.constants.sdk_providers import SDK_PROVIDERS
 from app.database import DbSession
+from app.integrations import rollup_queue
 from app.integrations.rollup_queue import mark_dirty_days
 from app.mappings import SERIES_VALUE_SCALE
 from app.models import (
@@ -51,9 +54,10 @@ from app.models import (
 )
 from app.models.series_type_definition import SeriesTypeDefinition
 from app.repositories.aggregate_repository import AggregateRepository
+from app.repositories.archival_repository import ArchivalSettingRepository
 from app.repositories.data_source_repository import DATA_SOURCE_FIELDS, DataSourceIdentity, DataSourceRepository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
-from app.repositories.local_day import OFFSET_REACH
+from app.repositories.local_day import OFFSET_REACH, sample_day_sql
 from app.repositories.repositories import (
     CrudRepository,
     SourceRanking,
@@ -361,6 +365,30 @@ _DELETE_EMPTIED_DAYS = text("""
             AND ((s.recorded_at AT TIME ZONE 'UTC') + coalesce(s.zone_offset, '+00:00')::interval)::date = g.day
       )
 """)
+# The stored samples a staged row moves to another local day. LATERAL with OFFSET 0 or FOR UPDATE is never flattened
+# into a join: every staged key is one probe of the unique index, whatever the planner makes of a large batch.
+_MOVING = f"""
+    SELECT s.data_source_id, s.series_type_definition_id, {sample_day_sql("s")} AS day
+    FROM series_sample s
+    WHERE s.data_source_id = staged.data_source_id
+        AND s.series_type_definition_id = staged.series_type_definition_id
+        AND s.recorded_at = staged.recorded_at
+        AND {sample_day_sql("s")} != {sample_day_sql("staged")}
+"""
+_MOVING_SOURCES = text(f"""
+    SELECT DISTINCT moving.data_source_id
+    FROM series_sample_staging staged
+    CROSS JOIN LATERAL ({_MOVING} OFFSET 0) moving
+""")
+# Locked in key order, the merge's own, so two batches re-sending the same samples can't deadlock.
+_LOCK_MOVING_DAYS = text(f"""
+    SELECT DISTINCT moving.data_source_id, moving.series_type_definition_id, moving.day
+    FROM (
+        SELECT data_source_id, series_type_definition_id, recorded_at, zone_offset FROM series_sample_staging
+        ORDER BY data_source_id, series_type_definition_id, recorded_at
+    ) staged
+    CROSS JOIN LATERAL ({_MOVING} FOR UPDATE) moving
+""")
 _RESTORE_REPLACED = text("""
     UPDATE series_sample s SET value = k.value, window_seconds = NULL
     FROM unnest(CAST(:type_ids AS int[]), CAST(:times AS timestamptz[]), CAST(:values AS numeric[]))
@@ -470,19 +498,23 @@ class DataPointSeriesRepository(
         sample_rows, _ = self._staging_rows(
             [c for c in creators if c.period is None and c.session is None], identity_to_source_id
         )
-        counts = (
+        counts, left_days = (
             self._insert_data_points(db_session, sample_rows, _spans_by_source_and_type(sample_rows))
             if sample_rows
-            else WriteCounts(0, 0)
+            else (WriteCounts(0, 0), {})
         )
         if sample_rows:  # fork-provider: coros, eight_sleep, orion_sleep, throne
             owned = [source for source, (_, provider) in owners.items() if provider in OWNER_PROVIDERS]
             write_staged_owners(db_session, owned)
         self._mirror_aggregates(db_session, creators, identity_to_source_id)
+        # A re-sent sample with a new offset can change its local day: the day it left is recomputed too.
         mark_dirty_days(
             db_session,
-            {(row.data_source_id, local_date(row.recorded_at, row.zone_offset)) for row in sample_rows},
+            {(row.data_source_id, local_date(row.recorded_at, row.zone_offset)) for row in sample_rows}.union(
+                *left_days.values()
+            ),
         )
+        self.delete_emptied_day_aggregates(db_session, left_days, keep_if_unreadable=True)
 
         # 3. Widen what we hold per type, under the same provider the sources resolved to
         data_type_coverage_repository.record(
@@ -571,23 +603,46 @@ class DataPointSeriesRepository(
         return len(rows), days
 
     def delete_emptied_day_aggregates(
-        self, db_session: DbSession, type_id: int, days: Collection[tuple[UUID, date]]
+        self,
+        db_session: DbSession,
+        days_by_type: Mapping[int, Collection[tuple[UUID, date]]],
+        keep_if_unreadable: bool = False,
     ) -> None:
-        """Drop the computed day aggregates of these (source, local day) pairs that hold no sample of the type."""
-        if not days:
+        """Drop the computed day aggregates of these (source, local day) pairs, per series type id, that hold no
+        sample of the type any more; a day retention deleted keeps its aggregate, as in the rollup.
+
+        With ``keep_if_unreadable``, every aggregate stays when the sources' retention marks can't be read, instead
+        of the error failing the caller's import."""
+        source_ids = {source_id for days in days_by_type.values() for source_id, _ in days}
+        if not source_ids:
             return
-        source_ids, local_days = zip(*sorted(days), strict=True)
-        db_session.execute(
-            _DELETE_EMPTIED_DAYS,
-            {
-                "source_ids": list(source_ids),
-                "days": list(local_days),
-                "type_id": type_id,
-                "computed_by": ComputedBy.OPEN_WEARABLES.value,
-                "period_kind": PeriodKind.DAY.value,
-                "reach": OFFSET_REACH,
-            },
-        )
+        # Source marks first: a finishing retention run moves the global cutoff before it clears them.
+        try:
+            marks = {source_id: rollup_queue.source_deleted_before(source_id) for source_id in source_ids}
+        except Exception as exc:
+            if not keep_if_unreadable:
+                raise
+            logger.error("Could not read the retention marks; emptied days keep their aggregates", exc_info=exc)
+            return
+        frozen_before = ArchivalSettingRepository().deleted_before(db_session) or date.min
+        for type_id, days in days_by_type.items():
+            fresh = sorted(
+                (source_id, day) for source_id, day in days if day >= max(frozen_before, marks[source_id] or date.min)
+            )
+            if not fresh:
+                continue
+            fresh_sources, fresh_days = zip(*fresh, strict=True)
+            db_session.execute(
+                _DELETE_EMPTIED_DAYS,
+                {
+                    "source_ids": list(fresh_sources),
+                    "days": list(fresh_days),
+                    "type_id": type_id,
+                    "computed_by": ComputedBy.OPEN_WEARABLES.value,
+                    "period_kind": PeriodKind.DAY.value,
+                    "reach": OFFSET_REACH,
+                },
+            )
 
     def delete_samples(self, db_session: DbSession, source_id: UUID, keys: Collection[tuple[int, datetime]]) -> None:
         if keys:
@@ -708,16 +763,41 @@ class DataPointSeriesRepository(
             deduped[(row.data_source_id, row.series_type_definition_id, row.recorded_at)] = row
         return list(deduped.values()), owners
 
+    def _lock_moving_samples(self, db_session: DbSession) -> dict[int, set[tuple[UUID, date]]]:
+        """The (source, local day) pairs, per series type id, that stored samples leave once the staged rows are
+        merged. Those samples stay locked until commit; a batch that moves none takes no lock."""
+        # The planner prices a big batch high and JIT-compiles it, which costs more than running it.
+        db_session.execute(text("SET LOCAL jit = off"))
+        source_ids = list(db_session.execute(_MOVING_SOURCES).scalars())
+        if not source_ids:
+            return {}
+        # The rollup holds this lock until commit for these providers, so it can't write back a row we remove.
+        user_ids: dict[ProviderName, set[str]] = defaultdict(set)
+        for slug, user_id in db_session.execute(
+            select(DataSource.provider, DataSource.user_id).where(DataSource.id.in_(source_ids)).distinct()
+        ):
+            provider = ProviderName(slug)
+            if provider.value in SDK_PROVIDERS or provider == ProviderName.COROS:  # fork-provider: coros
+                user_ids[provider].add(user_id)
+        for provider in sorted(user_ids):
+            self.data_source_repo.lock_users(db_session, provider, user_ids[provider])
+        # Read again: the samples may have changed while this waited for the lock.
+        left_days: dict[int, set[tuple[UUID, date]]] = defaultdict(set)
+        for source_id, type_id, day in db_session.execute(_LOCK_MOVING_DAYS):
+            left_days[type_id].add((source_id, day))
+        return left_days
+
     def _insert_data_points(
         self,
         db_session: DbSession,
         rows: list["DataPointSeriesRepository._StagingRow"],
         spans: dict[tuple[UUID, int], "_StagedSpan"],
-    ) -> WriteCounts:
+    ) -> tuple[WriteCounts, dict[int, set[tuple[UUID, date]]]]:
         """Batch insert data points via COPY into a staging table + one merge statement.
 
         Returns the split of rows actually written (inserted vs updated). The split is
-        derived from ``RETURNING (xmax = 0)`` on the merge statement.
+        derived from ``RETURNING (xmax = 0)`` on the merge statement. With it come the
+        (source, local day) pairs stored samples left, per series type id.
         """
 
         raw_conn: PGConnection | None = db_session.connection().connection.driver_connection
@@ -747,6 +827,8 @@ class DataPointSeriesRepository(
             with cursor.copy(f"COPY series_sample_staging ({self._COPY_COLUMNS_SQL}) FROM STDIN") as copy:
                 for row in rows:
                     copy.write_row(row)
+
+            left_days = self._lock_moving_samples(db_session)
 
             # Only the link table stores owner_id.  # fork-provider: coros, eight_sleep, orion_sleep, throne
             columns = ", ".join(name for name in self._StagingRow._fields if name != "owner_id")
@@ -789,7 +871,7 @@ class DataPointSeriesRepository(
             )
 
         inserted = sum(inserted_by_type_id.values())
-        return WriteCounts(inserted, len(rows) - inserted, by_type)
+        return WriteCounts(inserted, len(rows) - inserted, by_type), left_days
 
     def try_commit(self, db_session: DbSession, creation: SeriesSample, owner: str | None = None) -> SeriesSample:
         try:

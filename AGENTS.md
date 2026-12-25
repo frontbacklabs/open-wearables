@@ -601,3 +601,14 @@ fork divergence.
     provider bodies, URLs, task arguments and results. Preserve the production guard
     against raw payload logging and `test_log_privacy.py`. Upstream defaults can
     print whole uploads and rejected database rows. Candidate for upstreaming.
+46. **Moved sample days (Backend Engineer, FRO-10924).** A re-sent sample whose new
+    `zone_offset` changes its local day must also refresh the day it left. In
+    `backend/app/repositories/data_point_series_repository.py`, keep `_MOVING_SOURCES`,
+    `_LOCK_MOVING_DAYS` and `_lock_moving_samples` between the COPY and the merge in
+    `_insert_data_points`, and the queueing and `delete_emptied_day_aggregates` call in
+    `bulk_create`. Upstream queues only the incoming day, so both days count the sample.
+    Keep the writer lock before the merge: the rollup could otherwise write back a removed
+    row. Keep `OFFSET 0` and `FOR UPDATE` inside the `LATERAL`, so a large history import
+    probes the unique index per staged key. Keep the retention guard in the repository
+    method, source marks before the global cutoff, because importers call it without
+    `TimeSeriesService`. Candidate for upstreaming.
