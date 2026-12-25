@@ -535,15 +535,22 @@ class TimeSeriesService(
             source_by_type = self._winning_sources(db_session, user_id, types, params, sample_sources)
 
         def edge_day(first: date, last: date, latest: bool, starts: Any = None) -> date | None:
-            """The outermost day holding a row, or with ``from_samples`` a sample, or one the rollup is behind on."""
+            """The outermost day holding a row, or with ``from_samples`` a sample, or one the rollup is behind on that
+            holds a sample of a series read here: the rollup is behind on a source's day, whichever series it holds."""
             days = [repo.edge_day(db_session, user_id, params, types, first, last, source_by_type, latest, starts)]
             if from_samples:
                 days.append(
                     repo.sample_edge_day(db_session, user_id, params, types, first, last, source_by_type, latest)
                 )
-            read_sources = set(source_by_type.values()) if source_by_type is not None else set(stale)
-            days.extend(day for source_id in read_sources for day in stale.get(source_id, ()) if first <= day <= last)
             days = [day for day in days if day is not None]
+            # Only a stale day past the ones found can move the edge.
+            if days and latest:
+                first = max(days) + timedelta(days=1)
+            elif days:
+                last = min(days) - timedelta(days=1)
+            behind = repo.stale_edge_day(db_session, user_id, params, types, stale, first, last, source_by_type, latest)
+            if behind is not None:
+                return behind
             return (max(days) if latest else min(days)) if days else None
 
         edges = repo.edge_rows(db_session, user_id, params, types, first_day, last_day, source_by_type, backward)

@@ -12,18 +12,29 @@ Tests cover:
 import importlib
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import pytest
+from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
 from app.integrations import rollup_queue
-from app.integrations.rollup_queue import finish_dirty_days, pop_dirty_days, requeue_dirty_days
+from app.integrations.redis_client import get_redis_client
+from app.integrations.rollup_queue import (
+    HELD_DAYS_KEY,
+    MAX_ROLLUP_ATTEMPTS,
+    finish_dirty_days,
+    hold_failed_days,
+    pop_dirty_days,
+    requeue_dirty_days,
+)
 from app.models import DataSource, ProviderPriority, SeriesAggregate
 from app.models.archival_setting import ArchivalSetting
 from app.repositories import AggregateRepository, ProviderPriorityRepository
 from app.repositories.data_migration_repository import DataMigrationRepository
+from app.repositories.series_aggregate_repository import SeriesAggregateRepository
 from app.schemas.enums import (
     ComputedBy,
     PeriodKind,
@@ -40,6 +51,7 @@ from app.schemas.model_crud.activities import (
     TimeSeriesQueryParams,
     TimeSeriesSampleCreate,
 )
+from app.schemas.utils.pagination import Pagination
 from app.services.timeseries_service import timeseries_service
 from app.utils.exceptions import InvalidCursorError
 from app.utils.pagination import decode_sample_cursor, encode_bucket_cursor, encode_date_cursor, encode_sample_cursor
@@ -1481,6 +1493,153 @@ class TestDayReadsBehindTheRollup:
         requeue_dirty_days([(watch.id, self._DAY)])
 
         assert self._read(db, watch, source_selection=SourceSelection.PER_RANGE) == [(self._DAY, 8100)]
+
+    @staticmethod
+    def _drop(source: DataSource, day: date) -> None:
+        """Fails the day until the rollup gives it up; it stays behind for good."""
+        for _ in range(MAX_ROLLUP_ATTEMPTS):
+            requeue_dirty_days([(source.id, day)])
+            pop_dirty_days(10)
+            hold_failed_days(source.id, [day], [])
+        assert get_redis_client().zcard(HELD_DAYS_KEY) == 0
+
+    @staticmethod
+    def _heart_rate(source: DataSource, at: datetime, zone_offset: str | None = None) -> None:
+        DataPointSeriesFactory(
+            mapping=source,
+            series_type=SeriesTypeDefinitionFactory.get_or_create_heart_rate(),
+            recorded_at=at,
+            zone_offset=zone_offset,
+            value=60,
+        )
+
+    @staticmethod
+    def _page(
+        db: Session,
+        source: DataSource,
+        cursor: str | None = None,
+        resolution: Resolution = Resolution.ONE_DAY,
+        series_type: SeriesType = SeriesType.steps,
+        source_selection: SourceSelection = SourceSelection.ALL,
+    ) -> tuple[list[tuple[date, float]], Pagination]:
+        """One period from January 2024."""
+        params = TimeSeriesQueryParams(
+            start_datetime=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            end_datetime=datetime(2024, 2, 1, tzinfo=timezone.utc),
+            resolution=resolution,
+            limit=1,
+            cursor=cursor,
+        )
+        page = timeseries_service.get_timeseries(
+            db, source.user_id, [series_type], params, source_selection=source_selection
+        )
+        return [(s.timestamp.date(), float(s.value)) for s in page.data], page.pagination
+
+    @pytest.mark.parametrize("source_selection", [SourceSelection.ALL, SourceSelection.PER_RANGE])
+    @pytest.mark.parametrize(
+        ("resolution", "steps_day"), [(Resolution.ONE_DAY, date(2024, 1, 4)), (Resolution.ONE_WEEK, date(2024, 1, 22))]
+    )
+    def test_a_page_starts_past_a_dropped_day_of_another_series(
+        self, db: Session, resolution: Resolution, steps_day: date, source_selection: SourceSelection
+    ) -> None:
+        source = DataSourceFactory()
+        self._heart_rate(source, datetime(2024, 1, 1, 12, tzinfo=timezone.utc))
+        self._drop(source, date(2024, 1, 1))
+        self._row(db, source, steps_day, ComputedBy.OPEN_WEARABLES, 700)
+
+        data, pagination = self._page(db, source, resolution=resolution, source_selection=source_selection)
+
+        assert (data, pagination.has_more, pagination.next_cursor) == ([(steps_day, 700)], False, None)
+
+    def test_a_page_back_ends_before_a_dropped_day_of_another_series(self, db: Session) -> None:
+        source = DataSourceFactory()
+        self._row(db, source, date(2024, 1, 2), ComputedBy.OPEN_WEARABLES, 500)
+        self._row(db, source, date(2024, 1, 4), ComputedBy.OPEN_WEARABLES, 700)
+        self._heart_rate(source, datetime(2024, 1, 8, 12, tzinfo=timezone.utc))
+        self._drop(source, date(2024, 1, 8))
+
+        data, pagination = self._page(db, source, cursor=encode_date_cursor(date(2024, 1, 10), "prev"))
+        assert (data, pagination.has_more) == ([(date(2024, 1, 4), 700)], True)
+
+        data, pagination = self._page(db, source, cursor=pagination.previous_cursor)
+        assert (data, pagination.has_more) == ([(date(2024, 1, 2), 500)], False)
+
+    def test_a_later_dropped_day_of_another_series_is_no_further_page(self, db: Session) -> None:
+        source = DataSourceFactory()
+        self._row(db, source, date(2024, 1, 1), ComputedBy.OPEN_WEARABLES, 700)
+        self._heart_rate(source, datetime(2024, 1, 8, 12, tzinfo=timezone.utc))
+        self._drop(source, date(2024, 1, 8))
+
+        data, pagination = self._page(db, source)
+
+        assert (data, pagination.has_more, pagination.next_cursor) == ([(date(2024, 1, 1), 700)], False, None)
+
+    def test_an_earlier_dropped_day_of_another_series_is_no_further_page_back(self, db: Session) -> None:
+        source = DataSourceFactory()
+        self._heart_rate(source, datetime(2024, 1, 1, 12, tzinfo=timezone.utc))
+        self._drop(source, date(2024, 1, 1))
+        self._row(db, source, date(2024, 1, 8), ComputedBy.OPEN_WEARABLES, 700)
+
+        data, pagination = self._page(db, source, cursor=encode_date_cursor(date(2024, 1, 9), "prev"))
+
+        assert (data, pagination.has_more, pagination.previous_cursor) == ([(date(2024, 1, 8), 700)], False, None)
+
+    def test_a_dropped_day_of_the_series_without_a_row_is_a_page(self, db: Session) -> None:
+        source = DataSourceFactory()
+        self._row(db, source, date(2024, 1, 3), ComputedBy.OPEN_WEARABLES, 700)
+        for day in (date(2024, 1, 1), date(2024, 1, 8)):
+            self._steps(source, day, 100, 200)
+            self._drop(source, day)
+
+        pages, cursor = [], None
+        while True:
+            data, pagination = self._page(db, source, cursor=cursor)
+            pages.append((data, pagination.has_more))
+            if (cursor := pagination.next_cursor) is None:
+                break
+
+        assert pages == [
+            ([(date(2024, 1, 1), 300)], True),
+            ([(date(2024, 1, 3), 700)], True),
+            ([(date(2024, 1, 8), 300)], False),
+        ]
+
+    def test_a_stale_day_is_the_samples_local_day(self, db: Session) -> None:
+        """23:30 UTC on Jan 4 is Jan 5 at +02:00: Jan 4 holds nothing, though its UTC date does."""
+        source = DataSourceFactory()
+        self._heart_rate(source, datetime(2024, 1, 4, 23, 30, tzinfo=timezone.utc), zone_offset="+02:00")
+        self._drop(source, date(2024, 1, 4))
+        read = partial(self._page, db, source, series_type=SeriesType.heart_rate)
+
+        assert (read()[0], read()[1].has_more) == ([], False)
+        self._drop(source, date(2024, 1, 5))
+        params = TimeSeriesQueryParams()
+        edges = [
+            SeriesAggregateRepository().stale_edge_day(
+                db,
+                source.user_id,
+                params,
+                [SeriesType.heart_rate],
+                {source.id: {date(2024, 1, day) for day in (3, 4, 5, 6)}},
+                date(2024, 1, 1),
+                date(2024, 1, 31),
+                latest=latest,
+            )
+            for latest in (False, True)
+        ]
+        assert edges == [date(2024, 1, 5), date(2024, 1, 5)]
+        assert (len(read()[0]), read()[1].has_more) == (1, False)
+
+    def test_no_stale_day_in_the_range_costs_no_query(self, db: Session, mocker: MockerFixture) -> None:
+        source = DataSourceFactory()
+        execute = mocker.spy(db, "execute")
+        stale = {source.id: {date(2023, 12, 31), date(2024, 2, 1)}}
+
+        edge = SeriesAggregateRepository().stale_edge_day(
+            db, source.user_id, TimeSeriesQueryParams(), [], stale, date(2024, 1, 1), date(2024, 1, 31)
+        )
+
+        assert (edge, execute.call_count) == (None, 0)
 
 
 class TestPriorityDayReadsBeforeTheRollup:

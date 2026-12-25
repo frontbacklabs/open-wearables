@@ -601,7 +601,9 @@ fork divergence.
     write, and requeues a batch where every source fails without a limit. Held days stay out
     of `has_dirty_days()`, or the task that restarts itself uses up every attempt at once.
     A day dropped after its last attempt stays in `SOURCE_DAYS_KEY`, so reads count it from
-    its samples instead of trusting its old row.
+    its samples instead of trusting its old row. As such days can stay for good, keep
+    `SeriesAggregateRepository.stale_edge_day` in `_period_timeseries`: a day that holds none
+    of the requested series must not be a page edge, or paging stops at it with no cursor.
     Candidate for upstreaming.
 45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
     Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
