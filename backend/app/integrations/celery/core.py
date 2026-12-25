@@ -242,6 +242,8 @@ def create_celery() -> Celery:
         # begin fork-provider: coros
         "sweep-revoked": {"task": CeleryTask.SWEEP_REVOKED, "schedule": 3600.0},
         # end fork-provider: coros
+        # Fork: picks up detached sources whose purge was not queued, was interrupted or failed.
+        "purge-detached-sources": {"task": CeleryTask.PURGE_DETACHED_SOURCES, "schedule": 600.0},
         "sync-all-users-periodic": {
             "task": CeleryTask.SYNC_ALL_USERS,
             "schedule": float(settings.sync_interval_seconds),

@@ -28,6 +28,10 @@ class HealthScoreService(
     def get_by_any_component(self, db_session: DbSession, components: list[str]) -> list[HealthScore]:
         return self.crud.get_by_any_component(db_session, components)
 
+    def create(self, db_session: DbSession, creator: HealthScoreCreate) -> HealthScore | None:  # ty: ignore[incompatible-method-override]
+        """Fork: None when the score belongs to a detached source, whose data is being purged."""
+        return self.crud.create(db_session, creator)
+
     def bulk_create(self, db_session: DbSession, scores: list[HealthScoreCreate]) -> WriteCounts:
         return self.crud.bulk_create(db_session, scores)
 

@@ -10,13 +10,14 @@ from sqlalchemy import Engine, delete, event, text
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, ProviderPriority, SampleOwner, SeriesSample, User
-from app.repositories import sample_owners
+from app.repositories import detached_sources
 from app.repositories.archival_repository import DataPointSeriesArchiveRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
 from app.repositories.data_source_repository import DataSourceRepository
 from app.schemas.enums import ProviderName, SeriesType
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.schemas.providers.throne import SessionSummary
+from app.services.detached_source_purge import purge_detached_sources
 from app.services.providers.coros.strategy import CorosStrategy
 from app.services.providers.mcp_common import sleep as sleep_provider
 from app.services.providers.throne.strategy import ThroneStrategy
@@ -71,7 +72,8 @@ def test_reassignment_during_cleanup(engine: Engine, provider: str, timing: str,
             assert updated.wait(timeout=5)
 
     end = START + timedelta(hours=4)
-    with Session(engine) as db, ThreadPoolExecutor(max_workers=1) as pool:
+    # Cleanup commits midway. Pin its connection, or the pool can hand it another one and cleanup_pid goes stale.
+    with engine.connect() as connection, Session(connection) as db, ThreadPoolExecutor(max_workers=1) as pool:
         # Source creation also commits a global priority outside the user cascade.
         slug = ProviderName.COROS if provider == "sleep" else ProviderName.THRONE
         had_priority = db.query(ProviderPriority).filter_by(provider=slug).first() is not None
@@ -189,8 +191,8 @@ def test_link_follows_merged_source(db: Session) -> None:
 
 
 @pytest.mark.parametrize("path", ["account", "provider"])
-def test_purge_batches_before_parent_cascade(db: Session, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
-    monkeypatch.setattr(sample_owners, "_DELETE_BATCH_SIZE", 2)
+def test_deletion_leaves_samples_to_purge_batches(db: Session, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    monkeypatch.setattr(detached_sources, "SAMPLE_BATCH_SIZE", 2)
     user_id = UserFactory().id
     other_id = UserFactory().id
     rows = [
@@ -209,10 +211,13 @@ def test_purge_batches_before_parent_cascade(db: Session, monkeypatch: pytest.Mo
 
     if path == "account":
         user_service.delete(db, user_id)
-        assert sorted(batches) == [1, 1, 2, 2]
     else:
         assert DataSourceRepository().delete_user_provider_data(db, user_id, ProviderName.COROS) == 1
-        assert batches == [2, 2, 1]
+    assert batches == []
+    assert db.query(SeriesSample).count() == len(rows)
+    assert purge_detached_sources(db, budget_seconds=60)
+    # Each source ends with an empty batch: 5 COROS samples, and 1 Throne sample when the whole account goes.
+    assert sorted(batches) == ([0, 0, 1, 1, 2, 2] if path == "account" else [0, 1, 2, 2])
     expected = {(other_id, ProviderName.COROS)}
     if path == "provider":
         expected.add((user_id, ProviderName.THRONE))

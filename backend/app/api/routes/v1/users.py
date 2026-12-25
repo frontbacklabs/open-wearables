@@ -70,7 +70,11 @@ def create_user(payload: UserCreate, db: DbSession, _api_key: ApiKeyDep):
 
 @router.delete("/users/{user_id}", response_model=UserRead)
 def delete_user(user_id: str, db: DbSession, _api_key: ApiKeyDep):
-    """Delete a user and, by cascade, all of their data.
+    """Delete a user and all of their data.
+
+    The user is gone and their data is out of reach when the call returns. Erasing the stored rows
+    finishes in the background and is retried until done. A `503` means a sync held the data for too
+    long and nothing was deleted: send the request again.
 
     Takes an API key rather than a developer token so the systems that create users
     server-to-server can also remove them: the user table mirrors the calling system's

@@ -67,7 +67,7 @@ _SELECT_WORKOUTS = text("""
            ) AS connected
     FROM event_record er
     JOIN data_source ds ON ds.id = er.data_source_id
-    WHERE er.category = :category AND ds.provider = :provider
+    WHERE er.category = :category AND ds.provider = :provider AND ds.user_id IS NOT NULL
     ORDER BY er.start_datetime DESC
 """)
 

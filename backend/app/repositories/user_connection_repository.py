@@ -308,7 +308,9 @@ class UserConnectionRepository(
             .where(
                 UserConnection.user_id == user_id, UserConnection.provider == provider, UserConnection.status == status
             )
-            .with_for_update()
+            # Not FOR UPDATE: a sync inserting a source key-shares this row while it holds the source lock
+            # the purge takes next, so the two would deadlock.
+            .with_for_update(key_share=True)
             .execution_options(populate_existing=True)
         )
 

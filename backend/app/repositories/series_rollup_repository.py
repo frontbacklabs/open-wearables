@@ -121,8 +121,11 @@ _DAYS_BEFORE = text(f"""
         AND s.recorded_at < :hi AND {_SAMPLE_DAY} < :cutoff
 """)
 
-_SOURCES = text("SELECT id FROM data_source WHERE id > :after ORDER BY id LIMIT :limit")
-_SOURCES_REACHED = text("SELECT count(*) FILTER (WHERE id <= :reached), count(*) FROM data_source")
+# Fork: sources without an owner are detached and waiting for the purge.
+_SOURCES = text("SELECT id FROM data_source WHERE id > :after AND user_id IS NOT NULL ORDER BY id LIMIT :limit")
+_SOURCES_REACHED = text(
+    "SELECT count(*) FILTER (WHERE id <= :reached), count(*) FROM data_source WHERE user_id IS NOT NULL"
+)
 
 _SESSION_CATEGORIES = [EventCategory.SLEEP.value, EventCategory.WORKOUT.value]
 # A sum is kept only where the series is summed: a day's heart rates added up mean nothing.
@@ -154,6 +157,8 @@ class SeriesRollupRepository:
         so a day cannot regain a summary of samples it lost.
         """
         session_sources = self._lock_mutable_source(db_session, source_id)  # fork-provider: coros
+        if not session_sources:  # Fork: detached, its rows are being purged
+            return set()
         changed: set[date] = set()
         for run in _runs(sorted(set(days))):
             lo = utc_midnight(run[0]) - OFFSET_REACH
@@ -171,6 +176,8 @@ class SeriesRollupRepository:
         # fork-provider: coros — serialize the stats read and write with sample reassignment.
         if owner is None:
             return [source_id]
+        if owner.user_id is None:
+            return []
         provider = ProviderName(owner.provider)
         if provider.value in SDK_PROVIDERS or provider == ProviderName.COROS:  # fork-provider: coros
             DataSourceRepository.lock_users(db_session, provider, {owner.user_id})

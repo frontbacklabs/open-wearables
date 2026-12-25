@@ -876,7 +876,7 @@
           "External: Users"
         ],
         "summary": "Delete User",
-        "description": "Delete a user and, by cascade, all of their data.\n\nTakes an API key rather than a developer token so the systems that create users\nserver-to-server can also remove them: the user table mirrors the calling system's\none-to-one, and a mirror that can only be added to drifts the moment anything is\ndeleted upstream. ApiKeyDep still accepts a developer JWT, so dashboard callers are\nunaffected.",
+        "description": "Delete a user and all of their data.\n\nThe user is gone and their data is out of reach when the call returns. Erasing the stored rows\nfinishes in the background and is retried until done. A `503` means a sync held the data for too\nlong and nothing was deleted: send the request again.\n\nTakes an API key rather than a developer token so the systems that create users\nserver-to-server can also remove them: the user table mirrors the calling system's\none-to-one, and a mirror that can only be added to drifts the moment anything is\ndeleted upstream. ApiKeyDep still accepts a developer JWT, so dashboard callers are\nunaffected.",
         "operationId": "delete_user_api_v1_users__user_id__delete",
         "security": [
           {
@@ -1674,7 +1674,7 @@
           "External: Connections"
         ],
         "summary": "Delete Provider Data Endpoint",
-        "description": "Delete all of a user's data for a provider and revoke the connection.",
+        "description": "Delete all of a user's data for a provider and revoke the connection.\n\nThe data is out of the user's reach when the call returns. Erasing the stored rows finishes in\nthe background and is retried until done. A `503` means a sync held the data for too long and\nnone of it was deleted: send the request again.",
         "operationId": "delete_provider_data_endpoint_api_v1_users__user_id__connections__provider__data_delete",
         "security": [
           {

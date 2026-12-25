@@ -68,7 +68,7 @@ _DUPLICATES = text("""
     SELECT r.id, r.keeper_id, r.data_source_id, r.external_id, r.start_datetime, r.end_datetime, r.zone_offset,
            ds.user_id, ds.provider
     FROM ranked r
-    JOIN data_source ds ON ds.id = r.data_source_id
+    JOIN data_source ds ON ds.id = r.data_source_id AND ds.user_id IS NOT NULL
     WHERE r.id <> r.keeper_id
     ORDER BY r.keeper_id, r.created_at DESC, r.id DESC
 """)

@@ -125,6 +125,7 @@ An error that needs no code of its own has the name of its HTTP status: `BAD_REQ
 | `INVITATION_WITHDRAWN` | 400 | The developer invitation was revoked, or its email was never delivered |
 | `PROVIDER_NOT_CONNECTED` | 404 | The user has not connected this provider |
 | `REAUTH_REQUIRED` | 409 | The user's grant is dead and the connection revoked; they must reconnect |
+| `PROVIDER_ACCOUNT_MISMATCH` | 409 | The user still has data from a different account of this provider; disconnect and delete that data before connecting the new account |
 | `PROVIDER_ERROR` | 502 | The provider's API failed or did not respond |
 | `WITHINGS_ACCESS_DENIED` | 502 | Withings rejected the signature or app's endpoint access (277). Check app permissions with Withings. The connection stays active. |
 | `PROVIDER_AUTH_REJECTED` | 502 | The provider rejected the user's token for this request, often data the user did not consent to; the connection stays active |
@@ -377,4 +378,4 @@ Earlier releases answered errors with `{"detail": "..."}` only. The current form
 | 500 | Server Error | Internal error (please report) |
 | 501 | Not Implemented | The provider doesn't support this data type or operation |
 | 502 | Bad Gateway | The provider's API or object storage failed |
-| 503 | Service Unavailable | Provider rate limit, or a setting or service the deployment is missing |
+| 503 | Service Unavailable | Provider rate limit, a setting or service the deployment is missing, or a deletion that a running sync held up (nothing was deleted; retry) |

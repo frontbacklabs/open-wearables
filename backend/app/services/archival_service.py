@@ -287,7 +287,9 @@ class ArchivalService:
         owners = db.query(DataSource.id, DataSource.user_id).filter(DataSource.id.in_(days_by_source)).all()
         sources_by_user: dict[str, list[UUID]] = defaultdict(list)
         for source_id, user_id in owners:
-            sources_by_user[user_id].append(source_id)
+            # Fork: a detached source (no owner) is being purged, so its queued days are finished without a rollup.
+            if user_id is not None:
+                sources_by_user[user_id].append(source_id)
         return sources_by_user
 
     def drop_reconciled_days(

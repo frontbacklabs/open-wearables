@@ -1,6 +1,7 @@
 """Throne provider strategy (fork-only, personal API-key connect)."""
 
 from datetime import datetime, timedelta, timezone
+from math import ceil
 
 from sqlalchemy import text
 
@@ -16,6 +17,7 @@ from app.services.providers.base_strategy import (
     InvalidApiKeyError,
     ProviderCapabilities,
     ProviderCoverage,
+    ProviderRateLimitedError,
     ProviderUnavailableError,
 )
 from app.services.providers.throne.api_key import encrypt_token
@@ -35,6 +37,12 @@ logger = get_logger(__name__)
 
 _TOKEN_PREFIX = "thr_pat_live_"
 _MAX_TOKEN_LENGTH = 512
+
+
+class ProviderAccountMismatchError(ConflictError):
+    """The user still has data from a different account of this provider."""
+
+    code = "PROVIDER_ACCOUNT_MISMATCH"
 
 
 class ThroneStrategy(BaseProviderStrategy):
@@ -91,8 +99,8 @@ class ThroneStrategy(BaseProviderStrategy):
         except ThroneRateLimitedError as e:
             detail = "Throne is temporarily rate limited"
             if e.retry_after is not None:
-                detail += f"; retry after {int(e.retry_after)} seconds"
-            raise ProviderUnavailableError(detail) from None
+                detail += f"; retry after {max(1, ceil(e.retry_after))} seconds"
+            raise ProviderRateLimitedError(detail, e.retry_after) from None
         except (ThroneInvalidArgumentError, ThroneUnavailableError, ValueError):
             raise ProviderUnavailableError("Throne could not validate the API key right now") from None
 
@@ -150,7 +158,9 @@ class ThroneStrategy(BaseProviderStrategy):
                 is not None
             )
             if has_retained_data:
-                raise ConflictError("A different Throne account has retained data; purge it before switching accounts")
+                raise ProviderAccountMismatchError(
+                    "A different Throne account has retained data; purge it before switching accounts"
+                )
         existing.provider_user_id = profile.id
         existing.access_token = ciphertext
         existing.refresh_token = None

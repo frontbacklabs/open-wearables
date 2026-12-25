@@ -33,7 +33,7 @@ def backfill_device_types(db: Session, *, dry_run: bool) -> Counter[str]:
     Returns a count of changes keyed by ``"<provider>: <old> -> <new>"``.
     """
     changes: Counter[str] = Counter()
-    for ds in db.query(DataSource).all():
+    for ds in db.query(DataSource).filter(DataSource.user_id.is_not(None)).all():
         try:
             provider = ProviderName(ds.provider)
         except ValueError:

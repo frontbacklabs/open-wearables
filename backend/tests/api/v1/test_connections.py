@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.models import DataSource, EventRecord, HealthScore, SeriesSample, User, UserConnection, WorkoutDetails
 from app.schemas.auth import ConnectionStatus
+from app.services.detached_source_purge import purge_detached_sources
 from app.utils.security import create_access_token
 from tests.factories import (
     ApiKeyFactory,
@@ -788,7 +789,7 @@ class TestDeleteProviderDataEndpoint:
         return data_source
 
     def test_delete_data_removes_all_provider_data_and_revokes(self, client: TestClient, db: Session) -> None:
-        """Deleting provider data removes every dependent row (via cascade) and revokes the connection."""
+        """Deleting provider data revokes the connection at once and removes every dependent row in the purge."""
         # Arrange
         user = UserFactory()
         UserConnectionFactory(user=user, provider="apple", status=ConnectionStatus.ACTIVE)
@@ -804,6 +805,11 @@ class TestDeleteProviderDataEndpoint:
         assert response.status_code == 204
         db.expire_all()
         assert db.query(DataSource).filter_by(user_id=user.id, provider="apple").count() == 0
+        assert db.query(HealthScore).filter_by(user_id=user.id, provider="apple").count() == 0
+        # The purge erases what the request only put out of reach.
+        assert purge_detached_sources(db, budget_seconds=60)
+        db.expire_all()
+        assert db.query(DataSource).filter_by(id=ds_id).count() == 0
         assert db.query(EventRecord).filter_by(data_source_id=ds_id).count() == 0
         assert db.query(WorkoutDetails).count() == 0
         assert db.query(SeriesSample).filter_by(data_source_id=ds_id).count() == 0
