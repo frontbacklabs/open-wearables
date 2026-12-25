@@ -71,7 +71,8 @@ def test_reassignment_during_cleanup(engine: Engine, provider: str, timing: str,
             assert updated.wait(timeout=5)
 
     end = START + timedelta(hours=4)
-    with Session(engine) as db, ThreadPoolExecutor(max_workers=1) as pool:
+    # Cleanup commits midway. Pin its connection, or the pool can hand it another one and cleanup_pid goes stale.
+    with engine.connect() as connection, Session(connection) as db, ThreadPoolExecutor(max_workers=1) as pool:
         # Source creation also commits a global priority outside the user cascade.
         slug = ProviderName.COROS if provider == "sleep" else ProviderName.THRONE
         had_priority = db.query(ProviderPriority).filter_by(provider=slug).first() is not None
