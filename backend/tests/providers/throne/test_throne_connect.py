@@ -14,10 +14,10 @@ from app.schemas.auth import ConnectionStatus
 from app.schemas.model_crud.data_priority import ProviderSettingUpdate
 from app.services.provider_settings_service import provider_settings_service
 from app.services.providers.base_strategy import InvalidApiKeyError, ProviderUnavailableError
-from app.services.providers.throne.api_key import decrypt_token
-from app.services.providers.throne.strategy import ThroneStrategy
+from app.services.providers.throne.api_key import decrypt_token, encrypt_token
+from app.services.providers.throne.strategy import ProviderAccountMismatchError, ThroneStrategy
 from app.utils.exceptions import ConfigurationError, ConflictError
-from tests.factories import ApiKeyFactory, DataSourceFactory, UserFactory
+from tests.factories import ApiKeyFactory, DataSourceFactory, UserConnectionFactory, UserFactory
 from tests.providers.throne.conftest import TEST_KEY, TEST_TOKEN, wire_strategy
 from tests.utils import api_key_headers
 
@@ -149,7 +149,7 @@ def test_different_throne_account_requires_disconnect(db: Session, strategy: Thr
     )
     wire_strategy(strategy, lambda request: other_account, [])
 
-    with pytest.raises(ConflictError, match="different Throne account"):
+    with pytest.raises(ProviderAccountMismatchError, match="different Throne account"):
         strategy.connect_with_api_key(db, user.id, TEST_TOKEN + "_other")
 
     existing = db.query(UserConnection).filter_by(user_id=user.id, provider="throne").one()
@@ -158,6 +158,63 @@ def test_different_throne_account_requires_disconnect(db: Session, strategy: Thr
     db.commit()
     switched = strategy.connect_with_api_key(db, user.id, TEST_TOKEN + "_other")
     assert switched.provider_user_id == "throne-user-2"
+
+
+@pytest.mark.parametrize("status", [ConnectionStatus.ACTIVE, ConnectionStatus.REVOKED])
+def test_connect_different_account_with_retained_data_has_own_code(
+    client: TestClient, db: Session, strategy: ThroneStrategy, mocker: MockerFixture, status: ConnectionStatus
+) -> None:
+    wire_strategy(strategy, lambda request: me_response(), [])
+    mocker.patch("app.api.routes.v1.connections.factory.get_provider", return_value=strategy)
+    delay = mocker.patch("app.integrations.celery.tasks.sync_vendor_data.delay")
+    user = UserFactory()
+    stored_token = encrypt_token(TEST_TOKEN)
+    connection = UserConnectionFactory(
+        user=user, provider="throne", provider_user_id="throne-user-2", access_token=stored_token, status=status
+    )
+    DataSourceFactory(user=user, provider="throne")
+    pasted_token = TEST_TOKEN + "_other"
+
+    response = client.post(
+        f"/api/v1/users/{user.id}/connections/throne",
+        json={"api_key": pasted_token},
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+    )
+
+    # Bare booleans, so a failure never prints a token.
+    token_leaked = pasted_token in response.text
+    assert not token_leaked
+    assert response.status_code == 409
+    assert response.json()["code"] == "PROVIDER_ACCOUNT_MISMATCH"
+    db.refresh(connection)
+    token_unchanged = connection.access_token == stored_token
+    assert token_unchanged
+    assert connection.provider_user_id == "throne-user-2"
+    assert connection.status == status
+    delay.assert_not_called()
+
+
+def test_connect_account_active_on_another_user_keeps_conflict_code(
+    client: TestClient, db: Session, strategy: ThroneStrategy, mocker: MockerFixture
+) -> None:
+    wire_strategy(strategy, lambda request: me_response(), [])
+    mocker.patch("app.api.routes.v1.connections.factory.get_provider", return_value=strategy)
+    delay = mocker.patch("app.integrations.celery.tasks.sync_vendor_data.delay")
+    UserConnectionFactory(user=UserFactory(), provider="throne", provider_user_id="throne-user-1")
+    user = UserFactory()
+
+    response = client.post(
+        f"/api/v1/users/{user.id}/connections/throne",
+        json={"api_key": TEST_TOKEN},
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+    )
+
+    token_leaked = TEST_TOKEN in response.text
+    assert not token_leaked
+    assert response.status_code == 409
+    assert response.json()["code"] == "CONFLICT"
+    assert db.query(UserConnection).filter_by(user_id=user.id, provider="throne").count() == 0
+    delay.assert_not_called()
 
 
 def test_malformed_profile_response_does_not_chain_names(db: Session, strategy: ThroneStrategy) -> None:

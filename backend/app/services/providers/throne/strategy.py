@@ -37,6 +37,12 @@ _TOKEN_PREFIX = "thr_pat_live_"
 _MAX_TOKEN_LENGTH = 512
 
 
+class ProviderAccountMismatchError(ConflictError):
+    """The user still has data from a different account of this provider."""
+
+    code = "PROVIDER_ACCOUNT_MISMATCH"
+
+
 class ThroneStrategy(BaseProviderStrategy):
     def __init__(self) -> None:
         super().__init__()
@@ -150,7 +156,9 @@ class ThroneStrategy(BaseProviderStrategy):
                 is not None
             )
             if has_retained_data:
-                raise ConflictError("A different Throne account has retained data; purge it before switching accounts")
+                raise ProviderAccountMismatchError(
+                    "A different Throne account has retained data; purge it before switching accounts"
+                )
         existing.provider_user_id = profile.id
         existing.access_token = ciphertext
         existing.refresh_token = None
