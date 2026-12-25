@@ -38,6 +38,8 @@ Content-Type: application/json
 
 The token is validated with `GET /me`, encrypted with the deployment's `THRONE_TOKEN_ENCRYPTION_KEY` Fernet key, and stored only as ciphertext. The response never contains the token or ciphertext. Posting again for the same user rotates the token and reactivates a revoked connection. The same active Throne account cannot be connected to two Open Wearables users.
 
+If Throne rate-limits the check, the endpoint answers `429`, with a `Retry-After` header in whole seconds when Throne gave a usable one. Other Throne failures answer `502`. Nothing is stored in either case.
+
 If `THRONE_TOKEN_ENCRYPTION_KEY` is unset or malformed, Throne is disabled while every other provider continues to run. The default request budget is `THRONE_REQUESTS_PER_MINUTE=6`, shared by the API and workers through Redis.
 
 ## Sync

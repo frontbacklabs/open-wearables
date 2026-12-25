@@ -149,6 +149,14 @@ class ProviderUnavailableError(Exception):
     """The provider could not confirm the key for a reason unrelated to its validity."""
 
 
+class ProviderRateLimitedError(ProviderUnavailableError):
+    """The provider rate-limited the key check; ``retry_after`` is its wait in seconds, if it gave a usable one."""
+
+    def __init__(self, detail: str, retry_after: float | None = None) -> None:
+        super().__init__(detail)
+        self.retry_after = retry_after
+
+
 class IncompleteSyncError(Exception):
     """A provider's load_data did not fully apply the requested window.
 

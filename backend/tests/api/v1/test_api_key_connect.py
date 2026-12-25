@@ -13,7 +13,12 @@ from app.models import UserConnection
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.auth import ConnectionStatus, LiveSyncMode
 from app.schemas.model_crud.user_management import UserConnectionCreate
-from app.services.providers.base_strategy import InvalidApiKeyError, ProviderCapabilities, ProviderUnavailableError
+from app.services.providers.base_strategy import (
+    InvalidApiKeyError,
+    ProviderCapabilities,
+    ProviderRateLimitedError,
+    ProviderUnavailableError,
+)
 from tests.factories import ApiKeyFactory, UserFactory
 from tests.utils import api_key_headers
 
@@ -172,7 +177,7 @@ class TestApiKeyConnectEndpoint:
         db: Session,
         mocker: MockerFixture,
     ) -> None:
-        strategy = DummyApiKeyStrategy(error=ProviderUnavailableError("provider returned HTTP 429"))
+        strategy = DummyApiKeyStrategy(error=ProviderUnavailableError("provider returned HTTP 500"))
         mocker.patch("app.api.routes.v1.connections.factory.get_provider", return_value=strategy)
         user = UserFactory()
 
@@ -183,6 +188,44 @@ class TestApiKeyConnectEndpoint:
         )
 
         assert response.status_code == 502
+        assert "Retry-After" not in response.headers
+        assert TEST_API_KEY not in response.text
+        assert (
+            db.query(UserConnection)
+            .filter(UserConnection.user_id == user.id, UserConnection.provider == "garmin")
+            .count()
+            == 0
+        )
+
+    @pytest.mark.parametrize(
+        ("retry_after", "header"),
+        [
+            pytest.param(17, "17", id="whole-seconds"),
+            pytest.param(0.4, "1", id="fraction-rounds-up"),
+            pytest.param(None, None, id="unknown-wait"),
+        ],
+    )
+    def test_provider_rate_limit_returns_429_and_stores_nothing(
+        self,
+        client: TestClient,
+        db: Session,
+        mocker: MockerFixture,
+        retry_after: float | None,
+        header: str | None,
+    ) -> None:
+        strategy = DummyApiKeyStrategy(error=ProviderRateLimitedError("provider is rate limited", retry_after))
+        mocker.patch("app.api.routes.v1.connections.factory.get_provider", return_value=strategy)
+        user = UserFactory()
+
+        response = client.post(
+            f"/api/v1/users/{user.id}/connections/garmin",
+            json={"api_key": TEST_API_KEY},
+            headers=_headers(),
+        )
+
+        assert response.status_code == 429
+        assert response.json()["detail"] == "provider is rate limited"
+        assert response.headers.get("Retry-After") == header
         assert TEST_API_KEY not in response.text
         assert (
             db.query(UserConnection)

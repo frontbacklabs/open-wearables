@@ -5,12 +5,12 @@ the same key before a request, so workers and the API share the configured budge
 """
 
 import time
-from contextlib import suppress
 from typing import Any
 
 import httpx
 
 from app.integrations.redis_client import get_redis_client
+from app.services.providers.api_client import _parse_retry_after
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -101,9 +101,7 @@ class ThroneClient:
             logger.warning("Throne request failed", category="unauthenticated", status_code=401)
             raise ThroneUnauthorizedError(401)
         if response.status_code == 429:
-            retry_after = None
-            with suppress(ValueError):
-                retry_after = float(response.headers.get("Retry-After", ""))
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
             logger.warning("Throne request failed", category="rate_limited", status_code=429)
             raise ThroneRateLimitedError(retry_after)
         if response.status_code == 400:
