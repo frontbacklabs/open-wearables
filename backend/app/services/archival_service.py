@@ -11,6 +11,8 @@ from itertools import batched
 from uuid import UUID
 
 from celery.exceptions import SoftTimeLimitExceeded
+from psycopg import OperationalError as PsycopgOperationalError
+from sqlalchemy.exc import DBAPIError
 
 from app.config import settings
 from app.database import DbSession
@@ -59,6 +61,14 @@ DELETE_DAYS_PER_BATCH = 3
 # Data sources looked up at once by retention.
 RETENTION_SOURCES_PER_QUERY = 50
 _FIRST_ID = UUID(int=0)
+
+
+def _lost_connection(exc: Exception) -> bool:
+    """Whether the database went away, rather than refused the statement: it broke the connection, or could not be
+    connected to. A statement timeout is an OperationalError too, but one the server sent, with an SQLSTATE."""
+    return isinstance(exc, DBAPIError) and (
+        exc.connection_invalidated or (isinstance(exc.orig, PsycopgOperationalError) and exc.orig.sqlstate is None)
+    )
 
 
 class ArchivalService:
@@ -200,6 +210,8 @@ class ArchivalService:
 
         if recovered := rollup_queue.recover_dirty_days():
             logger.warning("Rollup: days left by a run that died, queued again", recovered_days=recovered)
+        if retried := rollup_queue.queue_due_days():
+            logger.info("Rollup: held days are due, queued again", retried_days=retried)
         while not out_of_time():
             batch = rollup_queue.pop_dirty_days(ROLLUP_BATCH_SIZE)
             if not batch:
@@ -224,8 +236,10 @@ class ArchivalService:
         """A source at a time, a month of its days per commit; the days the run has no time left for go back.
         With reconcile on, the recent days rolled up are queued to be merged across the user's sources.
 
-        A source that fails is logged and its days dropped (the next write to them queues them again); when
-        every source fails the cause is not the data, the batch goes back on the queue and the error propagates.
+        Where a source fails, the days of the failing commit are held for a later run, up to MAX_ROLLUP_ATTEMPTS
+        times, and its days after them wait along. When two or more sources were tried and every one failed, the
+        cause is likely not the data: the run stops with an error, the days held all the same. Neither a time
+        limit nor a lost database connection counts as a failed attempt: the days not settled yet are queued again.
         """
         days_by_source: dict[UUID, list[date]] = defaultdict(list)
         for source_id, day in batch:
@@ -236,51 +250,73 @@ class ArchivalService:
         # Older days are merged only when a read asks for them: a history import must not merge years.
         stored_since = date.today() - timedelta(days=settings.reconcile_stored_days)
         to_reconcile: list[tuple[str, date]] = []
-        rolled_up, failed, left = 0, [], []
+        # held: failed, or behind a failure; the hold itself has settled them, whether held, dropped or queued again.
+        held: set[tuple[UUID, date]] = set()
+        done: list[tuple[UUID, date]] = []
+        left: list[tuple[UUID, date]] = []
+        tried: set[UUID] = set()
+        errors: list[Exception] = []
         try:
             for user_id, source_ids in sources_by_user.items():
                 done_days: set[date] = set()
                 for source_id in source_ids:
-                    days = days_by_source[source_id]
-                    done = 0
-                    try:
-                        for chunk in batched(sorted(days), ROLLUP_DAYS_PER_COMMIT):
-                            if out_of_time():
-                                break
+                    days = sorted(days_by_source[source_id])
+                    for start in range(0, len(days), ROLLUP_DAYS_PER_COMMIT):
+                        if out_of_time():
+                            left.extend((source_id, day) for day in days[start:])
+                            break
+                        chunk = days[start : start + ROLLUP_DAYS_PER_COMMIT]
+                        tried.add(source_id)
+                        try:
                             changed_days = self.rollup_repo.roll_up(db, source_id, chunk, frozen_before)
                             db.commit()
-                            if changed_days:
-                                changed[user_id].update(changed_days)
-                            done += len(chunk)
-                            done_days.update(chunk)
-                    except SoftTimeLimitExceeded:
-                        raise
-                    except Exception as exc:
-                        db.rollback()
-                        failed.append((source_id, days, exc))
-                        continue
-                    rolled_up += done
-                    left.extend((source_id, day) for day in sorted(days)[done:])
+                        except SoftTimeLimitExceeded:
+                            raise
+                        except Exception as exc:
+                            db.rollback()
+                            if _lost_connection(exc):
+                                raise
+                            # At once, not after the batch: a run killed later must not forget the attempt.
+                            self._hold_failed_days(source_id, chunk, days[start + len(chunk) :], exc)
+                            held.update((source_id, day) for day in days[start:])
+                            errors.append(exc)
+                            break
+                        if changed_days:
+                            changed[user_id].update(changed_days)
+                        done.extend((source_id, day) for day in chunk)
+                        done_days.update(chunk)
                 if settings.reconcile_enabled:
                     to_reconcile.extend((user_id, day) for day in done_days if day >= stored_since)
-        except SoftTimeLimitExceeded:
-            # Killed next; what is committed stays, the rest is rolled up again by the next run.
+        except (SoftTimeLimitExceeded, DBAPIError):
+            # What is committed stays and is rolled up again by the next run with the rest, its merge not queued yet.
             db.rollback()
-            rollup_queue.requeue_dirty_days(batch)
+            rollup_queue.requeue_dirty_days(pair for pair in batch if pair not in held)
+            # Queued again, so this only clears their failed attempts.
+            rollup_queue.finish_dirty_days(done)
             raise
-        if failed and len(failed) == len(days_by_source):
-            rollup_queue.requeue_dirty_days(batch)
-            raise failed[0][2]
-        for source_id, days, exc in failed:
+        rollup_queue.requeue_dirty_days(left)
+        rollup_queue.finish_dirty_days(set(batch) - held - set(left))
+        rollup_queue.queue_reconcile_days(to_reconcile)
+        if len(errors) > 1 and len(errors) == len(tried):
+            # An error of its own: each source's is logged, and Sentry drops one it has seen.
+            raise RuntimeError("Rollup: every data source of a batch failed") from errors[0]
+        return len(done)
+
+    @staticmethod
+    def _hold_failed_days(source_id: UUID, failed: list[date], untried: list[date], exc: Exception) -> None:
+        for attempt, days in rollup_queue.hold_failed_days(source_id, failed, untried).items():
             logger.error(
-                "Rollup: skipped the days of a data source",
+                "Rollup: gave up on days of a data source, out of attempts"
+                if attempt == rollup_queue.MAX_ROLLUP_ATTEMPTS
+                else "Rollup: days of a data source failed",
+                # Adds the error type; the logger keeps parameters and rejected values out of text and traceback.
                 exc_info=exc,
+                data_source_id=str(source_id),
+                attempt=attempt,
+                first_day=min(days).isoformat(),
+                last_day=max(days).isoformat(),
                 day_count=len(days),
             )
-        rollup_queue.requeue_dirty_days(left)
-        rollup_queue.finish_dirty_days(batch)
-        rollup_queue.queue_reconcile_days(to_reconcile)
-        return rolled_up
 
     @staticmethod
     def _sources_by_user(db: DbSession, days_by_source: dict[UUID, list[date]]) -> dict[str, list[UUID]]:
