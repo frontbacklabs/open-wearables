@@ -13,7 +13,7 @@ from app.models import UserConnection
 from app.schemas.auth import ConnectionStatus
 from app.schemas.model_crud.data_priority import ProviderSettingUpdate
 from app.services.provider_settings_service import provider_settings_service
-from app.services.providers.base_strategy import InvalidApiKeyError, ProviderUnavailableError
+from app.services.providers.base_strategy import InvalidApiKeyError, ProviderRateLimitedError, ProviderUnavailableError
 from app.services.providers.throne.api_key import decrypt_token
 from app.services.providers.throne.strategy import ThroneStrategy
 from app.utils.exceptions import ConfigurationError, ConflictError
@@ -73,13 +73,59 @@ def test_connect_success_encrypts_token_and_stores_no_names(
 def test_rejected_or_unavailable_token_stores_nothing(db: Session, strategy: ThroneStrategy, status: int) -> None:
     headers = {"Retry-After": "17"} if status == 429 else {}
     wire_strategy(strategy, lambda request: httpx.Response(status, json={"code": "ERROR"}, headers=headers), [])
-    error = InvalidApiKeyError if status == 401 else ProviderUnavailableError
-    with pytest.raises(error) as caught:
+    errors = {401: InvalidApiKeyError, 429: ProviderRateLimitedError, 500: ProviderUnavailableError}
+    with pytest.raises(errors[status]) as caught:
         strategy.connect_with_api_key(db, "user", TEST_TOKEN)
     if status == 429:
         assert "17" in str(caught.value)
+        assert caught.value.retry_after == 17
     assert TEST_TOKEN not in str(caught.value)
     assert db.query(UserConnection).filter_by(provider="throne").count() == 0
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_status", "expected_header"),
+    [
+        pytest.param(httpx.Response(429, headers={"Retry-After": "17"}), 429, "17", id="429-seconds"),
+        pytest.param(httpx.Response(429), 429, None, id="429-no-header"),
+        pytest.param(httpx.Response(429, headers={"Retry-After": "nan"}), 429, None, id="429-nan"),
+        pytest.param(httpx.Response(429, headers={"Retry-After": "inf"}), 429, None, id="429-inf"),
+        pytest.param(httpx.Response(429, headers={"Retry-After": "-5"}), 429, None, id="429-negative"),
+        pytest.param(httpx.Response(500), 502, None, id="500"),
+        pytest.param(httpx.ConnectError("connection refused"), 502, None, id="network-error"),
+    ],
+)
+def test_connect_answers_throne_failure_and_stores_nothing(
+    client: TestClient,
+    db: Session,
+    strategy: ThroneStrategy,
+    mocker: MockerFixture,
+    answer: httpx.Response | httpx.ConnectError,
+    expected_status: int,
+    expected_header: str | None,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(answer, httpx.ConnectError):
+            raise answer
+        return answer
+
+    wire_strategy(strategy, handler, [])
+    mocker.patch("app.services.providers.throne.client.time.sleep")
+    mocker.patch("app.api.routes.v1.connections.factory.get_provider", return_value=strategy)
+    delay = mocker.patch("app.integrations.celery.tasks.sync_vendor_data.delay")
+    user = UserFactory()
+
+    response = client.post(
+        f"/api/v1/users/{user.id}/connections/throne",
+        json={"api_key": TEST_TOKEN},
+        headers=api_key_headers(ApiKeyFactory().plain_key),
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert response.headers.get("Retry-After") == expected_header
+    assert TEST_TOKEN not in response.text
+    assert db.query(UserConnection).filter_by(user_id=user.id).count() == 0
+    delay.assert_not_called()
 
 
 def test_same_throne_account_on_another_user_conflicts(db: Session, strategy: ThroneStrategy) -> None:

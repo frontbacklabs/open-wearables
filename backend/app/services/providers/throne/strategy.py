@@ -16,6 +16,7 @@ from app.services.providers.base_strategy import (
     InvalidApiKeyError,
     ProviderCapabilities,
     ProviderCoverage,
+    ProviderRateLimitedError,
     ProviderUnavailableError,
 )
 from app.services.providers.throne.api_key import encrypt_token
@@ -92,7 +93,7 @@ class ThroneStrategy(BaseProviderStrategy):
             detail = "Throne is temporarily rate limited"
             if e.retry_after is not None:
                 detail += f"; retry after {int(e.retry_after)} seconds"
-            raise ProviderUnavailableError(detail) from None
+            raise ProviderRateLimitedError(detail, e.retry_after) from None
         except (ThroneInvalidArgumentError, ThroneUnavailableError, ValueError):
             raise ProviderUnavailableError("Throne could not validate the API key right now") from None
 

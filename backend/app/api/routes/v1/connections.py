@@ -1,5 +1,6 @@
 import contextlib
 from datetime import datetime, timedelta, timezone  # fork: api-key-connect (upstream #1780)
+from math import ceil  # fork: api-key-connect (upstream #1780)
 
 from fastapi import APIRouter, HTTPException, Response, status
 
@@ -18,6 +19,7 @@ from app.services.provider_settings_service import provider_settings_service
 from app.services.providers.base_strategy import (  # fork: api-key-connect (upstream #1780)
     ApiKeyConnectable,  # fork: api-key-connect (upstream #1780)
     InvalidApiKeyError,  # fork: api-key-connect (upstream #1780)
+    ProviderRateLimitedError,  # fork: api-key-connect (upstream #1780)
     ProviderUnavailableError,  # fork: api-key-connect (upstream #1780)
 )
 from app.services.providers.factory import ProviderFactory
@@ -134,6 +136,9 @@ def connect_provider_with_api_key_endpoint(
         connection = strategy.connect_with_api_key(db, user_id, body.api_key.get_secret_value())
     except InvalidApiKeyError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+    except ProviderRateLimitedError as e:  # fork: api-key-connect (upstream #1780)
+        headers = {"Retry-After": str(max(1, ceil(e.retry_after)))} if e.retry_after is not None else None
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e), headers=headers) from e
     except ProviderUnavailableError as e:
         # The key may well be valid; the provider just could not confirm it right now.
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e)) from e
