@@ -68,7 +68,7 @@ _RENAME_CANDIDATES = text("""
                 THEN NULL ELSE device_model END AS new_model,
            CASE WHEN provider = 'polar' AND source IS NULL THEN 'polar' ELSE source END AS new_source
     FROM data_source
-    WHERE device_id IS NULL AND source_app_id IS NULL
+    WHERE device_id IS NULL AND source_app_id IS NULL AND user_id IS NOT NULL
       AND (lower(btrim(device_model)) = ANY(:placeholders)
            OR (provider = 'google_health' AND device_model = ANY(:platforms))
            OR (provider = 'polar' AND source IS NULL))

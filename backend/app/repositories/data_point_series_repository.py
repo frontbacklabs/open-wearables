@@ -53,6 +53,7 @@ from app.models.series_type_definition import SeriesTypeDefinition
 from app.repositories.aggregate_repository import AggregateRepository
 from app.repositories.data_source_repository import DATA_SOURCE_FIELDS, DataSourceIdentity, DataSourceRepository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
+from app.repositories.detached_sources import attached_sources
 from app.repositories.local_day import OFFSET_REACH
 from app.repositories.repositories import (
     CrudRepository,
@@ -484,7 +485,9 @@ class DataPointSeriesRepository(
             {(row.data_source_id, local_date(row.recorded_at, row.zone_offset)) for row in sample_rows},
         )
 
-        # 3. Widen what we hold per type, under the same provider the sources resolved to
+        # 3. Widen what we hold per type, under the same provider the sources resolved to. Fork: a source detached
+        # since it was resolved is being purged, so it holds nothing for the user.
+        attached = attached_sources(db_session, owners)
         data_type_coverage_repository.record(
             db_session,
             (
@@ -497,6 +500,7 @@ class DataPointSeriesRepository(
                     end=span.end,
                 )
                 for (source_id, type_id), span in spans.items()
+                if source_id in attached
             ),
         )
         return counts

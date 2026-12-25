@@ -551,12 +551,25 @@ fork divergence.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
     `f09130aa1201`. Its composite FK follows sample rekeys and cascades all
-    deletes. Preserve `delete_samples_before_cascade` in
-    `repositories/sample_owners.py` and its calls in `UserService.delete`
-    and `DataSourceRepository.delete_user_provider_data`. Even unlinked samples
-    incur FK trigger work, so a single large cascade can exceed the 15 s
-    statement timeout. Keep the batches in the parent deletion transaction
-    while the per-row FK exists. Keep `TimeSeriesSampleCreate.owner_id` in
+    deletes. Even unlinked samples incur FK trigger work, so deleting a large
+    source inside a request exceeds the 15 s statement timeout, rolls back and
+    starts over on every retry (FRO-11006). A deletion therefore only detaches:
+    `DataSourceRepository.detach_sources`, called by
+    `delete_user_provider_data` and `UserService.delete`, sets
+    `data_source.user_id` to NULL in one short transaction, bounded by
+    `deletion_lock_timeout` (a retryable 503). NULL means "its owner asked for
+    deletion, purge pending" and nothing else (migration `f11006aa1225`; its
+    downgrade refuses while such rows exist). The Celery task
+    `purge_detached_sources` (`repositories/detached_sources.py`,
+    `services/detached_source_purge.py`) then erases the rows, one small
+    committed batch per transaction; beat runs it every 10 minutes in case the
+    enqueue was lost. Taking upstream's cascading `DELETE` in either path
+    brings the timeout back, and its NOT NULL `user_id` breaks the detach.
+    Code that loads a source by id or walks all sources must skip a NULL owner
+    (`attached_sources`): otherwise webhooks, coverage, scores or rollups run
+    for no user, and the coverage backfill fails on its primary key. Never
+    reattach a detached source: a reconnect starts a new one, which is what
+    keeps its data out of the purge. Keep `TimeSeriesSampleCreate.owner_id` in
     `schemas/model_crud/activities/data_point_series.py`, the single and
     staged writes in `repositories/data_point_series_repository.py`
     (`create`, `try_commit`, `bulk_create`, `_StagingRow`, `_staging_rows`,

@@ -33,7 +33,7 @@ from app.services.data_migration_service import data_migration_service
 
 _USERS = text("""
     SELECT user_id, array_agg(id) FROM data_source
-    WHERE provider = :provider
+    WHERE provider = :provider AND user_id IS NOT NULL
     GROUP BY user_id ORDER BY user_id
 """)
 # Per user, with the user's Garmin sources bound, so each day is one range of the (source, type, time)

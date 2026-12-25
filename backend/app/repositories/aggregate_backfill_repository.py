@@ -44,7 +44,7 @@ _SUUNTO_SPEED = text("""
 # Probed per data source: a DISTINCT over the join read every workout of every source for each page.
 _SOURCES_WITH_WORKOUTS = text("""
     SELECT ds.id, ds.provider FROM data_source ds
-    WHERE ds.id > :after AND EXISTS (
+    WHERE ds.id > :after AND ds.user_id IS NOT NULL AND EXISTS (
         SELECT 1 FROM event_record er JOIN workout_details wd ON wd.record_id = er.id
         WHERE er.data_source_id = ds.id AND er.category = 'workout'
     )
@@ -52,12 +52,14 @@ _SOURCES_WITH_WORKOUTS = text("""
 """)
 
 _PROVIDER_SOURCES = text(
-    "SELECT id FROM data_source WHERE provider = :provider AND id > :after ORDER BY id LIMIT :limit"
+    "SELECT id FROM data_source WHERE provider = :provider AND id > :after AND user_id IS NOT NULL"
+    " ORDER BY id LIMIT :limit"
 )
 
 _ARCHIVE_SOURCES = text("""
     SELECT ds.id FROM data_source ds
-    WHERE ds.id > :after AND EXISTS (SELECT 1 FROM data_point_series_archive a WHERE a.data_source_id = ds.id)
+    WHERE ds.id > :after AND ds.user_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM data_point_series_archive a WHERE a.data_source_id = ds.id)
     ORDER BY ds.id LIMIT :limit
 """)
 

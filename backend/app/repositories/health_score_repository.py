@@ -113,6 +113,9 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
         if not creators:
             return WriteCounts(0, 0)
 
+        creators = self._without_detached(db_session, creators)
+        if not creators:
+            return WriteCounts(0, 0)
         creators = self._replace_earlier_scores_of_the_nights(db_session, creators)
         values = [c.model_dump() for c in creators]
 
@@ -120,6 +123,24 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
         inserted = len(db_session.execute(stmt).scalars().all())
         # Caller is responsible for commit — allows batching with other operations
         return WriteCounts(inserted, 0)
+
+    @staticmethod
+    def _without_detached(db_session: DbSession, creators: list[HealthScoreCreate]) -> list[HealthScoreCreate]:
+        """Fork: a score names its user itself, so one computed from a detached source would show until the purge."""
+        source_ids = {c.data_source_id for c in creators if c.data_source_id}
+        event_ids = {c.event_record_id for c in creators if c.event_record_id}
+        if not source_ids and not event_ids:
+            return creators
+        detached = set(
+            db_session.scalars(select(DataSource.id).where(DataSource.id.in_(source_ids), DataSource.user_id.is_(None)))
+        ) | set(
+            db_session.scalars(
+                select(EventRecord.id)
+                .join(DataSource, DataSource.id == EventRecord.data_source_id)
+                .where(EventRecord.id.in_(event_ids), DataSource.user_id.is_(None))
+            )
+        )
+        return [c for c in creators if c.data_source_id not in detached and c.event_record_id not in detached]
 
     @staticmethod
     def _replace_earlier_scores_of_the_nights(
@@ -200,6 +221,7 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
         Scores without a value are skipped.
         """
         # The highest of each key: ON CONFLICT DO UPDATE can't touch a row twice in one statement
+        creators = self._without_detached(db_session, creators)
         with_value = sorted((c for c in creators if c.value is not None), key=lambda c: c.value or 0)
         highest = {(c.user_id, c.provider, c.data_source_id, c.category, c.recorded_at): c for c in with_value}
         if not highest:

@@ -124,7 +124,8 @@ def reclassify_naps(
     run); a provider that flags naps keeps its flags. Flushes first, so the caller's pending sessions count.
     """
     data_source = _data_sources.get(db_session, data_source_id)
-    if data_source is None or data_source.provider not in NAP_INFERRED_PROVIDERS:
+    # Fork: a source without an owner is detached and being purged
+    if data_source is None or data_source.user_id is None or data_source.provider not in NAP_INFERRED_PROVIDERS:
         return []
     if wake_dates is None:
         first = last = None

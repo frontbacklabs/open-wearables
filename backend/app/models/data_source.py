@@ -57,7 +57,8 @@ class DataSource(BaseDbModel):
     )
 
     id: Mapped[PrimaryKey[UUID]]
-    user_id: Mapped[FKUser]
+    # NULL only while detached: the owner asked for deletion and the background purge is pending (fork).
+    user_id: Mapped[FKUser | None]
     provider: Mapped[ProviderName]
     user_connection_id: Mapped[FKUserConnection]
     device_model: Mapped[str_100 | None]

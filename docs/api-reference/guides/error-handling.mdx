@@ -377,4 +377,4 @@ Earlier releases answered errors with `{"detail": "..."}` only. The current form
 | 500 | Server Error | Internal error (please report) |
 | 501 | Not Implemented | The provider doesn't support this data type or operation |
 | 502 | Bad Gateway | The provider's API or object storage failed |
-| 503 | Service Unavailable | Provider rate limit, or a setting or service the deployment is missing |
+| 503 | Service Unavailable | Provider rate limit, a setting or service the deployment is missing, or a deletion that a running sync held up (nothing was deleted; retry) |

@@ -140,7 +140,7 @@ _HELD_SERIES_SPANS = f"""
         UNION ALL
         {_pair_spans("data_point_series_archive", "bucket_start_at")}
     ) s
-    JOIN data_source ds ON ds.id = s.data_source_id
+    JOIN data_source ds ON ds.id = s.data_source_id AND ds.user_id IS NOT NULL
     JOIN series_type_definition std ON std.id = s.series_type_definition_id
     GROUP BY ds.user_id, ds.provider, std.code
 """
@@ -150,7 +150,7 @@ _HELD_EVENT_SPANS = """
            LEAST(min(er.start_datetime), now()) AS coverage_start,
            LEAST(max(er.end_datetime), now()) AS coverage_end
     FROM event_record er
-    JOIN data_source ds ON ds.id = er.data_source_id
+    JOIN data_source ds ON ds.id = er.data_source_id AND ds.user_id IS NOT NULL
     WHERE er.data_source_id > :after AND er.data_source_id <= :upto
       AND er.category IS NOT NULL AND er.category <> ''
     GROUP BY ds.user_id, ds.provider, er.category

@@ -317,6 +317,8 @@ Verification attaches to the **Google Cloud project** — its consent screen and
         | Delete the data synced from a provider | `DELETE /api/v1/users/{user_id}/connections/{provider}/data` |
         | Delete the user entirely | `DELETE /api/v1/users/{user_id}` |
 
+        Deleted data is out of reach as soon as the call returns. The stored rows are erased in the background and retried until done.
+
         Retention is configurable too — see [Data lifecycle](/developer-portal/settings/data-lifecycle).
       </Step>
 
