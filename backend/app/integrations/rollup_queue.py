@@ -32,8 +32,9 @@ FAILED_ATTEMPTS_KEY = "series_rollup:failed_attempts"
 RETRY_WAITS_SECONDS = (15 * 60, 60 * 60, 4 * 60 * 60, 12 * 60 * 60)
 MAX_ROLLUP_ATTEMPTS = len(RETRY_WAITS_SECONDS) + 1
 
-# Per source, its days queued, in progress or held, scored by the day: what a read asks to learn which of its days the
-# rollup has not caught up with. The global queue is one set for every user, which a read could only range over.
+# Per source, its days queued, in progress, held or dropped after their last failed attempt, scored by the day: what a
+# read asks to learn which of its days the rollup has not caught up with. A dropped day stays until a later write queues
+# it and its rollup succeeds. The global queue is one set for every user, which a read could only range over.
 SOURCE_DAYS_KEY = "series_rollup:source_days:{source_id}"
 # The sources holding a SOURCE_DAYS_KEY, so dropping the queue can drop theirs too.
 QUEUED_SOURCES_KEY = "series_rollup:queued_sources"
@@ -63,37 +64,31 @@ return taken
 logger = get_logger(__name__)
 
 
-# Takes a day out of its source's days, and the source out of the queued sources with its last one.
-_FORGET_SOURCE_DAY = """
-local function forget_source_day(member, source_prefix, sources_key)
-    local split = string.find(member, ':', 1, true)
-    local source_id = string.sub(member, 1, split - 1)
-    redis.call('ZREM', source_prefix .. source_id, string.sub(member, split + 1))
-    if redis.call('ZCARD', source_prefix .. source_id) == 0 then redis.call('SREM', sources_key, source_id) end
-end
-"""
-
 # A day is finished for its source only once no write queued it again meanwhile: a write landing while the run
 # rolled the day up has put it back on the global queue, and the source must keep it until the next run. A held
 # day is not finished either.
-_FINISH = f"""
-{_FORGET_SOURCE_DAY}
+_FINISH = """
 for _, member in ipairs(ARGV) do
     redis.call('SREM', KEYS[2], member)
     if not redis.call('ZSCORE', KEYS[5], member) then
         redis.call('HDEL', KEYS[6], member)
-        if not redis.call('ZSCORE', KEYS[1], member) then forget_source_day(member, KEYS[3], KEYS[4]) end
+        if not redis.call('ZSCORE', KEYS[1], member) then
+            local split = string.find(member, ':', 1, true)
+            local source_id = string.sub(member, 1, split - 1)
+            redis.call('ZREM', KEYS[3] .. source_id, string.sub(member, split + 1))
+            if redis.call('ZCARD', KEYS[3] .. source_id) == 0 then redis.call('SREM', KEYS[4], source_id) end
+        end
     end
 end
 """
 
-# Counts the failure of each failed day and holds the day, or drops it after its last attempt. The untried days wait
-# as long as the first failed one to come back, uncounted. A day a write queued again meanwhile stays there instead,
-# its count gone. Returns the attempt number of each failed day, 0 for one queued again.
-_HOLD = f"""
-{_FORGET_SOURCE_DAY}
+# Counts the failure of each failed day and holds the day, or drops it after its last attempt: no run tries it again,
+# but it stays among its source's days, so reads go on counting it from its samples. The untried days wait as long as
+# the first failed one to come back, uncounted. A day a write queued again meanwhile stays there instead, its count
+# gone. Returns the attempt number of each failed day, 0 for one queued again.
+_HOLD = """
 local run = cjson.decode(ARGV[1])
-local attempts, shortest = {{}}, nil
+local attempts, shortest = {}, nil
 local function queued_again(member)
     redis.call('SREM', KEYS[2], member)
     if not redis.call('ZSCORE', KEYS[1], member) then return false end
@@ -110,7 +105,6 @@ for i, member in ipairs(run.failed) do
             shortest = math.min(shortest or wait, wait)
         else
             redis.call('HDEL', KEYS[6], member)
-            forget_source_day(member, KEYS[3], KEYS[4])
         end
     end
 end
@@ -200,7 +194,8 @@ def finish_dirty_days(days: Iterable[tuple[UUID, date]]) -> None:
 
 def hold_failed_days(source_id: UUID, failed: Iterable[date], untried: Iterable[date]) -> dict[int, list[date]]:
     """Hold the days whose rollup just failed until their next attempt is due, and with them the source's days the
-    run did not get to. A day out of attempts is dropped. Returns the failed days by the number of the attempt that
+    run did not get to. A day out of attempts is dropped: not tried again until a write queues it, and counted from
+    its samples by reads until its rollup succeeds. Returns the failed days by the number of the attempt that
     failed: MAX_ROLLUP_ATTEMPTS for the dropped ones, 0 for those a write queued again meanwhile."""
     failed = list(failed)
     run = {
@@ -294,8 +289,8 @@ def pop_reconcile_days(count: int) -> list[tuple[str, date]]:
 
 
 class QueuedDays:
-    """The days of some sources the rollup has not caught up with: queued, taken by a run not finished yet, or
-    held after a failure. Their day rows, if any, are older than their samples."""
+    """The days of some sources the rollup has not caught up with: queued, taken by a run not finished yet,
+    held after a failure, or dropped after the last one. Their day rows, if any, are older than their samples."""
 
     def __init__(self, days: dict[UUID, set[date]] | None = None, deleted_before: dict[UUID, date] | None = None):
         self.days = days or {}

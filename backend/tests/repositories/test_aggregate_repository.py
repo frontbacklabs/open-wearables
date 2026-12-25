@@ -1355,8 +1355,9 @@ class TestFailedDaysAreRetried:
     def _row(db: Session, source: DataSource) -> SeriesAggregate | None:
         return db.query(SeriesAggregate).filter(SeriesAggregate.data_source_id == source.id).one_or_none()
 
-    def _assert_nothing_left(self, source: DataSource) -> None:
-        assert (self._held(source), self._attempts(source), self._behind(source)) == ({}, {}, set())
+    def _assert_nothing_left(self, source: DataSource, behind: set[date] | None = None) -> None:
+        """``behind`` for the dropped days, which reads still count from their samples."""
+        assert (self._held(source), self._attempts(source), self._behind(source)) == ({}, {}, behind or set())
         assert (self._queued(), get_redis_client().scard(IN_PROGRESS_KEY)) == (set(), 0)
 
     def test_the_waits_and_the_limit(self) -> None:
@@ -1409,12 +1410,13 @@ class TestFailedDaysAreRetried:
                 requeue_dirty_days([(good.id, DAY)])
             assert self._run(db) == int(beside_a_good_source)
             assert self._held(bad) == ({DAY: clock.now + wait} if wait else {})
-            assert self._behind(bad) == ({DAY} if wait else set())
+            assert self._behind(bad) == {DAY}
             clock.now += wait or 1_000_000
+        assert not has_dirty_days()
         self._run(db)
 
         assert [source_id for source_id, _ in calls].count(bad.id) == MAX_ROLLUP_ATTEMPTS
-        self._assert_nothing_left(bad)
+        self._assert_nothing_left(bad, behind={DAY})
         lines = [(line.args[0], line.kwargs["attempt"]) for line in logger.error.call_args_list]
         failed, dropped = "Rollup: days of a data source failed", "Rollup: gave up on days of a data source, out of "
         assert lines == [*((failed, attempt) for attempt in range(1, 5)), (f"{dropped}attempts", 5)]
@@ -1439,8 +1441,83 @@ class TestFailedDaysAreRetried:
         assert self._run(db) == 0
 
         assert len(calls) == 2 * MAX_ROLLUP_ATTEMPTS
-        self._assert_nothing_left(first)
-        self._assert_nothing_left(second)
+        self._assert_nothing_left(first, behind={DAY})
+        self._assert_nothing_left(second, behind={DAY})
+
+    @staticmethod
+    def _add_steps(db: Session, source: DataSource, hour: int, value: int) -> None:
+        DataPointSeriesFactory(
+            mapping=source,
+            series_type=SeriesTypeDefinitionFactory.get_or_create_steps(),
+            recorded_at=datetime.combine(DAY, datetime.min.time(), timezone.utc) + timedelta(hours=hour),
+            value=Decimal(value),
+        )
+        db.commit()
+
+    def _fail_until_dropped(self, db: Session, clock: _Clock, source: DataSource) -> None:
+        requeue_dirty_days([(source.id, DAY)])
+        for wait in (*RETRY_WAITS_SECONDS, 0):
+            self._run(db)
+            clock.now += wait
+
+    @staticmethod
+    def _read_steps(db: Session, source: DataSource) -> list[tuple[date, Decimal | None]]:
+        rows = SeriesAggregateRepository().day_rows_or_samples(
+            db, source.user_id, [SeriesType.steps], DAY, DAY, from_samples=False
+        )
+        return [(day, row.sum) for row, day in rows]
+
+    @pytest.mark.parametrize("older_row", [True, False])
+    def test_reads_count_a_dropped_day_from_its_samples(
+        self, db: Session, clock: _Clock, fail_on: Callable, monkeypatch: pytest.MonkeyPatch, older_row: bool
+    ) -> None:
+        monkeypatch.setattr(rollup_queue, "QUEUED_DAYS_TIMEOUT_SECONDS", 5)
+        source = DataSourceFactory()
+        self._add_steps(db, source, hour=10, value=100)
+        if older_row:
+            requeue_dirty_days([(source.id, DAY)])
+            assert self._run(db) == 1
+        self._add_steps(db, source, hour=11, value=50)
+        fail_on(source)
+
+        self._fail_until_dropped(db, clock, source)
+
+        assert (self._held(source), self._attempts(source), has_dirty_days()) == ({}, {}, False)
+        row = self._row(db, source)
+        assert (row and row.sum) == (100 if older_row else None)
+        assert self._read_steps(db, source) == [(DAY, 150)]
+
+    def test_a_write_to_a_dropped_day_rolls_it_up_again(
+        self, db: Session, clock: _Clock, fail_on: Callable, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(rollup_queue, "QUEUED_DAYS_TIMEOUT_SECONDS", 5)
+        source = DataSourceFactory()
+        self._add_steps(db, source, hour=10, value=100)
+        fail_on(source)
+        self._fail_until_dropped(db, clock, source)
+        assert (has_dirty_days(), self._behind(source)) == (False, {DAY})
+        assert get_redis_client().smembers(QUEUED_SOURCES_KEY) == {str(source.id)}
+
+        self._add_steps(db, source, hour=11, value=50)
+        mark_dirty_days(db, [(source.id, DAY)])
+        db.commit()
+        fail_on()
+
+        assert self._run(db) == 1
+        self._assert_nothing_left(source)
+        assert get_redis_client().scard(QUEUED_SOURCES_KEY) == 0
+        row = self._row(db, source)
+        assert row is not None
+        assert (row.sum, self._read_steps(db, source)) == (150, [(DAY, 150)])
+
+    def test_dropping_the_queue_drops_the_dropped_days_too(self, db: Session, clock: _Clock, fail_on: Callable) -> None:
+        source = self._source(db, "60")
+        fail_on(source)
+        self._fail_until_dropped(db, clock, source)
+
+        clear_dirty_days()
+
+        assert get_redis_client().keys("series_rollup:*") == []
 
     def test_only_the_failing_commits_days_use_an_attempt(
         self, db: Session, clock: _Clock, fail_on: Callable, monkeypatch: pytest.MonkeyPatch
