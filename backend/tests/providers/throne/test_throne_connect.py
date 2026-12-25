@@ -14,7 +14,7 @@ from app.schemas.auth import ConnectionStatus
 from app.schemas.model_crud.data_priority import ProviderSettingUpdate
 from app.services.provider_settings_service import provider_settings_service
 from app.services.providers.base_strategy import InvalidApiKeyError, ProviderUnavailableError
-from app.services.providers.throne.api_key import decrypt_token, encrypt_token
+from app.services.providers.throne.api_key import decrypt_token
 from app.services.providers.throne.strategy import ProviderAccountMismatchError, ThroneStrategy
 from app.utils.exceptions import ConfigurationError, ConflictError
 from tests.factories import ApiKeyFactory, DataSourceFactory, UserConnectionFactory, UserFactory
@@ -168,10 +168,8 @@ def test_connect_different_account_with_retained_data_has_own_code(
     mocker.patch("app.api.routes.v1.connections.factory.get_provider", return_value=strategy)
     delay = mocker.patch("app.integrations.celery.tasks.sync_vendor_data.delay")
     user = UserFactory()
-    stored_token = encrypt_token(TEST_TOKEN)
-    connection = UserConnectionFactory(
-        user=user, provider="throne", provider_user_id="throne-user-2", access_token=stored_token, status=status
-    )
+    connection = UserConnectionFactory(user=user, provider="throne", provider_user_id="throne-user-2", status=status)
+    stored_token = connection.access_token
     DataSourceFactory(user=user, provider="throne")
     pasted_token = TEST_TOKEN + "_other"
 
