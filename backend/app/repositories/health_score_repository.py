@@ -220,8 +220,8 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
         For a peak the provider resends with more data as the day goes on, e.g. Garmin body battery.
         Scores without a value are skipped.
         """
-        # The highest of each key: ON CONFLICT DO UPDATE can't touch a row twice in one statement
         creators = self._without_detached(db_session, creators)
+        # The highest of each key: ON CONFLICT DO UPDATE can't touch a row twice in one statement
         with_value = sorted((c for c in creators if c.value is not None), key=lambda c: c.value or 0)
         highest = {(c.user_id, c.provider, c.data_source_id, c.category, c.recorded_at): c for c in with_value}
         if not highest:
