@@ -605,6 +605,19 @@ fork divergence.
     erases values by the named provider. Sharing across the COROS boundary in either
     direction can retain disconnected data or erase another provider's readings.
     <!-- end fork-provider: coros -->
+47. **Rollup retries (FRO-10920).** Keep failed rollup days held for a later run in
+    `backend/app/integrations/rollup_queue.py` (`HELD_DAYS_KEY`, `FAILED_ATTEMPTS_KEY`,
+    `RETRY_WAITS_SECONDS`, `hold_failed_days`, `queue_due_days` and the held-day handling in
+    `_FINISH`, `_queue_members`, `mark_dirty_days` and `clear_dirty_days`) and in
+    `ArchivalService._roll_up_batch`, with `_lost_connection`. Upstream drops the days of a
+    source that fails beside a good one, so their day rows stay out of date until the next
+    write, and requeues a batch where every source fails without a limit. Held days stay out
+    of `has_dirty_days()`, or the task that restarts itself uses up every attempt at once.
+    A day dropped after its last attempt stays in `SOURCE_DAYS_KEY`, so reads count it from
+    its samples instead of trusting its old row. As such days can stay for good, keep
+    `SeriesAggregateRepository.stale_edge_day` in `_period_timeseries`: a day that holds none
+    of the requested series must not be a page edge, or paging stops at it with no cursor.
+    Candidate for upstreaming.
 45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
     Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
     in `backend/app/database.py` and `backend/migrations/env.py`. Keep `describe_error`,

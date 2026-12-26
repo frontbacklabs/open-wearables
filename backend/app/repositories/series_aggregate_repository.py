@@ -135,6 +135,35 @@ _SAMPLE_EDGES = {
     for latest in (False, True)
 }
 
+# The first (or last) of the (data source, day) pairs on which its source holds a sample of a series read from it.
+# The days are probed in order, each by the samples' (source, type, time) key, and the first hit ends the query.
+_STALE_EDGES = {
+    latest: text(f"""
+        SELECT stale.day
+        FROM (
+            SELECT u.source_id, u.day
+            FROM unnest(CAST(:stale_source_ids AS uuid[]), CAST(:stale_days AS date[])) AS u(source_id, day)
+            ORDER BY u.day {"DESC" if latest else "ASC"}
+        ) stale
+        CROSS JOIN LATERAL (
+            SELECT 1
+            FROM unnest(CAST(:type_ids AS integer[]), CAST(:source_ids AS uuid[])) AS c(type_id, source_id)
+            CROSS JOIN LATERAL (
+                SELECT 1 FROM series_sample s
+                WHERE s.data_source_id = c.source_id AND s.series_type_definition_id = c.type_id
+                    AND s.recorded_at >= (stale.day::timestamp AT TIME ZONE 'UTC') - CAST(:reach AS interval)
+                    AND s.recorded_at < ((stale.day + 1)::timestamp AT TIME ZONE 'UTC') + CAST(:reach AS interval)
+                    AND {sample_day_sql("s")} = stale.day
+                ORDER BY s.recorded_at LIMIT 1
+            ) sample
+            WHERE c.source_id = stale.source_id
+            LIMIT 1
+        ) held
+        ORDER BY stale.day {"DESC" if latest else "ASC"} LIMIT 1
+    """)
+    for latest in (False, True)
+}
+
 
 @dataclass(frozen=True)
 class SampleDay:
@@ -344,6 +373,34 @@ class SeriesAggregateRepository:
         if not days:
             return None
         return max(days) if latest else min(days)
+
+    def stale_edge_day(
+        self,
+        db_session: DbSession,
+        user_id: str,
+        params: TimeSeriesQueryParams,
+        types: list[SeriesType],
+        stale: StaleDays,
+        first_day: date,
+        last_day: date,
+        source_by_type: dict[int, UUID] | None = None,
+        latest: bool = False,
+    ) -> date | None:
+        """The earliest (or latest) stale day in the range on which its source holds a sample of a series read from
+        it, None if none does. ``stale`` is per source: a day in it may hold other series only. Reads the samples of
+        those days alone, and nothing when none is in the range."""
+        in_range = [(source, day) for source, days in stale.items() for day in days if first_day <= day <= last_day]
+        if not in_range:
+            return None
+        pairs = self._pairs(db_session, user_id, params, types, source_by_type)
+        probes = {
+            "stale_source_ids": [source_id for source_id, _ in in_range],
+            "stale_days": [day for _, day in in_range],
+            "type_ids": [type_id for type_id, _ in pairs],
+            "source_ids": [source_id for _, source_id in pairs],
+            "reach": OFFSET_REACH,
+        }
+        return db_session.execute(_STALE_EDGES[latest], probes).scalar()
 
     @staticmethod
     def _pairs(

@@ -1,9 +1,12 @@
 """Days whose samples or events changed, waiting for the nightly rollup."""
 
+import json
+import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from itertools import batched
 from typing import Any, cast
 from uuid import UUID
 
@@ -21,8 +24,17 @@ DIRTY_DAYS_KEY = "series_rollup:queue"
 # Days a run has taken but not finished: a worker killed mid-run leaves them here, the next run puts them back.
 IN_PROGRESS_KEY = "series_rollup:in_progress"
 
-# Per source, its days queued or in progress, scored by the day: what a read asks to learn which of its days the
-# rollup has not caught up with. The global queue is one set for every user, which a read could only range over.
+# Days whose rollup failed, scored by when they are due again (Unix time), and the failed attempts of each. Apart
+# from the queue: a run goes on until the queue is empty, so failed days in it would use every attempt at once.
+HELD_DAYS_KEY = "series_rollup:held"
+FAILED_ATTEMPTS_KEY = "series_rollup:failed_attempts"
+# How long a day waits after its first, second, ... failed attempt; the attempt after the last wait is the final one.
+RETRY_WAITS_SECONDS = (15 * 60, 60 * 60, 4 * 60 * 60, 12 * 60 * 60)
+MAX_ROLLUP_ATTEMPTS = len(RETRY_WAITS_SECONDS) + 1
+
+# Per source, its days queued, in progress, held or dropped after their last failed attempt, scored by the day: what a
+# read asks to learn which of its days the rollup has not caught up with. A dropped day stays until a later write queues
+# it and its rollup succeeds. The global queue is one set for every user, which a read could only range over.
 SOURCE_DAYS_KEY = "series_rollup:source_days:{source_id}"
 # The sources holding a SOURCE_DAYS_KEY, so dropping the queue can drop theirs too.
 QUEUED_SOURCES_KEY = "series_rollup:queued_sources"
@@ -53,27 +65,85 @@ logger = get_logger(__name__)
 
 
 # A day is finished for its source only once no write queued it again meanwhile: a write landing while the run
-# rolled the day up has put it back on the global queue, and the source must keep it until the next run.
+# rolled the day up has put it back on the global queue, and the source must keep it until the next run. A held
+# day is not finished either.
 _FINISH = """
-for i = 1, #ARGV do
-    local member = ARGV[i]
+for _, member in ipairs(ARGV) do
     redis.call('SREM', KEYS[2], member)
-    if not redis.call('ZSCORE', KEYS[1], member) then
-        local split = string.find(member, ':', 1, true)
-        local source_key = KEYS[3] .. string.sub(member, 1, split - 1)
-        redis.call('ZREM', source_key, string.sub(member, split + 1))
-        if redis.call('ZCARD', source_key) == 0 then
-            redis.call('SREM', KEYS[4], string.sub(member, 1, split - 1))
+    if not redis.call('ZSCORE', KEYS[5], member) then
+        redis.call('HDEL', KEYS[6], member)
+        if not redis.call('ZSCORE', KEYS[1], member) then
+            local split = string.find(member, ':', 1, true)
+            local source_id = string.sub(member, 1, split - 1)
+            redis.call('ZREM', KEYS[3] .. source_id, string.sub(member, split + 1))
+            if redis.call('ZCARD', KEYS[3] .. source_id) == 0 then redis.call('SREM', KEYS[4], source_id) end
         end
     end
 end
 """
+
+# Counts the failure of each failed day and holds the day, or drops it after its last attempt: no run tries it again,
+# but it stays among its source's days, so reads go on counting it from its samples. The untried days wait as long as
+# the first failed one to come back, uncounted. A day a write queued again meanwhile stays there instead, its count
+# gone. Returns the attempt number of each failed day, 0 for one queued again.
+_HOLD = """
+local run = cjson.decode(ARGV[1])
+local attempts, shortest = {}, nil
+local function queued_again(member)
+    redis.call('SREM', KEYS[2], member)
+    if not redis.call('ZSCORE', KEYS[1], member) then return false end
+    redis.call('HDEL', KEYS[6], member)
+    return true
+end
+for i, member in ipairs(run.failed) do
+    attempts[i] = 0
+    if not queued_again(member) then
+        attempts[i] = redis.call('HINCRBY', KEYS[6], member, 1)
+        local wait = run.waits[attempts[i]]
+        if wait then
+            redis.call('ZADD', KEYS[5], run.now + wait, member)
+            shortest = math.min(shortest or wait, wait)
+        else
+            redis.call('HDEL', KEYS[6], member)
+        end
+    end
+end
+for _, member in ipairs(run.untried) do
+    if not queued_again(member) then
+        redis.call('ZADD', KEYS[5], run.now + (shortest or run.waits[1]), member)
+    end
+end
+return attempts
+"""
+
+# Each day with its queue score; one a write took off the held set meanwhile is queued already.
+_QUEUE_HELD = """
+local queued = 0
+for i = 1, #ARGV, 2 do
+    if redis.call('ZREM', KEYS[2], ARGV[i]) == 1 then
+        redis.call('ZADD', KEYS[1], ARGV[i + 1], ARGV[i])
+        queued = queued + 1
+    end
+end
+return queued
+"""
+# Held days put back on the queue per script call.
+_QUEUE_HELD_BATCH = 1000
 _SOURCE_DAYS_PREFIX = SOURCE_DAYS_KEY.removesuffix("{source_id}")
+# KEYS of _FINISH and _HOLD.
+_DAY_STATE_KEYS = (
+    DIRTY_DAYS_KEY,
+    IN_PROGRESS_KEY,
+    _SOURCE_DAYS_PREFIX,
+    QUEUED_SOURCES_KEY,
+    HELD_DAYS_KEY,
+    FAILED_ATTEMPTS_KEY,
+)
 
 # Reading the queued sources and deleting their keys in one step, so a write in between leaves no orphan index.
 _CLEAR = """
 for _, source_id in ipairs(redis.call('SMEMBERS', KEYS[4])) do redis.call('DEL', KEYS[5] .. source_id) end
-redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])
+redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[6], KEYS[7])
 """
 
 # A read waits this long for the queue before it goes on with the rows as the rollup left them.
@@ -101,8 +171,9 @@ def mark_dirty_days(db_session: DbSession, days: Iterable[tuple[UUID, date]]) ->
     def _queue(_session: DbSession) -> None:
         try:
             pipe = get_redis_client().pipeline()
-            pipe.zadd(DIRTY_DAYS_KEY, _scored(members))
-            _index_by_source(pipe, members)
+            _queue_members(pipe, members)
+            # New samples may well mend what made the day fail: it starts over.
+            pipe.hdel(FAILED_ATTEMPTS_KEY, *members)
             pipe.execute()
         except Exception as exc:
             # The day stays rolled up as it was; the next write to it, or the backfill, queues it again.
@@ -116,21 +187,47 @@ def pop_dirty_days(count: int) -> list[tuple[UUID, date]]:
 
 
 def finish_dirty_days(days: Iterable[tuple[UUID, date]]) -> None:
-    """The run is done with these days: rolled up, or dropped for good."""
+    """The run is done with these days, rolled up or not worth it: their failed attempts are forgotten."""
     if members := _members(days):
-        get_redis_client().eval(
-            _FINISH, 4, DIRTY_DAYS_KEY, IN_PROGRESS_KEY, _SOURCE_DAYS_PREFIX, QUEUED_SOURCES_KEY, *members
-        )
+        get_redis_client().eval(_FINISH, len(_DAY_STATE_KEYS), *_DAY_STATE_KEYS, *members)
+
+
+def hold_failed_days(source_id: UUID, failed: Iterable[date], untried: Iterable[date]) -> dict[int, list[date]]:
+    """Hold the days whose rollup just failed until their next attempt is due, and with them the source's days the
+    run did not get to. A day out of attempts is dropped: not tried again until a write queues it, and counted from
+    its samples by reads until its rollup succeeds. Returns the failed days by the number of the attempt that
+    failed: MAX_ROLLUP_ATTEMPTS for the dropped ones, 0 for those a write queued again meanwhile."""
+    failed = list(failed)
+    run = {
+        "now": _now(),
+        "waits": RETRY_WAITS_SECONDS,
+        "failed": _members((source_id, day) for day in failed),
+        "untried": _members((source_id, day) for day in untried),
+    }
+    attempts = cast(list[int], get_redis_client().eval(_HOLD, len(_DAY_STATE_KEYS), *_DAY_STATE_KEYS, json.dumps(run)))
+    by_attempt: dict[int, list[date]] = defaultdict(list)
+    for day, attempt in zip(failed, attempts, strict=True):
+        by_attempt[attempt].append(day)
+    return dict(by_attempt)
+
+
+def queue_due_days() -> int:
+    """Put the held days that are due back on the queue, with their failed attempts; returns how many."""
+    client = get_redis_client()
+    due = cast(list[str], client.zrangebyscore(HELD_DAYS_KEY, "-inf", _now()))
+    queued = 0
+    for members in batched(due, _QUEUE_HELD_BATCH):
+        scored = [part for pair in _scored(members).items() for part in pair]
+        queued += cast(int, client.eval(_QUEUE_HELD, 2, DIRTY_DAYS_KEY, HELD_DAYS_KEY, *scored))
+    return queued
 
 
 def requeue_dirty_days(days: Iterable[tuple[UUID, date]]) -> None:
-    """Put days back that a run took but did not roll up."""
+    """Put days back that a run took but did not roll up; they keep their failed attempts."""
     if members := _members(days):
         pipe = get_redis_client().pipeline()
-        pipe.zadd(DIRTY_DAYS_KEY, _scored(members))
+        _queue_members(pipe, members)
         pipe.srem(IN_PROGRESS_KEY, *members)
-        # Already indexed when queued; again so days queued before the index existed join it.
-        _index_by_source(pipe, members)
         pipe.execute()
 
 
@@ -141,14 +238,14 @@ def recover_dirty_days() -> int:
     if not members:
         return 0
     pipe = client.pipeline()
-    pipe.zadd(DIRTY_DAYS_KEY, _scored(members))
-    pipe.delete(IN_PROGRESS_KEY)
-    _index_by_source(pipe, members)
+    _queue_members(pipe, members)
+    pipe.srem(IN_PROGRESS_KEY, *members)
     pipe.execute()
     return len(members)
 
 
 def has_dirty_days() -> bool:
+    """Whether a run started now has days to roll up; held days wait for a later one."""
     return bool(get_redis_client().zcard(DIRTY_DAYS_KEY))
 
 
@@ -164,9 +261,17 @@ def roll_up_soon() -> None:
 
 
 def clear_dirty_days() -> None:
-    """Drop the queue, while the rollup is off."""
+    """Drop the queue and the held days, while the rollup is off."""
     get_redis_client().eval(
-        _CLEAR, 5, DIRTY_DAYS_KEY, IN_PROGRESS_KEY, RECONCILE_DAYS_KEY, QUEUED_SOURCES_KEY, _SOURCE_DAYS_PREFIX
+        _CLEAR,
+        7,
+        DIRTY_DAYS_KEY,
+        IN_PROGRESS_KEY,
+        RECONCILE_DAYS_KEY,
+        QUEUED_SOURCES_KEY,
+        _SOURCE_DAYS_PREFIX,
+        HELD_DAYS_KEY,
+        FAILED_ATTEMPTS_KEY,
     )
 
 
@@ -184,8 +289,8 @@ def pop_reconcile_days(count: int) -> list[tuple[str, date]]:
 
 
 class QueuedDays:
-    """The days of some sources the rollup has not caught up with: queued, or taken by a run not finished yet.
-    Their day rows, if any, are older than their samples."""
+    """The days of some sources the rollup has not caught up with: queued, taken by a run not finished yet,
+    held after a failure, or dropped after the last one. Their day rows, if any, are older than their samples."""
 
     def __init__(self, days: dict[UUID, set[date]] | None = None, deleted_before: dict[UUID, date] | None = None):
         self.days = days or {}
@@ -254,6 +359,19 @@ def mark_source_deleted_before(source_id: UUID, day: date) -> None:
 def clear_sources_deleted_before() -> None:
     """A finished run moved archival_settings.deleted_before past every source's mark."""
     get_redis_client().delete(DELETED_BEFORE_KEY)
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _queue_members(pipe: Any, members: Iterable[str]) -> None:
+    """Put days on the queue, out of the held set: a day is never in both."""
+    members = list(members)
+    pipe.zadd(DIRTY_DAYS_KEY, _scored(members))
+    pipe.zrem(HELD_DAYS_KEY, *members)
+    # Already indexed when put back; again so days queued before the index existed join it.
+    _index_by_source(pipe, members)
 
 
 def _index_by_source(pipe: Any, members: Iterable[str]) -> None:
