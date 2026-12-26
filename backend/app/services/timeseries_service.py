@@ -331,12 +331,7 @@ class TimeSeriesService(
     ) -> None:
         """Drop the computed day aggregates of the pairs that hold no sample of ``series_type`` any more; a day
         retention deleted keeps its aggregate, as in the rollup."""
-        days = list(days)
-        # Source marks first: a finishing retention run moves the global cutoff before it clears them.
-        marks = {source_id: rollup_queue.source_deleted_before(source_id) for source_id in {s for s, _ in days}}
-        frozen_before = ArchivalSettingRepository().deleted_before(db_session) or date.min
-        fresh = [(source_id, day) for source_id, day in days if day >= max(frozen_before, marks[source_id] or date.min)]
-        self.crud.delete_emptied_day_aggregates(db_session, get_series_type_id(series_type), fresh)
+        self.crud.delete_emptied_day_aggregates(db_session, {get_series_type_id(series_type): set(days)})
 
     def stored_in_windows(self, db_session: DbSession, user_id: str, windows: Sequence[StoredWindow]) -> list[Coverage]:
         """Per window, what the user's stored samples of its type and writer app cover."""
