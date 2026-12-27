@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.schemas.auth import ConnectionStatus
-from app.utils.conversion import base_to_dict, seconds_to_minutes, sleep_seconds_to_minutes, sum_optional
+from app.utils.conversion import as_seconds, base_to_dict, seconds_to_minutes, sleep_seconds_to_minutes, sum_optional
 from tests.factories import (
     DataPointSeriesFactory,
     DataSourceFactory,
@@ -466,6 +466,11 @@ def test_seconds_to_minutes(seconds: tuple[int | None, ...], expected: int | Non
         ((24030.5,), 401),
         ((30, 30, 30), 2),
         ((1800, None, 1830), 61),
+        ((6000.5, 14400.5, 3629.5), 401),
+        ((24029.999,), 400),
+        # Exactly half a minute, which float addition leaves just under it.
+        ((15.216 * 60, 124.591 * 60, 262.693 * 60), 403),
+        ((3007.894, 18285.563, 10416.543), 529),
     ],
 )
 def test_sleep_seconds_to_minutes(seconds: tuple[float | None, ...], expected: int | None) -> None:
@@ -473,6 +478,14 @@ def test_sleep_seconds_to_minutes(seconds: tuple[float | None, ...], expected: i
 
     assert result == expected
     assert result is None or type(result) is int
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, None), (0, 0), (5400.5, 5400.5), ("90.5", 90.5), ("n/a", None), (float("nan"), None)],
+)
+def test_as_seconds(value: float | str | None, expected: float | None) -> None:
+    assert as_seconds(value) == expected
 
 
 @pytest.mark.parametrize(

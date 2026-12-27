@@ -157,6 +157,17 @@ class TestWhoopSleepScore:
 
 
 class TestWhoopSleepStages:
+    def test_the_total_keeps_the_milliseconds_of_each_stage(self, data_247: Whoop247Data) -> None:
+        raw = _raw_sleep()
+        raw["score"]["stage_summary"].update(
+            total_slow_wave_sleep_time_milli=6_000_500,
+            total_light_sleep_time_milli=14_400_500,
+            total_rem_sleep_time_milli=3_629_500,
+        )
+
+        # 24030.5 seconds; cutting each stage to whole seconds first gives 24029.
+        assert _saved_detail(data_247, raw).sleep_total_duration_minutes == 401
+
     def test_scored_sleep_saves_stage_minutes(self, data_247: Whoop247Data) -> None:
         detail = _saved_detail(data_247, _raw_sleep())
 

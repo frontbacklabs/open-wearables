@@ -264,12 +264,12 @@ class Whoop247Data(Base247DataTemplate):
         total_slow_wave_ms = stage_summary.get("total_slow_wave_sleep_time_milli")
         total_rem_ms = stage_summary.get("total_rem_sleep_time_milli")
 
-        # Convert milliseconds to seconds
+        # Convert milliseconds to seconds. The stages keep their fraction: they are summed before rounding
         duration_seconds = int(total_in_bed_ms / 1000) if total_in_bed_ms else 0
-        deep_seconds = int(total_slow_wave_ms / 1000) if total_slow_wave_ms is not None else None
-        light_seconds = int(total_light_ms / 1000) if total_light_ms is not None else None
-        rem_seconds = int(total_rem_ms / 1000) if total_rem_ms is not None else None
-        awake_seconds = int(total_awake_ms / 1000) if total_awake_ms is not None else None
+        deep_seconds = total_slow_wave_ms / 1000 if total_slow_wave_ms is not None else None
+        light_seconds = total_light_ms / 1000 if total_light_ms is not None else None
+        rem_seconds = total_rem_ms / 1000 if total_rem_ms is not None else None
+        awake_seconds = total_awake_ms / 1000 if total_awake_ms is not None else None
 
         # If duration is 0 but we have start/end times, calculate from timestamps
         if duration_seconds == 0 and start_time and end_time:

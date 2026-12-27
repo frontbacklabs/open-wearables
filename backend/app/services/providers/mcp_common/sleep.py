@@ -92,13 +92,13 @@ class Session:
         self, user_id: str, provider: str, display_name: str
     ) -> tuple[EventRecordCreate, EventRecordDetailCreate]:
         start, end = self.start.astimezone(UTC), self.end.astimezone(UTC)
-        duration = int((end - start).total_seconds())
+        elapsed_seconds = (end - start).total_seconds()
         record = EventRecordCreate(
             id=uuid4(),
             category=EventCategory.SLEEP,
             type="sleep_session",
             source_name=display_name,
-            duration_seconds=duration,
+            duration_seconds=int(elapsed_seconds),
             start_datetime=start,
             end_datetime=end,
             external_id=self.external_id,
@@ -124,10 +124,10 @@ class Session:
         if asleep is None and {"deep", "light", "rem"} <= self.minutes.keys():
             asleep = sum(self.minutes[k] for k in ("deep", "light", "rem"))
         elif asleep is None and cursor == end:
-            asleep = sleep_seconds_to_minutes(duration - seconds.get("awake", 0))
+            asleep = sleep_seconds_to_minutes(elapsed_seconds - seconds.get("awake", 0))
         detail = EventRecordDetailCreate(
             record_id=record.id,
-            sleep_time_in_bed_minutes=sleep_seconds_to_minutes(duration),
+            sleep_time_in_bed_minutes=sleep_seconds_to_minutes(elapsed_seconds),
             sleep_total_duration_minutes=asleep,
             sleep_efficiency_score=self.efficiency,
             sleep_deep_minutes=minutes.get("deep"),

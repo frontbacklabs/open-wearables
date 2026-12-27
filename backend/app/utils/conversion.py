@@ -1,3 +1,4 @@
+import math
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -42,6 +43,12 @@ def as_float(value: Any) -> float | None:
         return None
 
 
+def as_seconds(value: Any) -> float | None:
+    """Coerce a duration to seconds, fraction kept; None if missing or not a finite number."""
+    seconds = as_float(value)
+    return seconds if seconds is not None and math.isfinite(seconds) else None
+
+
 def as_model[ModelT: BaseModel](model: type[ModelT], value: Any) -> ModelT | None:
     """Validate a raw mapping (e.g. a json_binary column) into a model; None if empty or malformed."""
     if not value:
@@ -70,7 +77,7 @@ def minutes_to_seconds(minutes: int | None) -> int | None:
     return minutes * 60 if minutes is not None else None
 
 
-def sum_optional(*values: int | None) -> int | None:
+def sum_optional[NumberT: (int, float)](*values: NumberT | None) -> NumberT | None:
     """Sum of the reported values; None when none of them is reported."""
     if all(v is None for v in values):
         return None
@@ -86,10 +93,15 @@ def seconds_to_minutes(*seconds: int | None) -> int | None:
 def sleep_seconds_to_minutes(*seconds: float | None) -> int | None:
     """Summed sleep durations to the nearest whole minute; None when none of them is reported.
 
-    Half a minute rounds up; round() would take 400.5 to the even 400.
+    Half a minute rounds up; round() would take 400.5 to the even 400. Pass seconds with their
+    fraction: cutting each part first can lose the second that decides the minute.
     """
     reported = [value for value in seconds if value is not None]
-    return int((sum(reported) + 30) // 60) if reported else None
+    if not reported:
+        return None
+    # To the microsecond, or float noise can leave a sum of exactly half a minute just under it.
+    total = round(sum(reported), 6)
+    return int((total + 30) // 60)
 
 
 _KCAL_PER_KJ = Decimal("0.239006")  # 1 kcal = 4.184 kJ

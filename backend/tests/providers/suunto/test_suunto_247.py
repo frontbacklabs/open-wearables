@@ -532,6 +532,27 @@ class TestSuuntoSleepSyncStats:
         assert detail.sleep_total_duration_minutes is None
         assert detail.sleep_awake_minutes == 0
 
+    def test_totals_keep_the_fraction_of_each_part(self, mocker: MockerFixture, data_247: Suunto247Data) -> None:
+        mock_event = mocker.patch("app.services.providers.suunto.data_247.event_record_service", autospec=True)
+        raw = {
+            "entryData": {
+                "BedtimeStart": "2026-05-17T02:13:00.000+02:00",
+                "BedtimeEnd": "2026-05-17T09:19:00.000+02:00",
+                "DeepSleepDuration": 6000.5,
+                "LightSleepDuration": 14400.5,
+                "REMSleepDuration": 3629.5,
+                "WakeAfterSleepOnsetDuration": 600.5,
+                "WakeBeforeOffBedDuration": 629.5,
+            },
+        }
+
+        user_id = str(uuid4())
+        data_247.save_sleep_data(MagicMock(spec=Session), user_id, data_247.normalize_sleep(raw, user_id))
+
+        detail = mock_event.create_or_merge_sleep.call_args[0][3]
+        assert detail.sleep_total_duration_minutes == 401
+        assert detail.sleep_awake_minutes == 21
+
     def test_save_sleep_data_reports_skip_for_missing_window(
         self, mocker: MockerFixture, data_247: Suunto247Data
     ) -> None:

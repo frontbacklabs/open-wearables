@@ -37,7 +37,7 @@ from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
-from app.utils.conversion import as_int, sleep_seconds_to_minutes, sum_optional
+from app.utils.conversion import as_seconds, sleep_seconds_to_minutes, sum_optional
 from app.utils.dates import align_tz_awareness, offset_of, parse_iso_datetime
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
@@ -203,11 +203,12 @@ class Suunto247Data(Base247DataTemplate):
             end_dt = parse_iso_datetime(bedtime_end)
             if end_dt:
                 bedtime_start = (end_dt - timedelta(seconds=duration_seconds)).isoformat()
-        deep_sleep = as_int(entry_data.get("DeepSleepDuration"))
-        light_sleep = as_int(entry_data.get("LightSleepDuration"))
-        rem_sleep = as_int(entry_data.get("REMSleepDuration"))
+        deep_sleep = as_seconds(entry_data.get("DeepSleepDuration"))
+        light_sleep = as_seconds(entry_data.get("LightSleepDuration"))
+        rem_sleep = as_seconds(entry_data.get("REMSleepDuration"))
         awake_duration = sum_optional(
-            as_int(entry_data.get("WakeAfterSleepOnsetDuration")), as_int(entry_data.get("WakeBeforeOffBedDuration"))
+            as_seconds(entry_data.get("WakeAfterSleepOnsetDuration")),
+            as_seconds(entry_data.get("WakeBeforeOffBedDuration")),
         )
         # Sessions Suunto didn't score (most naps) report 0 for every stage
         if deep_sleep == light_sleep == rem_sleep == 0:
