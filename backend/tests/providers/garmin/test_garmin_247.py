@@ -356,6 +356,33 @@ class TestGarmin247Data:
         assert detail.sleep_deep_minutes == 120
         assert detail.sleep_total_duration_minutes == 480
 
+    def test_sleep_durations_round_to_the_nearest_minute(self, garmin_247: Garmin247Data) -> None:
+        sleep_data = {
+            "summaryId": "sleep_123",
+            "startTimeInSeconds": 1705273200,
+            "durationInSeconds": 27030,
+            "deepSleepDurationInSeconds": 7230,
+            "lightSleepDurationInSeconds": 14430,
+            "remSleepInSeconds": 3630,
+            "awakeDurationInSeconds": 1740,
+        }
+
+        normalized, _ = garmin_247.normalize_sleep(sleep_data, str(uuid4()))
+        result = garmin_247._build_sleep_record(str(uuid4()), normalized)
+        nap = garmin_247._build_nap_record(
+            {"napStartTimeInSeconds": 1705320000, "napDurationInSeconds": 1230}, str(uuid4())
+        )
+
+        assert result is not None
+        _, detail = result
+        assert (detail.sleep_deep_minutes, detail.sleep_light_minutes, detail.sleep_rem_minutes) == (121, 241, 61)
+        # 25290 seconds rounded once, not the sum of the rounded phases.
+        assert detail.sleep_total_duration_minutes == 422
+        assert detail.sleep_time_in_bed_minutes == 451
+        assert nap is not None
+        assert nap[1].sleep_total_duration_minutes == 21
+        assert nap[1].sleep_time_in_bed_minutes == 21
+
     def test_build_sleep_record_keeps_the_validation(self, garmin_247: Garmin247Data) -> None:
         """A *_TENTATIVE night may still grow; the state is kept for is_final."""
         sleep_data = {

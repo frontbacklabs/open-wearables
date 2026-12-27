@@ -83,6 +83,15 @@ def seconds_to_minutes(*seconds: int | None) -> int | None:
     return total // 60 if total is not None else None
 
 
+def sleep_seconds_to_minutes(*seconds: float | None) -> int | None:
+    """Summed sleep durations to the nearest whole minute; None when none of them is reported.
+
+    Half a minute rounds up; round() would take 400.5 to the even 400.
+    """
+    reported = [value for value in seconds if value is not None]
+    return int((sum(reported) + 30) // 60) if reported else None
+
+
 _KCAL_PER_KJ = Decimal("0.239006")  # 1 kcal = 4.184 kJ
 
 

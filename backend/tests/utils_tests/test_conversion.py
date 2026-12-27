@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.schemas.auth import ConnectionStatus
-from app.utils.conversion import base_to_dict, seconds_to_minutes, sum_optional
+from app.utils.conversion import base_to_dict, seconds_to_minutes, sleep_seconds_to_minutes, sum_optional
 from tests.factories import (
     DataPointSeriesFactory,
     DataSourceFactory,
@@ -450,6 +450,29 @@ class TestBaseToDictIntegration:
 )
 def test_seconds_to_minutes(seconds: tuple[int | None, ...], expected: int | None) -> None:
     assert seconds_to_minutes(*seconds) == expected
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        ((), None),
+        ((None, None), None),
+        ((0,), 0),
+        ((24029,), 400),
+        ((24030,), 401),
+        ((24059,), 401),
+        ((24090,), 402),
+        ((24029.9,), 400),
+        ((24030.5,), 401),
+        ((30, 30, 30), 2),
+        ((1800, None, 1830), 61),
+    ],
+)
+def test_sleep_seconds_to_minutes(seconds: tuple[float | None, ...], expected: int | None) -> None:
+    result = sleep_seconds_to_minutes(*seconds)
+
+    assert result == expected
+    assert result is None or type(result) is int
 
 
 @pytest.mark.parametrize(

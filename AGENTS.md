@@ -641,3 +641,8 @@ fork divergence.
     probes the unique index per staged key. Keep the retention guard in the repository
     method, source marks before the global cutoff, because importers call it without
     `TimeSeriesService`. Candidate for upstreaming.
+48. **Sleep minute rounding (FRO-11760).** Convert sleep durations from seconds with
+    `sleep_seconds_to_minutes` in `backend/app/utils/conversion.py`: it sums first, then
+    rounds once, half up. Upstream floors them with `seconds_to_minutes` or `// 60`, which
+    reports a night up to a minute short. Keep ours through merges, also for providers
+    upstream adds. Activity minutes still floor. Candidate for upstreaming.

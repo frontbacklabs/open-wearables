@@ -925,7 +925,6 @@ class TestGetSleepSummaries:
 
         assert self._sleep_summary(db, service, user).interruptions_count is None
 
-
     def test_main_sleep_and_nap_share_one_wake_date_total(self, db: Session, service: SummariesService) -> None:
         """A nap and the main sleep ending the same local day aggregate into one
         summary: duration_minutes is main-sleep time asleep only, nap_duration is
@@ -944,6 +943,21 @@ class TestGetSleepSummaries:
         assert summary.nap_count == 1
         assert summary.nap_duration_minutes == 30
         assert summary.total_duration_minutes == 320
+
+    def test_night_and_nap_seconds_round_to_the_nearest_minute(self, db: Session, service: SummariesService) -> None:
+        user = UserFactory()
+        ds = DataSourceFactory(user=user, provider=ProviderName.OURA, source="oura")
+        night = self._make_session(ds, "2026-01-01T23:00:00+00:00", "2026-01-02T05:40:30+00:00")
+        SleepDetailsFactory(event_record=night, sleep_total_duration_minutes=None, is_nap=False)
+        nap = self._make_session(ds, "2026-01-02T14:00:00+00:00", "2026-01-02T14:20:30+00:00")
+        SleepDetailsFactory(event_record=nap, sleep_total_duration_minutes=20, is_nap=True)
+
+        summary = self._sleep_summary(db, service, user)
+
+        assert summary.duration_minutes == 401
+        assert summary.nap_duration_minutes == 21
+        assert summary.total_duration_minutes == 422
+        assert [session.duration_minutes for session in summary.sessions] == [401, 21]
 
     def test_sessions_group_by_local_wake_date_across_utc_midnight(
         self, db: Session, service: SummariesService

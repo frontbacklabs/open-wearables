@@ -58,6 +58,7 @@ from app.services.providers.withings.handlers.timezone import local_day_start, z
 from app.services.providers.withings.sync_issue import record_pull_result  # fork: withings-plus-required
 from app.services.timeseries_service import timeseries_service
 from app.utils.context import denied_access_var, successful_workouts_var  # fork: withings-plus-required
+from app.utils.conversion import sleep_seconds_to_minutes
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger, is_expected_error
 
@@ -749,14 +750,14 @@ class Withings247Data(Base247DataTemplate):
         )
         detail = EventRecordDetailCreate(
             record_id=record_id,
-            sleep_total_duration_minutes=total_sleep_seconds // 60,
-            sleep_time_in_bed_minutes=time_in_bed_seconds // 60,
+            sleep_total_duration_minutes=sleep_seconds_to_minutes(total_sleep_seconds),
+            sleep_time_in_bed_minutes=sleep_seconds_to_minutes(time_in_bed_seconds),
             # sleep_efficiency is a 0–1 ratio; stored on the 0–100 scale.
             sleep_efficiency_score=Decimal(str(efficiency * 100)) if efficiency is not None else None,
-            sleep_deep_minutes=data.deepsleepduration // 60 if data.deepsleepduration is not None else None,
-            sleep_light_minutes=data.lightsleepduration // 60 if data.lightsleepduration is not None else None,
-            sleep_rem_minutes=data.remsleepduration // 60 if data.remsleepduration is not None else None,
-            sleep_awake_minutes=data.wakeupduration // 60 if data.wakeupduration is not None else None,
+            sleep_deep_minutes=sleep_seconds_to_minutes(data.deepsleepduration),
+            sleep_light_minutes=sleep_seconds_to_minutes(data.lightsleepduration),
+            sleep_rem_minutes=sleep_seconds_to_minutes(data.remsleepduration),
+            sleep_awake_minutes=sleep_seconds_to_minutes(data.wakeupduration),
             is_nap=False,
             sleep_stages=sleep_stages,
         )

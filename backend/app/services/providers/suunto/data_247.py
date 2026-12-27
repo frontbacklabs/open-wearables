@@ -37,7 +37,7 @@ from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
-from app.utils.conversion import as_int, seconds_to_minutes, sum_optional
+from app.utils.conversion import as_int, sleep_seconds_to_minutes, sum_optional
 from app.utils.dates import align_tz_awareness, offset_of, parse_iso_datetime
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
@@ -293,19 +293,19 @@ class Suunto247Data(Base247DataTemplate):
         deep_seconds = stages.get("deep_seconds")
         light_seconds = stages.get("light_seconds")
         rem_seconds = stages.get("rem_seconds")
-        time_in_bed_minutes = window_seconds // 60
+        time_in_bed_minutes = sleep_seconds_to_minutes(window_seconds)
 
         detail = EventRecordDetailCreate(
             record_id=sleep_id,
-            sleep_total_duration_minutes=seconds_to_minutes(deep_seconds, light_seconds, rem_seconds),
+            sleep_total_duration_minutes=sleep_seconds_to_minutes(deep_seconds, light_seconds, rem_seconds),
             sleep_time_in_bed_minutes=time_in_bed_minutes,
             sleep_efficiency_score=Decimal(str(normalized_sleep["efficiency_percent"]))
             if normalized_sleep.get("efficiency_percent") is not None
             else None,
-            sleep_deep_minutes=seconds_to_minutes(deep_seconds),
-            sleep_light_minutes=seconds_to_minutes(light_seconds),
-            sleep_rem_minutes=seconds_to_minutes(rem_seconds),
-            sleep_awake_minutes=seconds_to_minutes(stages.get("awake_seconds")),
+            sleep_deep_minutes=sleep_seconds_to_minutes(deep_seconds),
+            sleep_light_minutes=sleep_seconds_to_minutes(light_seconds),
+            sleep_rem_minutes=sleep_seconds_to_minutes(rem_seconds),
+            sleep_awake_minutes=sleep_seconds_to_minutes(stages.get("awake_seconds")),
             is_nap=normalized_sleep.get("is_nap", False),
         )
 

@@ -47,7 +47,7 @@ from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_fit_file
-from app.utils.conversion import seconds_to_minutes, sum_optional, to_decimal
+from app.utils.conversion import seconds_to_minutes, sleep_seconds_to_minutes, sum_optional, to_decimal
 from app.utils.dates import offset_to_iso
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
@@ -377,8 +377,8 @@ class Garmin247Data(Base247DataTemplate):
         )
         detail = EventRecordDetailCreate(
             record_id=nap_id,
-            sleep_total_duration_minutes=duration // 60,
-            sleep_time_in_bed_minutes=duration // 60,
+            sleep_total_duration_minutes=sleep_seconds_to_minutes(duration),
+            sleep_time_in_bed_minutes=sleep_seconds_to_minutes(duration),
             is_nap=True,
             provider_state=validation,
         )
@@ -439,13 +439,13 @@ class Garmin247Data(Base247DataTemplate):
 
         detail = EventRecordDetailCreate(
             record_id=sleep_id,
-            sleep_total_duration_minutes=seconds_to_minutes(asleep_seconds),
-            sleep_time_in_bed_minutes=time_in_bed_seconds // 60,
+            sleep_total_duration_minutes=sleep_seconds_to_minutes(asleep_seconds),
+            sleep_time_in_bed_minutes=sleep_seconds_to_minutes(time_in_bed_seconds),
             sleep_efficiency_score=efficiency_score,
-            sleep_deep_minutes=seconds_to_minutes(deep_seconds),
-            sleep_light_minutes=seconds_to_minutes(light_seconds),
-            sleep_rem_minutes=seconds_to_minutes(rem_seconds),
-            sleep_awake_minutes=seconds_to_minutes(stages.get("awake_seconds")),
+            sleep_deep_minutes=sleep_seconds_to_minutes(deep_seconds),
+            sleep_light_minutes=sleep_seconds_to_minutes(light_seconds),
+            sleep_rem_minutes=sleep_seconds_to_minutes(rem_seconds),
+            sleep_awake_minutes=sleep_seconds_to_minutes(stages.get("awake_seconds")),
             is_nap=normalized_sleep.get("is_nap", False),
             sleep_stages=normalized_sleep.get("stage_timestamps"),
             provider_state=normalized_sleep.get("validation"),

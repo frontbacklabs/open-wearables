@@ -11,7 +11,7 @@ from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
 from app.constants.sleep import SleepStageType
-from app.models import EventRecord, EventRecordAggregate, SeriesAggregate
+from app.models import EventRecord, EventRecordAggregate, SeriesAggregate, SleepDetails
 from app.schemas.enums import SeriesType, get_series_type_id
 from app.schemas.providers.oura.imports import OuraMetJSON
 from app.services.providers.oura.coverage import ACTIVITY_SERIES
@@ -241,6 +241,20 @@ class TestOura247SleepNormalization:
         # 0 + 14400 + 7200 seconds of stages.
         assert detail.sleep_total_duration_minutes == 360
 
+    def test_sleep_durations_round_to_the_nearest_minute(
+        self, mocker: MockerFixture, data_247: Oura247Data, sample_oura_sleep: dict
+    ) -> None:
+        mock_event = mocker.patch("app.services.providers.oura.data_247.event_record_service", autospec=True)
+        sample_oura_sleep.update(total_sleep_duration=24030, time_in_bed=27030, deep_sleep_duration=5430)
+
+        normalized = data_247.normalize_sleeps([sample_oura_sleep], str(uuid4()))
+        data_247.save_sleep_data(MagicMock(spec=Session), str(uuid4()), normalized)
+
+        detail = mock_event.create_or_merge_sleep.call_args[0][3]
+        assert detail.sleep_total_duration_minutes == 401
+        assert detail.sleep_time_in_bed_minutes == 451
+        assert detail.sleep_deep_minutes == 91
+
     def test_normalize_sleep_heart_rate(self, data_247: Oura247Data, sample_oura_sleep: dict) -> None:
         user_id = fake_firebase_uid()
         result = data_247.normalize_sleeps([sample_oura_sleep], user_id)[0]
@@ -405,6 +419,21 @@ class TestOura247ActivityNormalization:
         samples, _ = data_247.normalize_activity_samples(raw, str(uuid4()))
 
         assert [s["value"] for s in samples["exercise_time"]] == [10]
+
+    def test_activity_minutes_still_drop_the_leftover_seconds(self, data_247: Oura247Data) -> None:
+        raw = [
+            {
+                "id": "activity-1",
+                "day": "2024-01-15",
+                "timestamp": "2024-01-15T00:00:00+00:00",
+                "medium_activity_time": 630,
+                "low_activity_time": 600,
+            },
+        ]
+        samples, _ = data_247.normalize_activity_samples(raw, str(uuid4()))
+
+        assert [s["value"] for s in samples["exercise_time"]] == [10]
+        assert [s["value"] for s in samples["active_time"]] == [20]
 
     def test_normalize_activity_samples_exercise_time_absent(self, data_247: Oura247Data) -> None:
         raw = [
@@ -607,3 +636,34 @@ def test_nightly_scalars_point_at_the_stored_sleep(db: Session) -> None:
     assert {row.record_id for row in rows.values()} == {sleep.id}
     assert rows[get_series_type_id(SeriesType.respiratory_rate)].avg == Decimal("14.5")
     assert rows[get_series_type_id(SeriesType.resting_heart_rate)].avg == Decimal("48")
+
+
+def test_a_night_stored_with_floored_minutes_is_corrected_when_synced_again(db: Session) -> None:
+    from tests.factories import UserFactory
+
+    data_247 = OuraStrategy().data_247
+    assert isinstance(data_247, Oura247Data)
+    user = UserFactory()
+    raw = [
+        {
+            "id": "oura-sleep-1",
+            "day": "2024-01-15",
+            "type": "long_sleep",
+            "bedtime_start": "2024-01-14T23:00:00+00:00",
+            "bedtime_end": "2024-01-15T06:30:30+00:00",
+            "time_in_bed": 27030,
+            "total_sleep_duration": 24030,
+        }
+    ]
+    data_247.save_sleep_data(db, user.id, data_247.normalize_sleeps(raw, user.id))
+    stored = db.query(SleepDetails).one()
+    record_id = stored.record_id
+    stored.sleep_total_duration_minutes = 400
+    db.commit()
+
+    data_247.save_sleep_data(db, user.id, data_247.normalize_sleeps(raw, user.id))
+
+    db.expire_all()
+    detail = db.query(SleepDetails).one()
+    assert detail.record_id == record_id
+    assert detail.sleep_total_duration_minutes == 401

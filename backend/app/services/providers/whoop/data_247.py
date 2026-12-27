@@ -31,7 +31,7 @@ from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.whoop.coverage import RECOVERY_SERIES
 from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
-from app.utils.conversion import kilojoules_to_kcal, seconds_to_minutes
+from app.utils.conversion import kilojoules_to_kcal, sleep_seconds_to_minutes
 from app.utils.dates import parse_iso_datetime, to_rfc3339
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
@@ -375,19 +375,19 @@ class Whoop247Data(Base247DataTemplate):
         rem_seconds = stages.get("rem_seconds")
 
         # Time in bed (total duration)
-        time_in_bed_minutes = normalized_sleep.get("duration_seconds", 0) // 60
+        time_in_bed_minutes = sleep_seconds_to_minutes(normalized_sleep.get("duration_seconds", 0))
 
         detail = EventRecordDetailCreate(
             record_id=sleep_id,
-            sleep_total_duration_minutes=seconds_to_minutes(deep_seconds, light_seconds, rem_seconds),
+            sleep_total_duration_minutes=sleep_seconds_to_minutes(deep_seconds, light_seconds, rem_seconds),
             sleep_time_in_bed_minutes=time_in_bed_minutes,
             sleep_efficiency_score=Decimal(str(normalized_sleep.get("efficiency_percent", 0)))
             if normalized_sleep.get("efficiency_percent") is not None
             else None,
-            sleep_deep_minutes=seconds_to_minutes(deep_seconds),
-            sleep_light_minutes=seconds_to_minutes(light_seconds),
-            sleep_rem_minutes=seconds_to_minutes(rem_seconds),
-            sleep_awake_minutes=seconds_to_minutes(stages.get("awake_seconds")),
+            sleep_deep_minutes=sleep_seconds_to_minutes(deep_seconds),
+            sleep_light_minutes=sleep_seconds_to_minutes(light_seconds),
+            sleep_rem_minutes=sleep_seconds_to_minutes(rem_seconds),
+            sleep_awake_minutes=sleep_seconds_to_minutes(stages.get("awake_seconds")),
             is_nap=normalized_sleep.get("is_nap", False),
             provider_state=normalized_sleep.get("score_state"),
         )

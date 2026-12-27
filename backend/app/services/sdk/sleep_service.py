@@ -40,6 +40,7 @@ from app.schemas.providers.mobile_sdk import (
 from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
 from app.services.sdk.device_resolution import extract_device_ids, extract_device_info, extract_device_type
+from app.utils.conversion import sleep_seconds_to_minutes
 from app.utils.dates import as_utc
 from app.utils.sleep_stages import measured_stages
 from app.utils.structured_logging import get_logger
@@ -716,12 +717,12 @@ def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> bool
 
     detail = EventRecordDetailCreate(
         record_id=sleep_record.id,
-        sleep_total_duration_minutes=int(total_sleep_seconds // 60),
-        sleep_time_in_bed_minutes=int(time_in_bed_seconds // 60),
-        sleep_deep_minutes=int(metrics["deep_seconds"] // 60) if has_phases else None,
-        sleep_rem_minutes=int(metrics["rem_seconds"] // 60) if has_phases else None,
-        sleep_light_minutes=int(metrics["light_seconds"] // 60) if has_phases else None,
-        sleep_awake_minutes=int(metrics["awake_seconds"] // 60) if has_awake else None,
+        sleep_total_duration_minutes=sleep_seconds_to_minutes(total_sleep_seconds),
+        sleep_time_in_bed_minutes=sleep_seconds_to_minutes(time_in_bed_seconds),
+        sleep_deep_minutes=sleep_seconds_to_minutes(metrics["deep_seconds"]) if has_phases else None,
+        sleep_rem_minutes=sleep_seconds_to_minutes(metrics["rem_seconds"]) if has_phases else None,
+        sleep_light_minutes=sleep_seconds_to_minutes(metrics["light_seconds"]) if has_phases else None,
+        sleep_awake_minutes=sleep_seconds_to_minutes(metrics["awake_seconds"]) if has_awake else None,
         sleep_efficiency_score=sleep_efficiency,
         is_nap=False,  # re-flagged after the write
         sleep_stages=cleaned_stages or None,
