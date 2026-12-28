@@ -63,7 +63,7 @@ from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
-from app.utils.conversion import seconds_to_minutes, sum_optional
+from app.utils.conversion import sleep_seconds_to_minutes, sum_optional
 from app.utils.dates import iso_to_timezone, offset_of, offset_to_iso
 from app.utils.exceptions import ProviderError
 from app.utils.logging_setup import describe_error
@@ -331,13 +331,13 @@ class Polar247Data(Base247DataTemplate):
             )
             detail = EventRecordDetailCreate(
                 record_id=sleep_id,
-                sleep_total_duration_minutes=seconds_to_minutes(asleep_s),
-                sleep_time_in_bed_minutes=duration_seconds // 60 if duration_seconds else None,
+                sleep_total_duration_minutes=sleep_seconds_to_minutes(asleep_s),
+                sleep_time_in_bed_minutes=sleep_seconds_to_minutes(duration_seconds) if duration_seconds else None,
                 sleep_efficiency_score=efficiency_score,
-                sleep_deep_minutes=seconds_to_minutes(deep_s),
-                sleep_light_minutes=seconds_to_minutes(light_s),
-                sleep_rem_minutes=seconds_to_minutes(rem_s),
-                sleep_awake_minutes=seconds_to_minutes(awake_s),
+                sleep_deep_minutes=sleep_seconds_to_minutes(deep_s),
+                sleep_light_minutes=sleep_seconds_to_minutes(light_s),
+                sleep_rem_minutes=sleep_seconds_to_minutes(rem_s),
+                sleep_awake_minutes=sleep_seconds_to_minutes(awake_s),
                 sleep_stages=sleep_stages,
             )
 

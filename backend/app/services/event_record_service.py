@@ -91,7 +91,15 @@ from app.services.services import AppService
 from app.services.sleep_finality import final_record_ids
 from app.services.sleep_naps import reclassify_naps
 from app.utils.context import current_sync_payload
-from app.utils.conversion import as_dict_list, as_float, as_int, as_model, minutes_to_seconds, sum_optional
+from app.utils.conversion import (
+    as_dict_list,
+    as_float,
+    as_int,
+    as_model,
+    minutes_to_seconds,
+    sleep_seconds_to_minutes,
+    sum_optional,
+)
 from app.utils.dates import local_date
 from app.utils.pagination import encode_cursor
 from app.utils.sleep_overlap import (
@@ -620,14 +628,13 @@ class EventRecordService(
                     elif stage_str == "sleeping":
                         sleeping_secs += dur
                     last_end = s_end
-                deep_min, light_min, rem_min = int(deep_secs / 60), int(light_secs / 60), int(rem_secs / 60)
-                merged_total = deep_min + light_min + rem_min + int(sleeping_secs / 60)
+                merged_total = sleep_seconds_to_minutes(deep_secs, light_secs, rem_secs, sleeping_secs)
                 # A merged hypnogram of only sleeping segments still reports no phases
                 has_phases, has_awake = measured_stages(merged_stages)
-                merged_deep = deep_min if has_phases else None
-                merged_light = light_min if has_phases else None
-                merged_rem = rem_min if has_phases else None
-                merged_awake = int(awake_secs / 60) if has_awake else None
+                merged_deep = sleep_seconds_to_minutes(deep_secs) if has_phases else None
+                merged_light = sleep_seconds_to_minutes(light_secs) if has_phases else None
+                merged_rem = sleep_seconds_to_minutes(rem_secs) if has_phases else None
+                merged_awake = sleep_seconds_to_minutes(awake_secs) if has_awake else None
             else:
                 # A side without stages adds nothing; the other side's minutes are kept
                 merged_deep = sum_optional(_adj_opt_int("sleep_deep_minutes"), detail.sleep_deep_minutes)

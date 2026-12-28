@@ -67,6 +67,7 @@ from app.schemas.model_crud.activities import (
     StatColumn,
 )
 from app.schemas.sync_status import DataTypeKind
+from app.utils.conversion import sleep_seconds_to_minutes
 from app.utils.dates import local_date
 from app.utils.pagination import decode_cursor
 from app.utils.sleep_overlap import (
@@ -1529,7 +1530,7 @@ class EventRecordRepository(
                     "sleep_date": row.sleep_date,
                     "min_start_time": row.min_start_time,
                     "max_end_time": row.max_end_time,
-                    "total_duration_minutes": int(row.total_duration or 0) // 60,
+                    "total_duration_minutes": sleep_seconds_to_minutes(int(row.total_duration or 0)),
                     "provider": row.provider,
                     "source": row.source,
                     "device_model": row.device_model,
@@ -1545,7 +1546,7 @@ class EventRecordRepository(
                     "efficiency_percent": efficiency_percent,
                     # Nap tracking
                     "nap_count": int(row.nap_count) if row.nap_count is not None else None,
-                    "nap_duration_minutes": int(row.nap_duration) // 60 if row.nap_duration is not None else None,
+                    "nap_duration_minutes": sleep_seconds_to_minutes(row.nap_duration),
                 }
             )
 
@@ -1655,7 +1656,7 @@ class EventRecordRepository(
                     "start_time": row.start_time,
                     "end_time": row.end_time,
                     "zone_offset": row.zone_offset,
-                    "duration_minutes": int(row.duration_seconds) // 60 if row.duration_seconds is not None else None,
+                    "duration_minutes": sleep_seconds_to_minutes(row.duration_seconds),
                     "sleep_latency_seconds": row.sleep_latency_seconds,
                     "is_nap": bool(row.is_nap),
                 }

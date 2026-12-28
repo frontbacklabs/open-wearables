@@ -623,6 +623,23 @@ class TestFinishSleepUnreportedStages:
         assert detail.sleep_light_minutes is None
         assert detail.sleep_rem_minutes is None
 
+    def test_durations_round_to_the_nearest_minute(self, db: Session) -> None:
+        detail = self._finish(
+            db,
+            [
+                _stage(SleepStageType.LIGHT, "2026-03-15T23:00:00Z", "2026-03-16T01:00:30Z"),
+                _stage(SleepStageType.DEEP, "2026-03-16T01:00:30Z", "2026-03-16T02:01:00Z"),
+                _stage(SleepStageType.REM, "2026-03-16T02:01:00Z", "2026-03-16T02:31:30Z"),
+            ],
+        )
+
+        assert detail.sleep_light_minutes == 121
+        assert detail.sleep_deep_minutes == 61
+        assert detail.sleep_rem_minutes == 31
+        assert detail.sleep_awake_minutes == 0
+        assert detail.sleep_total_duration_minutes == 212
+        assert detail.sleep_time_in_bed_minutes == 212
+
     def test_detailed_stages_without_rem_or_awake_report_zero(self, db: Session) -> None:
         detail = self._finish(
             db,

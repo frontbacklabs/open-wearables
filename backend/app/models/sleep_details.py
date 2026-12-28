@@ -26,8 +26,9 @@ class SleepDetails(EventRecordDetail):
 
     record_id: Mapped[FKEventRecord]
 
-    # Whole minutes. Time asleep excludes awake time; time in bed includes it. The session's
-    # start-to-end time is EventRecord.duration_seconds.
+    # Whole minutes, rounded to the nearest one (sleep_seconds_to_minutes). Each is rounded on its own,
+    # so the phases can add up to a minute or two off the total. Time asleep excludes awake time; time
+    # in bed includes it. The session's start-to-end time is EventRecord.duration_seconds.
     sleep_total_duration_minutes: Mapped[int | None]
     sleep_time_in_bed_minutes: Mapped[int | None]
     sleep_latency_seconds: Mapped[int | None]

@@ -24,7 +24,7 @@ from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.ultrahuman.coverage import ACTIVITY_SAMPLE_SERIES, DAILY_SCALAR_SERIES
 from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
-from app.utils.conversion import as_int, seconds_to_minutes
+from app.utils.conversion import as_seconds, sleep_seconds_to_minutes
 from app.utils.exceptions import ProviderConnectionError, ProviderError
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
@@ -218,10 +218,10 @@ class Ultrahuman247Data(Base247DataTemplate):
         # Extract sleep stages from sleep_stages array
         # "sleep_stages": [{"type": "deep_sleep", "stage_time": 3240}, ...]
         sleep_stages = {s.get("type"): s.get("stage_time") for s in raw_sleep.get("sleep_stages", [])}
-        deep_seconds = as_int(sleep_stages.get("deep_sleep"))
-        rem_seconds = as_int(sleep_stages.get("rem_sleep"))
-        light_seconds = as_int(sleep_stages.get("light_sleep"))
-        awake_seconds = as_int(sleep_stages.get("awake"))
+        deep_seconds = as_seconds(sleep_stages.get("deep_sleep"))
+        rem_seconds = as_seconds(sleep_stages.get("rem_sleep"))
+        light_seconds = as_seconds(sleep_stages.get("light_sleep"))
+        awake_seconds = as_seconds(sleep_stages.get("awake"))
 
         # Efficiency from quick_metrics (type: "sleep_efic")
         efficiency = quick_metrics.get("sleep_efic")
@@ -294,13 +294,14 @@ class Ultrahuman247Data(Base247DataTemplate):
         deep_seconds = stages.get("deep_seconds")
         light_seconds = stages.get("light_seconds")
         rem_seconds = stages.get("rem_seconds")
-        awake_minutes = seconds_to_minutes(stages.get("awake_seconds"))
-        total_sleep_minutes = seconds_to_minutes(deep_seconds, light_seconds, rem_seconds)
-        time_in_bed_minutes = normalized_sleep.get("duration_seconds", 0) // 60
+        awake_seconds = stages.get("awake_seconds")
+        total_sleep_minutes = sleep_seconds_to_minutes(deep_seconds, light_seconds, rem_seconds)
+        time_in_bed_seconds = normalized_sleep.get("duration_seconds", 0)
+        time_in_bed_minutes = sleep_seconds_to_minutes(time_in_bed_seconds)
 
         # If total sleep is 0 but we have duration, try to infer
-        if not total_sleep_minutes and time_in_bed_minutes > 0:
-            total_sleep_minutes = time_in_bed_minutes - (awake_minutes or 0)
+        if not total_sleep_minutes and (time_in_bed_minutes or 0) > 0:
+            total_sleep_minutes = sleep_seconds_to_minutes(time_in_bed_seconds - (awake_seconds or 0))
 
         detail = EventRecordDetailCreate(
             record_id=sleep_id,
@@ -309,10 +310,10 @@ class Ultrahuman247Data(Base247DataTemplate):
             sleep_efficiency_score=Decimal(str(normalized_sleep.get("efficiency_percent", 0)))
             if normalized_sleep.get("efficiency_percent") is not None
             else None,
-            sleep_deep_minutes=seconds_to_minutes(deep_seconds),
-            sleep_light_minutes=seconds_to_minutes(light_seconds),
-            sleep_rem_minutes=seconds_to_minutes(rem_seconds),
-            sleep_awake_minutes=awake_minutes,
+            sleep_deep_minutes=sleep_seconds_to_minutes(deep_seconds),
+            sleep_light_minutes=sleep_seconds_to_minutes(light_seconds),
+            sleep_rem_minutes=sleep_seconds_to_minutes(rem_seconds),
+            sleep_awake_minutes=sleep_seconds_to_minutes(awake_seconds),
             is_nap=normalized_sleep.get("is_nap", False),
             sleep_stages=normalized_sleep.get("stage_timestamps") or None,
         )
