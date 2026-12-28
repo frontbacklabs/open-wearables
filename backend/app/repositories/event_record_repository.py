@@ -1664,6 +1664,8 @@ class EventRecordRepository(
     @staticmethod
     def _summary_group(row: Any) -> tuple:
         """The group ``get_sleep_summaries`` adds a session up in, for a session as for a group's row."""
+        if row.provider == ProviderName.COROS:  # fork-provider: coros — one group whatever the watch
+            return row.sleep_date, row.provider, row.source, None, None  # fork-provider: coros
         return row.sleep_date, row.provider, row.source, row.device_model, row.device_type
 
     @staticmethod
