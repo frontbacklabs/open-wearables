@@ -8362,7 +8362,7 @@
           "External: Garmin Import"
         ],
         "summary": "Import Garmin Export",
-        "description": "Queue records from a user's Garmin account export for the same processing as a Garmin push.\n\nThe body has the shape of a Garmin push: lists of records under their data type, each record\nwith the Garmin `userId`. A body with any unsupported data type is rejected as a whole.",
+        "description": "Queue records from a user's Garmin account export, to be saved like records from a Garmin push.\n\nThe body has the shape of a Garmin push: lists of records under their data type, each record\nwith the Garmin `userId`. A body with any unsupported data type is rejected as a whole.",
         "operationId": "import_garmin_export_api_v1_providers_garmin_import_post",
         "security": [
           {

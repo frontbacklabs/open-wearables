@@ -12,6 +12,7 @@ from app.config import settings
 from app.constants.celery_tasks import CeleryQueue, CeleryTask
 from app.models import DataSource, EventRecord
 from app.services.providers.factory import ProviderFactory
+from app.services.providers.garmin.webhook_handler import IMPORT_MARKER_KEY
 from tests.factories import ApiKeyFactory, UserConnectionFactory, UserFactory
 from tests.utils import api_key_headers
 
@@ -41,7 +42,14 @@ ALLOWED_TYPES = [
     "mct",
     "dailies",
 ]
-REJECTED_TYPES = ["deregistrations", "userPermissionsChange", "activityFiles", "activityDetails", "madeUpType"]
+REJECTED_TYPES = [
+    "deregistrations",
+    "userPermissionsChange",
+    "activityFiles",
+    "activityDetails",
+    "madeUpType",
+    IMPORT_MARKER_KEY,
+]
 
 
 @pytest.fixture(autouse=True)
@@ -80,7 +88,9 @@ class TestGarminImportAccepted:
         assert response.status_code == 202
         assert response.json() == {"status": "accepted"}
         celery.send_task.assert_called_once_with(
-            CeleryTask.PROCESS_WEBHOOK_PUSH, args=["garmin", payload, ANY], queue=CeleryQueue.GARMIN_SYNC
+            CeleryTask.PROCESS_WEBHOOK_PUSH,
+            args=["garmin", {**payload, IMPORT_MARKER_KEY: True}, ANY],
+            queue=CeleryQueue.GARMIN_SYNC,
         )
 
     @pytest.mark.parametrize("data_type", ALLOWED_TYPES)
@@ -93,7 +103,7 @@ class TestGarminImportAccepted:
 
         assert response.status_code == 202
         celery.send_task.assert_called_once()
-        assert celery.send_task.call_args.kwargs["args"][1] == payload
+        assert celery.send_task.call_args.kwargs["args"][1] == {**payload, IMPORT_MARKER_KEY: True}
 
 
 class TestGarminImportAuthentication:
@@ -137,6 +147,13 @@ class TestGarminImportRejectedBodies:
         assert response.status_code == 422
         assert data_type not in response.text
         assert "garmin-test-user" not in response.text
+        celery.send_task.assert_not_called()
+
+    def test_marker_itself_is_refused(self, client: TestClient, celery: MagicMock, key_headers: dict[str, str]) -> None:
+        """The route's own marker (value true) is no way in either."""
+        response = client.post(IMPORT_ENDPOINT, headers=key_headers, json={"sleeps": SLEEPS, IMPORT_MARKER_KEY: True})
+
+        assert response.status_code == 422
         celery.send_task.assert_not_called()
 
     @pytest.mark.parametrize("body", [SLEEPS, {"sleeps": SLEEPS[0]}], ids=["list", "type-mapped-to-object"])

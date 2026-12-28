@@ -626,7 +626,9 @@ fork divergence.
     written out and closed to lifecycle events (`deregistrations`, `userPermissionsChange`) and
     `activityFiles`: otherwise an API key could revoke connections or make the worker download
     from a submitted URL. Keep `/webhooks` out of the path, as load balancers may publish those
-    paths. Candidate for upstreaming.
+    paths. Keep `IMPORT_MARKER_KEY`, set only by `dispatch(is_import=True)`, making
+    `process_payload` skip backfill marking, chaining and `last_synced_at`: otherwise an old
+    record hides data Garmin still has to send. Candidate for upstreaming.
 45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
     Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
     in `backend/app/database.py` and `backend/migrations/env.py`. Keep `describe_error`,

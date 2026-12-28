@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.constants.celery_tasks import CeleryTask
-from app.services.providers.garmin.webhook_handler import DOCS_URL, webhook_url_hint
+from app.services.providers.garmin.webhook_handler import DOCS_URL, IMPORT_MARKER_KEY, webhook_url_hint
 from app.utils.webhook_callback import callback_token
 
 TOKEN = callback_token("garmin").get_secret_value()
@@ -188,6 +188,17 @@ class TestGarminWebhookTaskEnqueue:
         sent_args = mock_celery.send_task.call_args[1]["args"]
         assert sent_args[0] == "garmin"
         assert sent_args[1] == payload
+
+    def test_import_marker_in_a_push_is_dropped(self, client: TestClient, celery: MagicMock) -> None:
+        """Only our import route may mark a payload as an import."""
+        payload = {"hrv": [{"userId": "u1", "summaryId": "s1"}]}
+
+        with patch(f"{WEBHOOK_HANDLER}.logger", autospec=True) as logger:
+            response = client.post(PUSH_ENDPOINT, headers=HEADERS, json={**payload, IMPORT_MARKER_KEY: True})
+
+        assert response.status_code == 200
+        assert celery.send_task.call_args.kwargs["args"][1] == payload
+        assert logger.info.call_args_list[0].kwargs["item_counts"] == {"hrv": 1}
 
 
 class TestGarminWebhookRouting:

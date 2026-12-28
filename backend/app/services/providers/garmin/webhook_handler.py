@@ -97,6 +97,11 @@ EXPORT_IMPORT_TYPES: frozenset[str] = frozenset(
     }
 )
 
+#: Top-level payload key that tells the worker the records are an account import, not a Garmin push. Only
+#: ``dispatch(is_import=True)`` sets it. It is not a task argument because API and worker deploy separately:
+#: an old worker ignores an unknown payload key but fails on an extra argument.
+IMPORT_MARKER_KEY = "_openWearablesImport"
+
 
 #: Prints the full callback URL, token included. Run it in the backend directory or container.
 WEBHOOK_URL_COMMAND = "uv run python scripts/garmin_webhook_url.py"
@@ -215,14 +220,18 @@ class GarminWebhookHandler(BaseWebhookHandler):
         except (json.JSONDecodeError, ValueError) as exc:
             raise InvalidInputError("Invalid JSON body") from exc
 
-    def dispatch(self, db: DbSession, payload: dict[str, Any]) -> dict[str, Any]:
+    def dispatch(self, db: DbSession, payload: dict[str, Any], *, is_import: bool = False) -> dict[str, Any]:
         """Accept the webhook and enqueue async processing.
+
+        ``is_import`` marks the queued records as an account import (see ``process_payload``). A marker that
+        arrives in ``payload`` itself is dropped, so a push cannot pass for an import.
 
         Returns ``{"status": "accepted"}`` immediately so Garmin's 30-second
         timeout is never exceeded. Actual processing runs in ``process_webhook_push``
         Celery task.
         """
         request_trace_id = str(uuid4())[:8]
+        payload = {k: v for k, v in payload.items() if k != IMPORT_MARKER_KEY}
 
         item_counts = {k: len(v) if isinstance(v, list) else 1 for k, v in payload.items()}
         garmin_user_ids = list(
@@ -241,6 +250,9 @@ class GarminWebhookHandler(BaseWebhookHandler):
             item_counts=item_counts,
             garmin_user_ids=garmin_user_ids,
         )
+
+        if is_import:
+            payload[IMPORT_MARKER_KEY] = True
 
         store_raw_payload(source="webhook", provider="garmin", payload=payload, trace_id=request_trace_id)
 
@@ -263,19 +275,27 @@ class GarminWebhookHandler(BaseWebhookHandler):
 
         Called by the ``process_webhook_push`` Celery task with its own DB session.
         Raises on infrastructure errors so the task can retry.
+
+        An account import only saves records. It says nothing about what Garmin has delivered, so it leaves the
+        backfill state and ``last_synced_at`` (where a reconnect starts its gap) alone.
         """
+        is_import = payload.get(IMPORT_MARKER_KEY) is True
         errors: list[str] = []
         synced_user_ids: set[str] = set()
         users_with_new_success: set[str] = set()
 
         # --- data processing ---------------------------------------------
-        act_result = self._process_activities(db, payload, errors, synced_user_ids, users_with_new_success, trace_id)
-        well_result = self._process_wellness(db, payload, errors, synced_user_ids, users_with_new_success, trace_id)
+        act_result = self._process_activities(
+            db, payload, errors, synced_user_ids, users_with_new_success, trace_id, is_import=is_import
+        )
+        well_result = self._process_wellness(
+            db, payload, errors, synced_user_ids, users_with_new_success, trace_id, is_import=is_import
+        )
 
         # --- commit + update last_synced_at ------------------------------
         db.commit()
 
-        for uid in synced_user_ids:
+        for uid in () if is_import else synced_user_ids:
             with contextlib.suppress(Exception):
                 connection = self.connection_repo.get_active_connection(db, uid, "garmin")
                 if connection:
@@ -292,7 +312,8 @@ class GarminWebhookHandler(BaseWebhookHandler):
         }
 
         self._process_lifecycle_events(db, payload, response, trace_id)
-        response["backfill_chained"] = self._chain_backfills(users_with_new_success, trace_id)
+        if not is_import:
+            response["backfill_chained"] = self._chain_backfills(users_with_new_success, trace_id)
         return response
 
     # ------------------------------------------------------------------
@@ -307,6 +328,8 @@ class GarminWebhookHandler(BaseWebhookHandler):
         synced_user_ids: set[str],
         users_with_new_success: set[str],
         request_trace_id: str,
+        *,
+        is_import: bool,
     ) -> dict[str, Any]:
         processed_count = 0
         saved_count = 0
@@ -326,10 +349,10 @@ class GarminWebhookHandler(BaseWebhookHandler):
                         saved_count += len(result.get("record_ids", []))
                     if uid_str:
                         synced_user_ids.add(uid_str)
-                        if mark_type_success(uid_str, "activities"):
+                        if not is_import and mark_type_success(uid_str, "activities"):
                             users_with_new_success.add(uid_str)
                 elif status == "duplicate":
-                    if uid_str and mark_type_success(uid_str, "activities"):
+                    if uid_str and not is_import and mark_type_success(uid_str, "activities"):
                         users_with_new_success.add(uid_str)
                 elif status in ("error", "user_not_found"):
                     errors.append(result.get("error", "Unknown error"))
@@ -344,6 +367,8 @@ class GarminWebhookHandler(BaseWebhookHandler):
         synced_user_ids: set[str],
         users_with_new_success: set[str],
         request_trace_id: str,
+        *,
+        is_import: bool,
     ) -> dict[str, Any]:
         wellness_results: dict[str, Any] = {}
 
@@ -366,7 +391,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
             wellness_results[data_type] = {"processed": result["processed"], "saved": result["saved"]}
 
             for uid_str in result.get("succeeded_users", []):
-                if mark_type_success(uid_str, data_type):
+                if not is_import and mark_type_success(uid_str, data_type):
                     users_with_new_success.add(uid_str)
 
         return wellness_results

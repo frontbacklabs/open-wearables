@@ -11,22 +11,35 @@ Tests process_push task for:
 
 from collections.abc import Generator
 from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import ANY, MagicMock, create_autospec, patch
 
 import httpx
 import pytest
 import respx
 from celery.exceptions import Retry
+from psycopg.errors import UniqueViolation
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.constants.celery_tasks import CeleryTask
 from app.integrations.celery.tasks.webhook_push_task import process_webhook_push
+from app.models import DataSource, EventRecord, UserConnection
 from app.repositories import UserConnectionRepository
 from app.schemas.auth import ConnectionStatus
 from app.services.providers.api_client import get_valid_token
 from app.services.providers.factory import ProviderFactory
-from app.services.providers.garmin.backfill_state import get_backfill_status, mark_type_success
+from app.services.providers.garmin.backfill_state import (
+    acquire_backfill_lock,
+    get_backfill_status,
+    get_pending_types,
+    init_window_state,
+    mark_type_success,
+)
 from app.services.providers.garmin.oauth import GarminOAuth
+from app.services.providers.garmin.webhook_handler import GarminWebhookHandler
+from app.services.providers.garmin.workouts import GarminWorkouts
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from tests.factories import UserConnectionFactory, UserFactory
 
@@ -493,6 +506,145 @@ class TestGarminPushWebhook:
         # Assert — backfill chaining was triggered
         assert len(result["backfill_chained"]) == 1
         mock_celery.send_task.assert_called_once()
+
+
+class TestGarminImportLeavesSyncStateAlone:
+    """An account import saves records but tells us nothing about what Garmin has delivered."""
+
+    LAST_SYNCED_AT = datetime(2026, 1, 10, tzinfo=timezone.utc)
+    SLEEP = {
+        "sleeps": [
+            {
+                "userId": "garmin-import-user",
+                "summaryId": "record-1",
+                "calendarDate": "2025-12-13",
+                "startTimeInSeconds": 1765580400,
+                "durationInSeconds": 28800,
+                "startTimeOffsetInSeconds": 3600,
+                "validation": "AUTO_TENTATIVE",
+            }
+        ]
+    }
+    ACTIVITY = {
+        "activities": [
+            {
+                "userId": "garmin-import-user",
+                "summaryId": "1001",
+                "activityId": 1001,
+                "activityName": "Test Run",
+                "activityType": "RUNNING",
+                "startTimeInSeconds": 1765580400,
+                "durationInSeconds": 3600,
+            }
+        ]
+    }
+    CASES = pytest.mark.parametrize(
+        ("payload", "duplicate", "external_id"),
+        [(SLEEP, False, "record-1"), (ACTIVITY, False, "1001"), (ACTIVITY, True, "1001")],
+        ids=["wellness", "new-activity", "duplicate-activity"],
+    )
+
+    @pytest.fixture
+    def connection(self, task_db: Session) -> UserConnection:
+        """A connection in the middle of a backfill, with every type pending."""
+        connection = UserConnectionFactory(
+            user=UserFactory(),
+            provider="garmin",
+            provider_user_id="garmin-import-user",
+            last_synced_at=self.LAST_SYNCED_AT,
+        )
+        init_window_state(connection.user_id, total_windows=5)
+        assert acquire_backfill_lock(connection.user_id)
+        return connection
+
+    @pytest.fixture
+    def celery(self) -> Generator[MagicMock, None, None]:
+        """The handler on the real backfill state, which conftest stubs."""
+        with (
+            patch(f"{HANDLER_MODULE}.mark_type_success", mark_type_success),
+            patch(f"{HANDLER_MODULE}.get_backfill_status", get_backfill_status),
+            patch(f"{HANDLER_MODULE}.store_raw_payload", autospec=True),
+            patch(f"{HANDLER_MODULE}.celery_app", autospec=True) as mock,
+        ):
+            mock.send_task.return_value.id = "task-1"
+            yield mock
+
+    def _run(
+        self, db: Session, celery: MagicMock, payload: dict[str, Any], *, is_import: bool, duplicate: bool = False
+    ) -> dict[str, Any]:
+        """Dispatch the payload, then run the worker task on what was queued."""
+        handler = ProviderFactory().get_provider("garmin").webhooks
+        assert isinstance(handler, GarminWebhookHandler)
+        before = dict(payload)
+        handler.dispatch(db, payload, is_import=is_import)
+        assert payload == before
+        args = celery.send_task.call_args.kwargs["args"]
+        celery.send_task.reset_mock()
+        if not duplicate:
+            return process_webhook_push.run(*args)
+        # A stored activity is refreshed in place; "duplicate" is the insert that lost a race.
+        raced = IntegrityError("INSERT ...", {}, UniqueViolation("duplicate key"))
+        with patch.object(GarminWorkouts, "process_push_activities", autospec=True, side_effect=raced):
+            return process_webhook_push.run(*args)
+
+    def _stored_ids(self, db: Session, user_id: str) -> list[str | None]:
+        query = db.query(EventRecord.external_id).join(DataSource, EventRecord.data_source_id == DataSource.id)
+        return [external_id for (external_id,) in query.filter(DataSource.user_id == user_id)]
+
+    @CASES
+    def test_import_saves_records_only(
+        self,
+        task_db: Session,
+        celery: MagicMock,
+        connection: UserConnection,
+        payload: dict[str, Any],
+        duplicate: bool,
+        external_id: str,
+    ) -> None:
+        user_id = connection.user_id
+        pending = get_pending_types(user_id)
+        assert next(iter(payload)) in pending
+
+        result = self._run(task_db, celery, payload, is_import=True)
+        if duplicate:
+            result = self._run(task_db, celery, payload, is_import=True, duplicate=True)
+            assert result["activities"][0]["status"] == "duplicate"
+
+        assert result["errors"] == []
+        assert self._stored_ids(task_db, user_id) == [external_id]
+        assert get_pending_types(user_id) == pending
+        assert result["backfill_chained"] == []
+        celery.send_task.assert_not_called()
+        task_db.refresh(connection)
+        assert connection.last_synced_at == self.LAST_SYNCED_AT
+
+    @pytest.mark.parametrize("extra", [{}, {"_openWearablesImport": True}], ids=["plain", "with-marker"])
+    @CASES
+    def test_push_still_updates_sync_state(
+        self,
+        task_db: Session,
+        celery: MagicMock,
+        connection: UserConnection,
+        payload: dict[str, Any],
+        duplicate: bool,
+        external_id: str,
+        extra: dict[str, Any],
+    ) -> None:
+        """The same records from Garmin count as delivered, also when the push carries the marker key."""
+        user_id = connection.user_id
+        if duplicate:
+            self._run(task_db, celery, payload, is_import=True)
+
+        result = self._run(task_db, celery, {**payload, **extra}, is_import=False, duplicate=duplicate)
+
+        assert self._stored_ids(task_db, user_id) == [external_id]
+        assert next(iter(payload)) not in get_pending_types(user_id)
+        assert result["backfill_chained"] == [user_id]
+        celery.send_task.assert_called_once_with(CeleryTask.GARMIN_TRIGGER_NEXT_PENDING_TYPE, args=[user_id])
+        task_db.refresh(connection)
+        assert connection.last_synced_at is not None
+        # a duplicate saves nothing, so it has never moved the timestamp
+        assert (connection.last_synced_at > self.LAST_SYNCED_AT) is not duplicate
 
 
 class TestGarminUserPermissionsWebhook:
