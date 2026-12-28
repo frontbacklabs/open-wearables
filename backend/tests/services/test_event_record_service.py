@@ -1138,10 +1138,8 @@ class TestCreateOrMergeSleep:
         # Three phases of 60.5 minutes: 181.5 rounds to 182, their rounded minutes would give 183.
         assert d.sleep_total_duration_minutes == 182
 
-    @pytest.mark.parametrize(("overlap_seconds", "in_bed"), [(3629, 480), (3630, 479)])
-    def test_overlapping_merge_rounds_the_time_in_bed_overlap(
-        self, db: Session, overlap_seconds: int, in_bed: int
-    ) -> None:
+    @pytest.mark.parametrize(("overlap_seconds", "in_bed"), [(3630, 480), (3631, 479)])
+    def test_overlapping_merge_rounds_time_in_bed_once(self, db: Session, overlap_seconds: int, in_bed: int) -> None:
         user = UserFactory()
         data_source = DataSourceFactory(user=user)
         self._existing_sleep(data_source, self._dt(0), self._dt(5), sleep_time_in_bed_minutes=300)

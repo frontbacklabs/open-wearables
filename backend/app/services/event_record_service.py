@@ -587,8 +587,8 @@ class EventRecordService(
                     - max(adjacent.start_datetime, record.start_datetime)
                 ).total_seconds(),
             )
-            overlap_minutes = sleep_seconds_to_minutes(overlap_seconds) or 0
-            merged_in_bed = max(adj_in_bed, new_in_bed, adj_in_bed + new_in_bed - overlap_minutes)
+            combined_in_bed = sleep_seconds_to_minutes((adj_in_bed + new_in_bed) * 60 - overlap_seconds) or 0
+            merged_in_bed = max(adj_in_bed, new_in_bed, combined_in_bed)
             if overlap_seconds > 0 and merged_stages:
                 deep_secs = light_secs = rem_secs = awake_secs = sleeping_secs = 0.0
                 last_end = None
