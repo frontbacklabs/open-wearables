@@ -12,6 +12,17 @@ version: 0.2
 #       name=MIGRATION_DIRECTION,value=downgrade \
 #       name=MIGRATION_TARGET,value=-1
 #
+# Roll back to an image from before the provider token encryption (AGENTS.md rule 52):
+#   aws codebuild start-build --project-name open-wearables-migrate \
+#     --environment-variables-override \
+#       name=MIGRATION_DIRECTION,value=downgrade \
+#       name=MIGRATION_TARGET,value=bc7919069555@67de921ac7cd
+# It decrypts every stored provider token and ends on f11911aa1228. Run it with the
+# code that is being rolled back and the containers stopped, then start the older image.
+# The target is <branch>@<revision>: it undoes only the upstream branch that holds the
+# encryption migration 7045b6620672. The other targets do not work here: f11911aa1228
+# and -1 undo only the merge revision f11911bb1228 and leave the tokens encrypted.
+#
 # MIGRATION_DIRECTION (upgrade|downgrade) and MIGRATION_TARGET (any alembic
 # revision: head, -1, -2, <rev-id>, base; empty = head/-1 by direction) are
 # project environment variables — change them per build or on the project.
@@ -20,9 +31,14 @@ version: 0.2
 # ren-app-sg (which ren-db-sg already trusts on 5432), mints an RDS IAM auth
 # token for the ow_migration role, and passes it as DB_PASSWORD — settings.db_uri
 # percent-encodes it into a normal postgres URL. The CodeBuild service role
-# carries rds-db:connect on dbuser:cluster-L2PGNRLULKYCB5SJ3BUDVSODYA/ow_migration;
-# no secret is fetched or stored. The token is valid for 15 minutes — the whole
-# upgrade must fit inside that window (true for this schema's size).
+# carries rds-db:connect on dbuser:cluster-L2PGNRLULKYCB5SJ3BUDVSODYA/ow_migration.
+# The token is valid for 15 minutes — the whole upgrade must fit inside that window
+# (true for this schema's size).
+#
+# One secret is fetched, SECRET_KEY, the same one the app runs with: the upgrade of
+# 7045b6620672 stores a fingerprint of it and the downgrade decrypts the provider
+# tokens with it. So the service role also needs secretsmanager:GetSecretValue on
+# SECRET_KEY_SECRET. The value stays in this build's environment; never echo it.
 
 env:
   shell: bash
@@ -32,6 +48,7 @@ env:
     DB_PORT: "5432"
     DB_NAME: "open-wearables"
     DB_USER: "ow_migration"
+    SECRET_KEY_SECRET: ren-owear-secret-key
     MIGRATION_DIRECTION: upgrade
     MIGRATION_TARGET: ""
 
@@ -47,6 +64,14 @@ phases:
         export PATH="$HOME/.local/bin:$PATH"
         cd backend
         uv sync --frozen
+        export SECRET_KEY="$(aws secretsmanager get-secret-value \
+          --region "$DEPLOY_REGION" --secret-id "$SECRET_KEY_SECRET" \
+          --query SecretString --output text)"
+        # export hides a failed command from set -e, so check the value itself
+        if [ -z "$SECRET_KEY" ]; then
+          echo "SECRET_KEY is empty: could not read $SECRET_KEY_SECRET" >&2
+          exit 1
+        fi
         export DB_PASSWORD="$(aws rds generate-db-auth-token \
           --hostname "$DB_HOST" --port "$DB_PORT" --username "$DB_USER" \
           --region "$DEPLOY_REGION")"

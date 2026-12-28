@@ -629,6 +629,21 @@ fork divergence.
     erases values by the named provider. Sharing across the COROS boundary in either
     direction can retain disconnected data or erase another provider's readings.
     <!-- end fork-provider: coros -->
+52. **Provider token encryption and rollback (FRO-11911).** Upstream #2062 encrypts
+    `user_connection.access_token` and `refresh_token` and `provider_settings.webhook_secret`
+    with a key derived from `SECRET_KEY`, starting 7 days after migration `7045b6620672` ran
+    (`backend/app/utils/token_encryption.py`). From then on, a rollback to an image older than
+    this sync must first run the migration downgrade with the same `SECRET_KEY`. Otherwise the
+    older code sends ciphertext to the providers, they reject it and the connections are
+    revoked. Use `buildspec.migrate.yml` with the target `bc7919069555@67de921ac7cd`:
+    `f11911aa1228` or `-1` only undoes the merge revision and leaves the tokens encrypted.
+    Keep that job loading `SECRET_KEY`, or it cannot decrypt them. A changed `SECRET_KEY` needs
+    `backend/scripts/change_secret_key.py`. Never compare these columns with a value in SQL or
+    write them in raw SQL, because every write gives a different ciphertext: load them through
+    the model and compare in Python, as rules 28, 30 and 33 do. `TokenDecryptionError` must
+    never revoke a connection. Throne's own ciphertext (rule 28) is encrypted a second time.
+    Its `decrypt_token` in `services/providers/throne/api_key.py` is not the function of the
+    same name in `token_encryption.py`.
 47. **Rollup retries (FRO-10920).** Keep failed rollup days held for a later run in
     `backend/app/integrations/rollup_queue.py` (`HELD_DAYS_KEY`, `FAILED_ATTEMPTS_KEY`,
     `RETRY_WAITS_SECONDS`, `hold_failed_days`, `queue_due_days` and the held-day handling in
