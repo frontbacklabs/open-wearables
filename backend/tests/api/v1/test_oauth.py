@@ -542,13 +542,13 @@ class TestOAuthCallbackHistoricalSync:
         )
         return response.status_code
 
-    def _strategy(self, user_id: UUID) -> MagicMock:
+    def _strategy(self, user_id: str) -> MagicMock:
         strategy = MagicMock()
         strategy.oauth.handle_callback.return_value = MagicMock(user_id=user_id, redirect_uri=None)
         return strategy
 
     def test_first_connect_dispatches_full_window(self, client: TestClient, mocker: MockerFixture, db: Session) -> None:
-        user_id = uuid4()
+        user_id = fake_firebase_uid()
         strategy = self._strategy(user_id)
 
         assert self._callback(client, mocker, strategy) == 303
@@ -569,14 +569,14 @@ class TestOAuthCallbackHistoricalSync:
         strategy.start_historical_sync.assert_called_once_with(connection.user_id, 90, since=last)
 
     def test_flag_off_skips_backfill(self, client: TestClient, mocker: MockerFixture, db: Session) -> None:
-        strategy = self._strategy(uuid4())
+        strategy = self._strategy(fake_firebase_uid())
 
         assert self._callback(client, mocker, strategy, flag=False) == 303
 
         strategy.start_historical_sync.assert_not_called()
 
     def test_unsupported_provider_still_connects(self, client: TestClient, mocker: MockerFixture, db: Session) -> None:
-        strategy = self._strategy(uuid4())
+        strategy = self._strategy(fake_firebase_uid())
         strategy.start_historical_sync.side_effect = UnsupportedProviderError("oura", "historical sync")
 
         assert self._callback(client, mocker, strategy) == 303

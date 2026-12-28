@@ -125,7 +125,7 @@ class TestPullBasedHistoricalSync:
         mocker.patch.object(settings, "pull_sync_lookback", timedelta(days=1))
         since = datetime.now(timezone.utc) - timedelta(days=5)
 
-        result = OuraStrategy().start_historical_sync(uuid4(), days=90, since=since)
+        result = OuraStrategy().start_historical_sync(str(uuid4()), days=90, since=since)
 
         assert datetime.fromisoformat(result.start_date) == since - timedelta(days=1)
         call_kwargs = mock_celery.send_task.call_args[1]["kwargs"]
@@ -136,7 +136,7 @@ class TestPullBasedHistoricalSync:
         mock_celery.send_task.return_value = create_autospec(AsyncResult, instance=True, id="task-123")
         since = datetime.now(timezone.utc) - timedelta(days=200)
 
-        result = OuraStrategy().start_historical_sync(uuid4(), days=90, since=since)
+        result = OuraStrategy().start_historical_sync(str(uuid4()), days=90, since=since)
 
         start = datetime.fromisoformat(result.start_date)
         end = datetime.fromisoformat(result.end_date)
@@ -178,7 +178,7 @@ class TestGarminHistoricalSync:
         """On a reconnect the backfill only covers the gap since the last sync."""
         mock_backfill = mocker.patch("app.services.providers.garmin.strategy.start_garmin_full_backfill", autospec=True)
         mock_backfill.delay.return_value = create_autospec(AsyncResult, instance=True, id="task-123")
-        user_id = uuid4()
+        user_id = str(uuid4())
         since = datetime.now(timezone.utc) - timedelta(days=5)
 
         result = GarminStrategy().start_historical_sync(user_id, days=90, since=since)
