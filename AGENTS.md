@@ -685,7 +685,10 @@ fork divergence.
     log, and never drop it from `_CHILD_TABLES`, or a deleted person's values stay. Keep
     `recalculate_days` apart from `roll_up`, which also rewrites sleep and workout rows the repair keeps no
     copy of. Keep the second find under the locks and the check for moved samples: without them the repair
-    deletes rows nothing can replace. Remove the task, script, beat entry and startup step after about
+    deletes rows nothing can replace. Keep `_keeps_other_days`: neighbouring days whose offsets are 24 hours
+    apart share a key, so correcting one could replace the other's row for good; such a day stays as it is
+    ("blocked"). Keep ranges short and the retry a day at a time after a statement timeout, or busy sources
+    fail and the pass repeats forever. Remove the task, script, beat entry and startup step after about
     2027-05-01, once the marker is set and the copies are past their 30 days; the table then goes with a new
     migration.
 48. **Sleep minute rounding (FRO-11760).** Convert sleep durations from seconds with
