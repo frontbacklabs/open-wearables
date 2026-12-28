@@ -163,6 +163,21 @@ def test_eligible_devices_still_fill_all_three_summaries(
     assert (sleep.avg_heart_rate_bpm, sleep.avg_hrv_rmssd_ms) == (151, 47)
 
 
+def test_a_night_recorded_by_two_coros_watches_counts_once(db: Session) -> None:
+    """COROS nights are added up across watches, so copies on two of them overlap within one group."""
+    user = UserFactory()
+    _night(_device(user, COROS, "a"))
+    _night(_device(user, COROS, "b"))
+
+    (sleep,) = SummariesService().get_sleep_summaries(db, user.id, START, END, None, 10).data
+
+    assert sleep.duration_minutes == 480
+    assert sleep.stages is not None
+    assert sleep.stages.deep_minutes == 120
+    assert sleep.sessions is not None
+    assert len(sleep.sessions) == 1
+
+
 def _summaries(db: Session, user: User) -> dict[str, list[dict]]:
     service = SummariesService()
     return {

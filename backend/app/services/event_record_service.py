@@ -102,6 +102,13 @@ from app.utils.conversion import (
 )
 from app.utils.dates import local_date
 from app.utils.pagination import encode_cursor
+from app.utils.sleep_overlap import (
+    SleepDelivery,
+    SleepReplacement,
+    SleepSpan,
+    counted_shares,
+    weighted_total,
+)
 from app.utils.sleep_stages import measured_stages
 from app.utils.structured_logging import get_logger
 
@@ -301,6 +308,17 @@ class EventRecordService(
     def claim_sleep_stored_without_id(self, db_session: DbSession, user_id: str, record: EventRecordCreate) -> None:
         """Give the record's external_id to the overlapping night of its provider stored without one."""
         self.crud.claim_sleep_stored_without_id(db_session, user_id, record)
+
+    def replace_overlapping_sleep(
+        self, db_session: DbSession, sleeps: list[tuple[EventRecordCreate, EventRecordDetailCreate]]
+    ) -> SleepReplacement:
+        """Resolve deliveries of a night already sent under another id; see the repository method for the rules.
+
+        The caller stores the new records and the details of all it did not leave out, and commits. Only for a
+        provider whose overlapping sleeps are one sleep.
+        """
+        deliveries = [SleepDelivery(record, bool(detail.is_nap), detail.provider_state) for record, detail in sleeps]
+        return self.crud.replace_overlapping_sleep(db_session, deliveries)
 
     def find_adjacent_sleep_record(
         self,
@@ -628,6 +646,41 @@ class EventRecordService(
                     _adj_opt_int("sleep_total_duration_minutes"), detail.sleep_total_duration_minutes
                 )
 
+            if overlap_seconds > 0 and not merged_stages:
+                # Without intervals to clip, each side counts for the part of its window the other does not cover
+                def _asleep_seconds(total_minutes: int | None, session: EventRecord | EventRecordCreate) -> int:
+                    return total_minutes * 60 if total_minutes is not None else session.duration_seconds or 0
+
+                adj_total, new_total = _adj_opt_int("sleep_total_duration_minutes"), detail.sleep_total_duration_minutes
+                shares = counted_shares(
+                    [
+                        SleepSpan(
+                            adjacent.id,
+                            adjacent.start_datetime,
+                            adjacent.end_datetime,
+                            _asleep_seconds(adj_total, adjacent),
+                            adjacent.created_at,
+                        ),
+                        SleepSpan(
+                            record.id,
+                            record.start_datetime,
+                            record.end_datetime,
+                            _asleep_seconds(new_total, record),
+                            datetime.now(timezone.utc),
+                        ),
+                    ]
+                )
+                adj_share, new_share = shares[adjacent.id], shares[record.id]
+
+                def _counted(attr: str) -> int | None:
+                    return weighted_total([(_adj_opt_int(attr), adj_share), (getattr(detail, attr), new_share)])
+
+                merged_deep = _counted("sleep_deep_minutes")
+                merged_light = _counted("sleep_light_minutes")
+                merged_rem = _counted("sleep_rem_minutes")
+                merged_awake = _counted("sleep_awake_minutes")
+                merged_total = _counted("sleep_total_duration_minutes")
+
             logger.info(
                 "Merging adjacent sleep records",
                 provider=record.provider,
@@ -896,14 +949,20 @@ class EventRecordService(
         details: list[EventRecordDetailCreate],
         detail_type: DetailType = EventCategory.WORKOUT,
         created: set[UUID] | None = None,
+        replaced: set[UUID] | None = None,
     ) -> None:
         """Bulk create event record details and fire one webhook per detail on commit.
 
-        With created given, only those records fire it; the rest are refreshes of stored records.
+        With created given, only those records fire it; the rest are refreshes of stored records. A record in
+        replaced loses the stored values its new detail does not carry, instead of keeping them.
         """
         # Several deliveries of one workout in a batch resolve to one record; the last one's detail stands
         details = list({d.record_id: d for d in details}.values())
-        self.event_record_detail_repo.bulk_create(db_session, details, detail_type=detail_type)
+        if replaced:
+            whole = [d for d in details if d.record_id in replaced]
+            self.event_record_detail_repo.bulk_create(db_session, whole, detail_type=detail_type, replace=True)
+        kept = [d for d in details if not replaced or d.record_id not in replaced]
+        self.event_record_detail_repo.bulk_create(db_session, kept, detail_type=detail_type)
 
         if created is not None:
             details = [d for d in details if d.record_id in created]

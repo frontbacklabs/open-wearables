@@ -325,8 +325,9 @@ class Garmin247Data(Base247DataTemplate):
             "id": uuid4(),
             "user_id": user_id,
             "provider": self.provider_name,
-            "start_time": start_dt.isoformat(),
-            "end_time": end_dt.isoformat(),
+            # Without a start there is no window: read as 1970, it would match and move other sleeps
+            "start_time": start_dt.isoformat() if start_ts else None,
+            "end_time": end_dt.isoformat() if start_ts else None,
             "zone_offset": zone_offset,
             "duration_seconds": duration,
             "stages": {
@@ -466,6 +467,16 @@ class Garmin247Data(Base247DataTemplate):
 
         record, detail = result
         try:
+            overlaps = event_record_service.replace_overlapping_sleep(db, [(record, detail)])
+            if not overlaps.records:
+                # Left out, or a stored night has its id and window by now: this path replaces its details whole
+                if stored_id := overlaps.placed.get(record.id):
+                    placed = detail.model_copy(update={"record_id": stored_id})
+                    event_record_service.bulk_create_details(
+                        db, [placed], detail_type=EventCategory.SLEEP, created=set(), replaced={stored_id}
+                    )
+                db.commit()
+                return
             event_record_service.create_or_merge_sleep(db, user_id, record, detail, settings.sleep_end_gap_minutes)
         except Exception as e:
             logger.error(
@@ -1753,8 +1764,9 @@ class Garmin247Data(Base247DataTemplate):
         all_sleep_details: list[EventRecordDetailCreate] = []
         all_mct_details: list[MenstrualCycleDetailCreate] = []
         all_health_scores: list[HealthScoreCreate] = []
-        sleep_scores: dict[str | UUID, tuple[UUID | None, HealthScoreCreate | None]] = {}
+        sleep_scores: list[tuple[UUID, HealthScoreCreate]] = []
         stored: dict[UUID, UUID] = {}
+        replaced: set[UUID] = set()
         body_battery_peaks: list[HealthScoreCreate] = []
         epoch_items: list[dict[str, Any]] = []
 
@@ -1794,14 +1806,12 @@ class Garmin247Data(Base247DataTemplate):
                     case "sleeps":
                         normalized, health_score = self.normalize_sleep(item, user_id)
                         result = self._build_sleep_record(user_id, normalized)
-                        record_id = None
                         if result:
                             record, detail = result
-                            record_id = record.id
                             all_records.append(record)
                             all_sleep_details.append(detail)
-                        # Several deliveries of one night in a batch: the last one stands, with its score or without
-                        sleep_scores[normalized.get("garmin_summary_id") or uuid4()] = (record_id, health_score)
+                            if health_score:
+                                sleep_scores.append((record.id, health_score))
                         for raw_nap in normalized.get("naps", []):
                             nap_result = self._build_nap_record(
                                 raw_nap, user_id, normalized.get("garmin_summary_id"), normalized.get("validation")
@@ -1960,7 +1970,14 @@ class Garmin247Data(Base247DataTemplate):
 
         # Single bulk insert for EventRecords
         if all_records:
-            stored = event_record_service.bulk_create(db, all_records)
+            placed: dict[UUID, UUID] = {}
+            if all_sleep_details:
+                # A night re-sent under a new id takes the place of its stored copy; one delivery per night is left
+                overlaps = event_record_service.replace_overlapping_sleep(
+                    db, list(zip(all_records, all_sleep_details, strict=True))
+                )
+                all_records, placed, replaced = overlaps.records, overlaps.placed, overlaps.replaced
+            stored = event_record_service.bulk_create(db, all_records) | placed
             db.flush()
 
             inserted_set = {record_id for record_id, stored_id in stored.items() if record_id == stored_id}
@@ -1973,7 +1990,7 @@ class Garmin247Data(Base247DataTemplate):
             ]
             if sleep_details:
                 event_record_service.bulk_create_details(
-                    db, sleep_details, detail_type=EventCategory.SLEEP, created=inserted_set
+                    db, sleep_details, detail_type=EventCategory.SLEEP, created=inserted_set, replaced=replaced
                 )
 
             # Workout details also refresh the stored workouts matched on external_id
@@ -1995,11 +2012,7 @@ class Garmin247Data(Base247DataTemplate):
             count += WriteCounts(len(inserted_set), 0)
 
         # A night's score is not written for a delivery that was not stored
-        all_health_scores.extend(
-            score
-            for record_id, score in sleep_scores.values()
-            if score is not None and (record_id is None or record_id in stored)
-        )
+        all_health_scores.extend(score for record_id, score in sleep_scores if record_id in stored)
         if all_health_scores:
             count += health_score_service.bulk_create(db, all_health_scores)
             db.commit()

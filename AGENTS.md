@@ -597,6 +597,28 @@ fork divergence.
     Keep `_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS` in `backend/app/services/user_service.py`
     longer than the retry window so late deliveries cannot repopulate purged health
     data during normal retries. Candidate for upstreaming.
+50. **Overlapping sleep counts once (FRO-11978).** On upstream sync, keep both halves:
+    - Writes: `EventRecordRepository.replace_overlapping_sleep`, called through
+      `event_record_service` by Garmin's `process_items_batch` and `save_sleep_data` before
+      they store, with `backend/app/utils/sleep_overlap.py`. Garmin's sleep `summaryId` holds
+      the start time and the seconds asleep, so every revision of a night arrives under a new
+      id and cannot be recognised by it. Without this each revision becomes another row.
+      Sleeps of one user and provider overlapping by any amount are one sleep; touching ends
+      are not an overlap, and naps are only compared with naps. `AUTO_TENTATIVE` ranks below
+      any other `*_TENTATIVE`, which ranks below everything else, no state included. Keep the
+      order: per-user advisory lock, read the stored copies of every delivery, drop the
+      deliveries a stored sleep of higher rank blocks, and only then choose one winner per
+      sleep. A winner replaces its copies even when shorter, in `_take_place`: id, window,
+      state, extra copies and old scores change in one savepoint or not at all. A nap never
+      removes a score. The delivery's own state is always stored, null included. Do not use
+      this for other providers: several writers can share their source, so it could delete
+      real data.
+    - Reads: `_overlapping_sleep` and its callers `get_sleep_summaries` and
+      `daily_sleep_totals`, and the overlap block in `_create_or_merge_sleep_inner`. Longest
+      asleep first, each session counts for the part of its window not yet covered. This also
+      reads duplicates stored earlier correctly. Groups without overlap keep the SQL sums.
+      `_summary_group` keeps the COROS grouping out of the helper.
+    Candidate for upstreaming, apart from the COROS lines.
 43. **Intensity-minute reads (Backend Engineer, FRO-9520).** Keep `get_daily_intensity_minutes` in `backend/app/repositories/data_point_series_repository.py` running one statement per bounded slice of local days. One statement over a whole page of raw heart rate can exceed the 15 s statement timeout. Keep the partial covering index `ix_series_sample_heart_rate_covering` for index-only scans and the literal heart-rate type in `_intensity_minutes_slice` so generic plans can prove the index predicate. Candidate for upstreaming.
 44. **COROS summary isolation (Backend Engineer, FRO-9708).**
     <!-- fork-provider: coros -->

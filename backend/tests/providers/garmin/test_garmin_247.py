@@ -782,17 +782,20 @@ class TestGarmin247Data:
     def test_process_items_batch_skips_the_score_of_a_night_not_stored(
         self, garmin_247: Garmin247Data, db: Session, sample_sleep: dict[str, Any]
     ) -> None:
-        """A night moved onto another night's window is not stored, so its score must not replace that night's."""
+        """A tentative copy of a night already final is not stored, so its score must not replace that night's."""
         user = UserFactory()
         UserConnectionFactory(user=user, provider="garmin")
-        later_start = sample_sleep["startTimeInSeconds"] + 3600
-        other = {**sample_sleep, "summaryId": "sleep_456", "startTimeInSeconds": later_start}
-        garmin_247.process_items_batch(
-            db, user.id, "sleeps", [sample_sleep, {**other, "overallSleepScore": {"value": 70}}]
-        )
-        moved = {**sample_sleep, "startTimeInSeconds": later_start, "overallSleepScore": {"value": 90}}
+        final = {**sample_sleep, "validation": "ENHANCED_FINAL", "overallSleepScore": {"value": 70}}
+        garmin_247.process_items_batch(db, user.id, "sleeps", [final])
+        tentative = {
+            **sample_sleep,
+            "summaryId": "sleep_456",
+            "startTimeInSeconds": sample_sleep["startTimeInSeconds"] + 3600,
+            "validation": "AUTO_TENTATIVE",
+            "overallSleepScore": {"value": 90},
+        }
 
-        garmin_247.process_items_batch(db, user.id, "sleeps", [moved])
+        garmin_247.process_items_batch(db, user.id, "sleeps", [tentative])
 
         assert [score.value for score in db.query(HealthScore).filter(HealthScore.user_id == user.id)] == [70]
 
@@ -1203,7 +1206,8 @@ class TestGarmin247Data:
             "app.services.event_record_service.event_record_service.bulk_create", autospec=True
         )
         user = UserFactory()
-        sleep2 = {**sample_sleep, "summaryId": "sleep_456"}
+        next_night = sample_sleep["startTimeInSeconds"] + 86400
+        sleep2 = {**sample_sleep, "summaryId": "sleep_456", "startTimeInSeconds": next_night}
 
         # Make bulk_create return the actual record IDs that were passed in
         mock_bulk_create.side_effect = lambda db_session, records: {r.id: r.id for r in records}
