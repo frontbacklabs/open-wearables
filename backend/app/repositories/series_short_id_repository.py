@@ -27,11 +27,14 @@ _BATCH_END = text(f"""
 """)
 
 # Locks the batch in key order, as the series merge does, so a sync of the same source can't deadlock with it.
+# Fork (AGENTS.md rule 53): NOWAIT, because a sync may lock its samples in several rounds, a later one with earlier
+# keys. The rewrite never waits for a sample, so it can't deadlock with that sync and cost it its samples. A busy
+# batch fails and the task tries it again.
 # A rewritten row no longer carries the bytes of the columns dropped before; a filled one is left alone.
 _FILL = """
     WITH batch AS (
         SELECT ctid FROM series_sample WHERE {where} AND user_short_id IS NULL
-        ORDER BY series_type_definition_id, recorded_at FOR UPDATE
+        ORDER BY series_type_definition_id, recorded_at FOR UPDATE NOWAIT
     )
     UPDATE series_sample
     SET user_short_id = owner.short_id, source_short_id = source.short_id, type_short_id = series_type_definition_id

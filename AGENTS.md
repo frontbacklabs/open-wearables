@@ -653,6 +653,16 @@ fork divergence.
     never revoke a connection. Throne's own ciphertext (rule 28) is encrypted a second time.
     Its `decrypt_token` in `services/providers/throne/api_key.py` is not the function of the
     same name in `token_encryption.py`.
+53. **Short id rewrite never waits for a sample (FRO-11911).** On every sync, keep
+    `FOR UPDATE NOWAIT` in `_FILL` (`backend/app/repositories/series_short_id_repository.py`);
+    upstream has `FOR UPDATE`. A sync can lock stored samples in several rounds before it
+    commits, a later round with earlier keys: a Garmin push with several sample types, or an
+    SDK batch with `replaceRanges`. A rewrite waiting for those samples deadlocks with it.
+    PostgreSQL may then cancel the sync, whose samples are lost because neither is retried.
+    With `NOWAIT` a busy batch fails at once and `rewrite_series_short_ids` tries it again,
+    then parks the source and finishes it later. Upstream #2254, not merged yet, adds a
+    statement of the same shape (`_FILL_EMPTY` in `series_short_key_repository.py`): give it
+    `NOWAIT` too when taking it. `tests/tasks/test_rewrite_short_ids_locks.py` covers this.
 47. **Rollup retries (FRO-10920).** Keep failed rollup days held for a later run in
     `backend/app/integrations/rollup_queue.py` (`HELD_DAYS_KEY`, `FAILED_ATTEMPTS_KEY`,
     `RETRY_WAITS_SECONDS`, `hold_failed_days`, `queue_due_days` and the held-day handling in
