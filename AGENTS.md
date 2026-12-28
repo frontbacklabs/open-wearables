@@ -603,10 +603,13 @@ fork divergence.
       id and cannot be recognised by it. Without this each revision becomes another row.
       Sleeps of one user and provider overlapping by any amount are one sleep; touching ends
       are not an overlap, and naps are only compared with naps. `AUTO_TENTATIVE` ranks below
-      any other `*_TENTATIVE`, which ranks below everything else, no state included. A
-      delivery replaces a stored sleep of equal or lower rank, even when shorter, and is left
-      out when a higher one is stored. Keep the per-user advisory lock before the read. Do not
-      use it for other providers: several writers can share their source, so it could delete
+      any other `*_TENTATIVE`, which ranks below everything else, no state included. Keep the
+      order: per-user advisory lock, read the stored copies of every delivery, drop the
+      deliveries a stored sleep of higher rank blocks, and only then choose one winner per
+      sleep. A winner replaces its copies even when shorter, in `_take_place`: id, window,
+      state, extra copies and old scores change in one savepoint or not at all. A nap never
+      removes a score. The delivery's own state is always stored, null included. Do not use
+      this for other providers: several writers can share their source, so it could delete
       real data.
     - Reads: `_overlapping_sleep` and its callers `get_sleep_summaries` and
       `daily_sleep_totals`, and the overlap block in `_create_or_merge_sleep_inner`. Longest
