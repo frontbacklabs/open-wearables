@@ -583,10 +583,12 @@ fork divergence.
     Lock sample and link in sample key order to recheck reassignment after
     a wait. Runtime code no longer reads or writes `series_sample.external_id`.
     Keep the frozen helper for fresh installs through `f09153aa1201`. Never
-    rerun `copy_legacy_owners`. Roll back only as far as #92 (`969803c7`).
-    #90 and earlier trust stale IDs and can remove good links. The later
-    upstream sync drops the column. Remove runtime links only when all four
-    providers have equivalent upstream attribution or no longer need it.
+    rerun `copy_legacy_owners`. The upstream sync of #2190 (FRO-11911) drops
+    the column (`67de921ac7cd`, merged by `f11911aa1228`), so the oldest
+    version we can roll back to is #93 (`84dbe39`): older code still reads or
+    writes `external_id` and fails without the column. Remove runtime links
+    only when all four providers have equivalent upstream attribution or no
+    longer need it.
 42. **Svix outage retries (Backend Engineer, FRO-9161).** Keep `send` in
     `backend/app/services/outgoing_webhooks/svix.py` propagating transport failures.
     Upstream drops events during Svix restarts. Preserve `emit_webhook_event` and
