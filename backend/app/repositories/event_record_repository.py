@@ -27,6 +27,7 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
+    update,
 )
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
@@ -72,8 +73,8 @@ from app.utils.sleep_overlap import (
     SleepDelivery,
     SleepReplacement,
     SleepSpan,
+    StoredSleep,
     counted_shares,
-    sleep_state_rank,
     standing_deliveries,
     weighted_total,
 )
@@ -2167,22 +2168,25 @@ class EventRecordRepository(
         )
 
     def replace_overlapping_sleep(self, db_session: DbSession, deliveries: list[SleepDelivery]) -> SleepReplacement:
-        """Let each delivery take the place of the stored copies of its sleep, before it is stored as usual.
+        """Let each delivery take the place of the stored copies of its sleep; the caller stores what is new.
 
         Only for a provider whose ids change with every revision of a night (Garmin's hold its start and time
         asleep) and that is the one writer of its sleep: elsewhere the overlapping rows can be another app's.
         Sleeps of one user and provider whose windows overlap by any amount are the same one, whatever their data
         source. Naps are only compared with naps.
 
-        - The higher ``SleepDelivery.rank`` stands. A delivery overlapping a stored sleep of higher rank is left
-          out; one of equal or higher rank replaces it, even when shorter.
-        - One stored copy is kept and given the delivery's external_id, flushed, so the external_id lookup of the
-          save that follows refreshes it in place. The others are deleted with their provider scores.
-        - A delivery without an external_id takes over the stored one.
+        In this order, with each user's sleep from the provider locked until commit, so revisions handled by two
+        workers at once cannot both be inserted:
 
-        Accepted limit: of two tentative deliveries of equal rank, the one processed last stands, though nothing
-        tells which of them is the newer. Locks each user's sleep from the provider until commit, so revisions
-        handled by two workers at once cannot both be inserted. The caller commits.
+        1. A delivery overlapping a stored sleep of higher ``SleepDelivery.rank`` drops out.
+        2. Of the deliveries left, one per sleep wins: the highest rank, then the last sent.
+        3. A winner with stored copies takes the place of one, even when shorter, and the others are deleted. Id,
+           window, state, copies and old scores change together or, when another sleep holds the window, not at
+           all: then the copies stay as they were and the delivery is left out.
+
+        A delivery without an external_id takes over the stored one. Accepted limit: of two tentative deliveries
+        of equal rank, the one processed last stands, though nothing tells which of them is the newer. The caller
+        commits.
         """
         by_owner: dict[tuple[str, str], list[SleepDelivery]] = defaultdict(list)
         for delivery in deliveries:
@@ -2196,13 +2200,12 @@ class EventRecordRepository(
             )
         result = SleepReplacement()
         for user_id, provider in owners:
-            standing = standing_deliveries(by_owner[(user_id, provider)])
-            self._replace_stored_sleep(db_session, user_id, provider, standing, result)
+            self._replace_stored_sleep(db_session, user_id, provider, by_owner[(user_id, provider)], result)
         return result
 
     def _stored_copies(
         self, db_session: DbSession, user_id: str, provider: str, deliveries: list[SleepDelivery]
-    ) -> list[SimpleNamespace]:
+    ) -> list[StoredSleep]:
         """The user's sleeps from this provider in a delivery's window or under its external_id, newest first."""
         rows = (
             db_session.query(self.model, func.coalesce(SleepDetails.is_nap, False), SleepDetails.provider_state)
@@ -2228,10 +2231,7 @@ class EventRecordRepository(
             .populate_existing()
             .with_for_update(of=self.model)
         )
-        return [
-            SimpleNamespace(record=record, is_nap=is_nap, rank=sleep_state_rank(state))
-            for record, is_nap, state in rows
-        ]
+        return [StoredSleep(record, is_nap, state) for record, is_nap, state in rows]
 
     def _replace_stored_sleep(
         self,
@@ -2243,66 +2243,113 @@ class EventRecordRepository(
     ) -> None:
         stored = self._stored_copies(db_session, user_id, provider, deliveries)
 
-        def shared(delivery: SleepDelivery, copy: SimpleNamespace) -> timedelta:
+        def shared(delivery: SleepDelivery, copy: StoredSleep) -> timedelta:
             if delivery.is_nap != copy.is_nap:
                 return timedelta(0)
             return delivery.overlap_with(copy.record.start_datetime, copy.record.end_datetime)
 
-        def has_its_id(delivery: SleepDelivery, copy: SimpleNamespace) -> bool:
+        def has_its_id(delivery: SleepDelivery, copy: StoredSleep) -> bool:
             external_id = delivery.record.external_id
             return bool(external_id) and delivery.is_nap == copy.is_nap and copy.record.external_id == external_id
 
-        accepted = [d for d in deliveries if not any(copy.rank > d.rank and shared(d, copy) for copy in stored)]
+        # Before a winner is chosen: one that is left out anyway must not take another delivery with it
+        allowed = [d for d in deliveries if not any(copy.rank > d.rank and shared(d, copy) for copy in stored)]
+        winners = standing_deliveries(allowed)
         # A delivery whose id is stored goes first, so another one overlapping that row does not take it
-        accepted.sort(key=lambda d: not any(has_its_id(d, copy) for copy in stored))
+        winners.sort(key=lambda d: not any(has_its_id(d, copy) for copy in stored))
 
-        extra: list[SimpleNamespace] = []
-        without_id: list[tuple[EventRecordCreate, EventRecord]] = []
-        for delivery in accepted:
-            record = delivery.record
+        for delivery in winners:
             copies = [copy for copy in stored if has_its_id(delivery, copy) or shared(delivery, copy)]
             if not copies:
-                result.records.append(record)
+                result.records.append(delivery.record)
                 continue
             kept = max(copies, key=lambda copy: (has_its_id(delivery, copy), shared(delivery, copy)))
-            stored = [copy for copy in stored if copy not in copies]
-            extra += [copy for copy in copies if copy is not kept]
-            if record.external_id is None or kept.record.external_id != record.external_id:
-                result.replaced.add(kept.record.id)
-            if record.external_id:
-                kept.record.external_id = record.external_id
-            elif kept.record.external_id:
-                record = record.model_copy(update={"external_id": kept.record.external_id})
-            else:
-                without_id.append((record, kept.record))
+            extra = [copy for copy in copies if copy is not kept]
+            # Without an id to go by, the same window is the same delivery sent again
+            is_resent = has_its_id(delivery, kept) or (
+                delivery.record.external_id is None
+                and delivery.record.start_datetime == kept.record.start_datetime
+                and delivery.record.end_datetime == kept.record.end_datetime
+            )
+            if not self._take_place(db_session, delivery, kept, extra, is_resent):
                 continue
-            result.records.append(record)
+            stored = [copy for copy in stored if copy not in copies]
+            result.placed[delivery.record.id] = kept.record.id
+            if not is_resent:
+                result.replaced.add(kept.record.id)
 
-        self._delete_sleep_copies(db_session, user_id, provider, extra)
-        db_session.flush()
-        for record, kept_record in without_id:
-            # No id for the save that follows to find it by
-            if self._refresh_from(db_session, kept_record, record) is kept_record:
-                result.moved[record.id] = kept_record.id
+    def _take_place(
+        self,
+        db_session: DbSession,
+        delivery: SleepDelivery,
+        kept: StoredSleep,
+        extra: list[StoredSleep],
+        is_resent: bool,
+    ) -> bool:
+        """Turn the kept row into the delivery and delete the extra copies, in one savepoint; the details follow.
 
-    def _delete_sleep_copies(
-        self, db_session: DbSession, user_id: str, provider: str, copies: list[SimpleNamespace]
-    ) -> None:
-        """Delete further copies of a sleep that is kept, with what was stored for them. The caller commits."""
-        if not copies:
-            return
-        days: list[tuple[UUID, date]] = []
-        for copy in copies:
-            row = copy.record
-            days += local_days(row.data_source_id, row.start_datetime, row.end_datetime, row.zone_offset)
-            if not copy.is_nap:  # A nap has no score of its own; one at its end is a night's
-                HealthScoreRepository(HealthScore).drop_provider_sleep_score(
-                    db_session, row.data_source_id, row.end_datetime
-                )
-            db_session.delete(row)
-        db_session.flush()
-        data_type_coverage_repository.refresh_events(db_session, [(user_id, provider, EventCategory.SLEEP.value)])
-        mark_dirty_days(db_session, days)
+        False, with nothing changed, when another record of the kept row's source holds the delivery's window.
+        """
+        record, row = delivery.record, kept.record
+        fields = (
+            "external_id",
+            "type",
+            "source_name",
+            "duration_seconds",
+            "start_datetime",
+            "end_datetime",
+            "zone_offset",
+        )
+        changes = {
+            field: value
+            for field in fields
+            if (value := getattr(record, field)) is not None and getattr(row, field) != value
+        }
+        same_state = kept.provider_state == delivery.provider_state
+        if not changes and not extra and same_state:
+            return True
+
+        old = [
+            (r.data_source_id, r.start_datetime, r.end_datetime, r.zone_offset)
+            for r in (row, *(copy.record for copy in extra))
+        ]
+        # The provider's scores sit at the old ends. A re-sent night keeps the one at an end it still has. A nap
+        # has none of its own: the one at its end is a night's.
+        ends = {(source_id, end) for source_id, _, end, _ in old} if not delivery.is_nap else set()
+        if is_resent and row.end_datetime == record.end_datetime:
+            ends = {(source_id, end) for source_id, end in ends if end != record.end_datetime}
+        narrowed = any(start < record.start_datetime or end > record.end_datetime for _, start, end, _ in old)
+        provider = self.data_source_repo.provider_of(record)
+        try:
+            with db_session.begin_nested():
+                # First, as one of them may hold the window the kept row moves to
+                for copy in extra:
+                    db_session.delete(copy.record)
+                db_session.flush()
+                for field, value in changes.items():
+                    setattr(row, field, value)
+                db_session.flush()
+                if not same_state:
+                    # Here and not with the details: those keep a stored value the delivery leaves out
+                    db_session.execute(
+                        update(SleepDetails)
+                        .where(SleepDetails.record_id == row.id)
+                        .values(provider_state=delivery.provider_state)
+                    )
+                for source_id, end in ends:
+                    HealthScoreRepository(HealthScore).drop_provider_sleep_score(db_session, source_id, end)
+                if narrowed:
+                    # Only then: the recount takes a lock every user shares
+                    data_type_coverage_repository.refresh_events(
+                        db_session, [(record.user_id, provider.value, EventCategory.SLEEP.value)]
+                    )
+                self._record_coverage(db_session, [(record, provider, row.data_source_id)])
+        except IntegrityError:
+            return False
+        if changes or extra:
+            new = (row.data_source_id, row.start_datetime, row.end_datetime, row.zone_offset)
+            mark_dirty_days(db_session, [day for window in (*old, new) for day in local_days(*window)])
+        return True
 
     def get_source_sleep_records(
         self,

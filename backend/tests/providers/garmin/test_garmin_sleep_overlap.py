@@ -392,27 +392,194 @@ class TestSeparateSleep:
         assert scores(db, user.id) == [(80, at(8))]
 
 
+def add_score(db: Session, user: User, value: int, end: float) -> None:
+    db.add(
+        HealthScore(id=uuid4(), user_id=user.id, provider="garmin", category="sleep", value=value, recorded_at=at(end))
+    )
+
+
+def store(db: Session, garmin: Garmin247Data, user: User, path: str, item: dict[str, Any]) -> None:
+    """Hand one item to the webhook batch or to the save of a single sleep."""
+    if path == "batch":
+        garmin.process_items_batch(db, user.id, "sleeps", [item])
+    else:
+        garmin.save_sleep_data(db, user.id, garmin.normalize_sleep(item, user.id)[0])
+
+
+def snapshot(db: Session, user_id: str) -> list[tuple[Any, ...]]:
+    """Everything stored of the user's sleeps and their scores, to tell whether anything changed."""
+    sleeps = [
+        tuple(getattr(row, column.key) for row in pair for column in type(row).__table__.columns)
+        for pair in rows(db, user_id)
+    ]
+    return [*sleeps, *scores(db, user_id)]
+
+
+class TestOneStep:
+    """Blocked deliveries drop out first; then each winner takes its place completely or not at all."""
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_a_delivery_blocked_by_a_stored_night_does_not_win_the_batch(
+        self, db: Session, garmin: Garmin247Data, user: User, reverse: bool
+    ) -> None:
+        garmin.process_items_batch(db, user.id, "sleeps", [night("a", hours=8)])
+        batch = [night("b", 7, 3, validation=ENHANCED), night("c", 8.5, 1.5, validation=TENTATIVE)]
+
+        garmin.process_items_batch(db, user.id, "sleeps", batch[::-1] if reverse else batch)
+
+        assert windows(db, user.id) == [("a", at(0), at(8)), ("c", at(8.5), at(10))]
+
+    @pytest.mark.parametrize("resent_with", ["same night", "another night"])
+    @pytest.mark.parametrize("extra_copy", [False, True])
+    def test_a_nap_never_removes_the_score_of_a_night(
+        self, db: Session, garmin: Garmin247Data, user: User, resent_with: str, extra_copy: bool
+    ) -> None:
+        garmin.process_items_batch(db, user.id, "sleeps", [night("a", hours=8, score=80, naps=[(7, 1)])])
+        if extra_copy:
+            source = db.query(DataSource).filter(DataSource.user_id == user.id).one()
+            stored_garmin_night(user, "older-nap", 7.25, 8, source=source, is_nap=True)
+            db.commit()
+        naps = [(7.0, 0.8)]
+        item = night("a", hours=8, naps=naps) if resent_with == "same night" else night("b", 30, 8, naps=naps)
+
+        garmin.process_items_batch(db, user.id, "sleeps", [item])
+
+        stored_naps = [record.end_datetime for record, details in rows(db, user.id) if details.is_nap]
+        assert stored_naps == [at(7.8)]
+        assert scores(db, user.id) == [(80, at(8))]
+
+    @pytest.mark.parametrize("path", ["batch", "single"])
+    @pytest.mark.parametrize("summary_id", ["c", None])
+    def test_a_night_that_cannot_move_changes_nothing(
+        self, db: Session, garmin: Garmin247Data, user: User, path: str, summary_id: str | None
+    ) -> None:
+        """A nap of the same source holds exactly the window the stored nights would move to."""
+        first = stored_garmin_night(user, "a", 0, 7)
+        source = db.get(DataSource, first.data_source_id)
+        stored_garmin_night(user, "b", 0, 7.5, source=source, sleep_deep_minutes=33)
+        stored_garmin_night(user, "nap", 1, 8, source=source, is_nap=True)
+        add_score(db, user, 70, 7)
+        add_score(db, user, 75, 7.5)
+        db.commit()
+        before = snapshot(db, user.id)
+
+        store(db, garmin, user, path, night(summary_id, 1, 7, score=90))
+
+        assert snapshot(db, user.id) == before
+
+    @pytest.mark.parametrize("path", ["batch", "single"])
+    def test_an_accepted_sleep_stores_its_own_state(
+        self, db: Session, garmin: Garmin247Data, user: User, path: str
+    ) -> None:
+        """Without a validation it is settled, so the tentative delivery after it is left out."""
+        store(db, garmin, user, path, night("a", hours=8, validation=TENTATIVE, naps=[(16, 1)]))
+        store(db, garmin, user, path, night("a", hours=8, validation=None, naps=[(16, 1)]))
+        assert {details.provider_state for _, details in rows(db, user.id)} == {None}
+
+        store(db, garmin, user, path, night("b", 1, 8, validation=ENHANCED))
+
+        assert ("a", at(0), at(8)) in windows(db, user.id)
+        assert "b" not in [external_id for external_id, _, _ in windows(db, user.id)]
+
+    def test_a_resent_id_keeps_the_other_values_it_leaves_out(
+        self, db: Session, garmin: Garmin247Data, user: User
+    ) -> None:
+        garmin.process_items_batch(db, user.id, "sleeps", [night("a", hours=8, validation=TENTATIVE, score=80)])
+        garmin.process_items_batch(db, user.id, "sleeps", [night("a", hours=8, validation=None, phases=False)])
+
+        ((_, details),) = rows(db, user.id)
+        assert (details.sleep_total_duration_minutes, details.sleep_deep_minutes) == (480, 60)
+        assert details.provider_state is None
+        assert scores(db, user.id) == [(80, at(8))]
+
+    def test_a_resent_night_keeps_its_score_when_a_copy_with_its_end_goes(
+        self, db: Session, garmin: Garmin247Data, user: User
+    ) -> None:
+        source = db.get(DataSource, stored_garmin_night(user, "a", 0, 8).data_source_id)
+        stored_garmin_night(user, "older", 0.5, 8, source=source)
+        add_score(db, user, 80, 8)
+        db.commit()
+
+        garmin.process_items_batch(db, user.id, "sleeps", [night("a", hours=8)])
+
+        assert windows(db, user.id) == [("a", at(0), at(8))]
+        assert scores(db, user.id) == [(80, at(8))]
+
+    @pytest.mark.parametrize("new_score", [None, 85])
+    def test_a_replaced_night_takes_its_score_with_it(
+        self, db: Session, garmin: Garmin247Data, user: User, new_score: int | None
+    ) -> None:
+        """The new night ends when the old one did, so the old score would pass for its own."""
+        garmin.process_items_batch(db, user.id, "sleeps", [night("a", hours=8, score=80)])
+        garmin.process_items_batch(db, user.id, "sleeps", [night("b", 1, 7, score=new_score)])
+
+        assert windows(db, user.id) == [("b", at(1), at(8))]
+        assert scores(db, user.id) == ([] if new_score is None else [(new_score, at(8))])
+
+    @pytest.mark.parametrize("blocked_first", [True, False])
+    def test_a_night_that_cannot_move_does_not_stop_the_others(
+        self, db: Session, garmin: Garmin247Data, user: User, blocked_first: bool
+    ) -> None:
+        source = db.get(DataSource, stored_garmin_night(user, "a", 0, 7).data_source_id)
+        stored_garmin_night(user, "nap", 1, 8, source=source, is_nap=True)
+        stored_garmin_night(user, "x", 24, 30, source=source)
+        db.commit()
+        batch = [night("c", 1, 7, score=60), night("y", 24, 8, score=90)]
+
+        garmin.process_items_batch(db, user.id, "sleeps", batch if blocked_first else batch[::-1])
+
+        assert windows(db, user.id) == [("a", at(0), at(7)), ("nap", at(1), at(8)), ("y", at(24), at(32))]
+        assert scores(db, user.id) == [(90, at(32))]
+
+    def test_the_window_of_a_copy_that_goes_is_free(self, db: Session, garmin: Garmin247Data, user: User) -> None:
+        kept_id = (kept := stored_garmin_night(user, "a", 0, 7)).id
+        stored_garmin_night(user, "b", 0, 8, source=db.get(DataSource, kept.data_source_id))
+        db.commit()
+
+        garmin.process_items_batch(db, user.id, "sleeps", [night("a", hours=8)])
+
+        ((record, _),) = rows(db, user.id)
+        assert (record.id, record.external_id, record.end_datetime) == (kept_id, "a", at(8))
+
+    @pytest.mark.parametrize("summary_id", ["a", None])
+    @pytest.mark.parametrize("path", ["batch", "single"])
+    def test_the_same_item_again_changes_nothing(
+        self, mocker: MockerFixture, db: Session, garmin: Garmin247Data, user: User, path: str, summary_id: str | None
+    ) -> None:
+        item = night(summary_id, hours=8, score=80, timeline=True, naps=[(16, 1)])
+        garmin.process_items_batch(db, user.id, "sleeps", [item])
+        db.commit()
+        before = snapshot(db, user.id)
+        dirty = mocker.patch("app.repositories.event_record_repository.mark_dirty_days", autospec=True)
+
+        store(db, garmin, user, path, item)
+
+        assert snapshot(db, user.id) == before
+        assert not [day for call in dirty.call_args_list for day in call.args[1]]
+
+
 @pytest.fixture
-def committed_user(engine: Engine) -> Generator[str, None, None]:
-    """A user committed for real, for sessions that must see each other; removed with all they own."""
-    user_id = f"overlap-{uuid4()}"
+def committed_users(engine: Engine) -> Generator[list[str], None, None]:
+    """Two users committed for real, for sessions that must see each other; removed with all they own."""
+    user_ids = [f"overlap-{uuid4()}" for _ in range(2)]
     with Session(engine) as session:
         # Creating a source also commits a global priority outside the user's cascade
         had_priority = session.query(ProviderPriority).filter_by(provider=ProviderName.GARMIN).first() is not None
-        session.add(User(id=user_id))
+        session.add_all(User(id=user_id) for user_id in user_ids)
         session.commit()
-    yield user_id
+    yield user_ids
     with Session(engine) as session:
-        session.execute(delete(User).where(User.id == user_id))
+        session.execute(delete(User).where(User.id.in_(user_ids)))
         if not had_priority:
             session.execute(delete(ProviderPriority).where(ProviderPriority.provider == ProviderName.GARMIN))
         session.commit()
 
 
 def test_two_workers_storing_two_revisions_leave_one_night(
-    engine: Engine, garmin: Garmin247Data, committed_user: str
+    engine: Engine, garmin: Garmin247Data, committed_users: list[str]
 ) -> None:
     """The first transaction stays open until PostgreSQL reports the second one waiting for it."""
+    committed_user = committed_users[0]
 
     def second_worker(connection: Any) -> None:
         with Session(connection) as session:
@@ -448,3 +615,22 @@ def test_two_workers_storing_two_revisions_leave_one_night(
 
     with Session(engine) as session:
         assert windows(session, committed_user) == [("earlier", at(-48), at(-40)), ("b", at(0), at(8))]
+
+
+def test_two_users_do_not_wait_for_each_other(
+    engine: Engine, garmin: Garmin247Data, committed_users: list[str]
+) -> None:
+    """The second user's night is replaced and committed while the first user's transaction is still open."""
+    with Session(engine) as setup:
+        for user_id in committed_users:
+            garmin.process_items_batch(setup, user_id, "sleeps", [night("a", hours=6)])
+        setup.commit()
+
+    with Session(engine) as first, Session(engine) as second:
+        garmin.process_items_batch(first, committed_users[0], "sleeps", [night("b", hours=8)])
+        assert first.in_transaction()
+        second.execute(text("SET LOCAL lock_timeout = '2s'"))
+        garmin.process_items_batch(second, committed_users[1], "sleeps", [night("b", hours=8)])
+        second.commit()
+        assert windows(second, committed_users[1]) == [("b", at(0), at(8))]
+        first.commit()

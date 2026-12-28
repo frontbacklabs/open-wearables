@@ -109,7 +109,7 @@ def delivery(
         start_datetime=T0 + timedelta(hours=start),
         end_datetime=T0 + timedelta(hours=end),
     )
-    return SleepDelivery(record, is_nap, rank)
+    return SleepDelivery(record, is_nap, ("AUTO_TENTATIVE", "ENHANCED_TENTATIVE", "AUTO_FINAL")[rank])
 
 
 class TestStandingDeliveries:

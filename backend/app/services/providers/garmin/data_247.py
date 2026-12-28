@@ -469,15 +469,14 @@ class Garmin247Data(Base247DataTemplate):
         try:
             overlaps = event_record_service.replace_overlapping_sleep(db, [(record, detail)])
             if not overlaps.records:
-                # Left out, or its window already moved onto a stored night without an id
-                if stored_id := overlaps.moved.get(record.id):
-                    moved = detail.model_copy(update={"record_id": stored_id})
+                # Left out, or a stored night has its id and window by now: this path replaces its details whole
+                if stored_id := overlaps.placed.get(record.id):
+                    placed = detail.model_copy(update={"record_id": stored_id})
                     event_record_service.bulk_create_details(
-                        db, [moved], detail_type=EventCategory.SLEEP, created=set(), replaced=overlaps.replaced
+                        db, [placed], detail_type=EventCategory.SLEEP, created=set(), replaced={stored_id}
                     )
                 db.commit()
                 return
-            record = overlaps.records[0]
             event_record_service.create_or_merge_sleep(db, user_id, record, detail, settings.sleep_end_gap_minutes)
         except Exception as e:
             logger.error(
@@ -1971,14 +1970,14 @@ class Garmin247Data(Base247DataTemplate):
 
         # Single bulk insert for EventRecords
         if all_records:
-            moved: dict[UUID, UUID] = {}
+            placed: dict[UUID, UUID] = {}
             if all_sleep_details:
                 # A night re-sent under a new id takes the place of its stored copy; one delivery per night is left
                 overlaps = event_record_service.replace_overlapping_sleep(
                     db, list(zip(all_records, all_sleep_details, strict=True))
                 )
-                all_records, moved, replaced = overlaps.records, overlaps.moved, overlaps.replaced
-            stored = event_record_service.bulk_create(db, all_records) | moved
+                all_records, placed, replaced = overlaps.records, overlaps.placed, overlaps.replaced
+            stored = event_record_service.bulk_create(db, all_records) | placed
             db.flush()
 
             inserted_set = {record_id for record_id, stored_id in stored.items() if record_id == stored_id}

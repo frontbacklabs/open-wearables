@@ -99,7 +99,6 @@ from app.utils.sleep_overlap import (
     SleepReplacement,
     SleepSpan,
     counted_shares,
-    sleep_state_rank,
     weighted_total,
 )
 from app.utils.sleep_stages import measured_stages
@@ -305,14 +304,12 @@ class EventRecordService(
     def replace_overlapping_sleep(
         self, db_session: DbSession, sleeps: list[tuple[EventRecordCreate, EventRecordDetailCreate]]
     ) -> SleepReplacement:
-        """Resolve deliveries of a night already sent under another id; store what the result holds afterwards.
+        """Resolve deliveries of a night already sent under another id; see the repository method for the rules.
 
-        Only for a provider whose overlapping sleeps are one sleep: see the repository method. The caller commits.
+        The caller stores the new records and the details of all it did not leave out, and commits. Only for a
+        provider whose overlapping sleeps are one sleep.
         """
-        deliveries = [
-            SleepDelivery(record, bool(detail.is_nap), sleep_state_rank(detail.provider_state))
-            for record, detail in sleeps
-        ]
+        deliveries = [SleepDelivery(record, bool(detail.is_nap), detail.provider_state) for record, detail in sleeps]
         return self.crud.replace_overlapping_sleep(db_session, deliveries)
 
     def find_adjacent_sleep_record(

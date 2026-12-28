@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from fractions import Fraction
 from uuid import UUID
 
+from app.models import EventRecord
 from app.schemas.model_crud.activities import EventRecordCreate
 
 
@@ -75,7 +76,11 @@ class SleepDelivery:
 
     record: EventRecordCreate
     is_nap: bool
-    rank: int
+    provider_state: str | None
+
+    @property
+    def rank(self) -> int:
+        return sleep_state_rank(self.provider_state)
 
     def overlap_with(self, start: datetime, end: datetime) -> timedelta:
         return overlap(self.record.start_datetime, self.record.end_datetime, start, end)
@@ -89,15 +94,28 @@ class SleepDelivery:
         return bool(self.overlap_with(other.record.start_datetime, other.record.end_datetime))
 
 
+@dataclass(frozen=True)
+class StoredSleep:
+    """A sleep or nap as it is stored."""
+
+    record: EventRecord
+    is_nap: bool
+    provider_state: str | None
+
+    @property
+    def rank(self) -> int:
+        return sleep_state_rank(self.provider_state)
+
+
 @dataclass
 class SleepReplacement:
-    """What is left to store of a batch once its overlaps are resolved."""
+    """What became of a batch once its overlaps are resolved. A delivery named in none of these is left out."""
 
-    # To store as usual: new sleeps, and those whose stored copy now carries their external_id
+    # New sleeps, still to store
     records: list[EventRecordCreate] = field(default_factory=list)
-    # Delivery id -> stored record id, for the deliveries already moved onto a copy without any external_id
-    moved: dict[UUID, UUID] = field(default_factory=dict)
-    # Stored records that stand for another delivery than before: none of their old details may stay
+    # Delivery id -> id of the stored record that has taken its id and window; only its details are still to store
+    placed: dict[UUID, UUID] = field(default_factory=dict)
+    # Of the placed, the records that stand for another delivery than before: none of their old details may stay
     replaced: set[UUID] = field(default_factory=set)
 
 
