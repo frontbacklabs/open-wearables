@@ -441,7 +441,13 @@ def test_reconnect_during_the_purge(
         # The first writes of the reconnect must not turn the full window into a gap either.
         event_id = write(db, user.id, START)
         now = datetime.now(UTC)
-        start = user_connection_service.historical_start_on_connect(db, user.id, "oura", last_synced_at, days=90)
+        gap_start = user_connection_service.reconnect_gap_start(db, user.id, "oura", last_synced_at)
+        send_task.reset_mock()
+        send_task.return_value.id = "task-1"
+        ProviderFactory().get_provider("oura").start_historical_sync(user.id, 90, since=gap_start)
+        send_task.assert_called_once()
+        assert send_task.call_args.args == (CeleryTask.SYNC_VENDOR_DATA,)
+        start = datetime.fromisoformat(send_task.call_args.kwargs["kwargs"]["start_date"])
         assert now - timedelta(days=90) <= start <= datetime.now(UTC) - timedelta(days=90)
         new = db.query(DataSource).filter_by(user_id=user.id).one().id
         assert new != old

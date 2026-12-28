@@ -1,7 +1,7 @@
 """Reproduction: new OAuth connections must trigger the backfill sync task.
 
 Covers the Oura and Google Health callbacks end-to-end: the connection is saved
-and ``sync_vendor_data.delay`` must be invoked with ``is_historical=True`` and a
+and ``sync_vendor_data`` must be queued with ``is_historical=True`` and a
 provider filter matching the connected provider. Then ``sync_vendor_data`` itself
 must actually run the provider's fetch for a just-created connection.
 """
@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.constants.celery_tasks import CeleryTask
 from app.integrations.celery.tasks.sync_vendor_data_task import sync_vendor_data
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.auth import ConnectionStatus
@@ -60,7 +61,7 @@ def test_oauth_callback_dispatches_historical_sync(
             ),
         ),
         patch("httpx.get", return_value=_mock_httpx_response(user_info_json)),
-        patch("app.integrations.celery.tasks.sync_vendor_data.delay") as mock_delay,
+        patch("app.services.providers.base_strategy.celery_app") as mock_celery,
     ):
         response = client.get(
             f"/api/v1/oauth/{provider_slug}/callback",
@@ -76,8 +77,10 @@ def test_oauth_callback_dispatches_historical_sync(
     assert connection.status == "active" or connection.status.value == "active"
 
     # The backfill task must have been dispatched.
-    assert mock_delay.called, f"backfill not dispatched for {expected_provider}"
-    kwargs = mock_delay.call_args.kwargs
+    send_task = mock_celery.send_task
+    assert send_task.called, f"backfill not dispatched for {expected_provider}"
+    assert send_task.call_args.args == (CeleryTask.SYNC_VENDOR_DATA,)
+    kwargs = send_task.call_args.kwargs["kwargs"]
     assert kwargs["providers"] == [expected_provider]
     assert kwargs["is_historical"] is True
 
