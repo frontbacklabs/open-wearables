@@ -676,6 +676,18 @@ fork divergence.
     probes the unique index per staged key. Keep the retention guard in the repository
     method, source marks before the global cutoff, because importers call it without
     `TimeSeriesService`. Candidate for upstreaming.
+51. **Daily total repair (FRO-10924).** A one-off that corrects the day rows samples left before rule 46.
+    Keep `SeriesAggregateRepair`, migration `f10924aa1228`, `series_aggregate_repair` in `_CHILD_TABLES`
+    (`repositories/detached_sources.py`), `SeriesRollupRepository.recalculate_days`,
+    `repositories/series_aggregate_repair_repository.py`, `services/series_aggregate_repair.py`, the task, its
+    beat entry and `app.sh` step, and `scripts/data_migrations/repair_series_aggregates.py`. Upstream has none
+    of it. The table holds whole day rows, so health values: never show it in a route, schema, admin page or
+    log, and never drop it from `_CHILD_TABLES`, or a deleted person's values stay. Keep
+    `recalculate_days` apart from `roll_up`, which also rewrites sleep and workout rows the repair keeps no
+    copy of. Keep the second find under the locks and the check for moved samples: without them the repair
+    deletes rows nothing can replace. Remove the task, script, beat entry and startup step after about
+    2027-05-01, once the marker is set and the copies are past their 30 days; the table then goes with a new
+    migration.
 48. **Sleep minute rounding (FRO-11760).** Convert sleep durations from seconds with
     `sleep_seconds_to_minutes` in `backend/app/utils/conversion.py`: it sums first, then
     rounds once, half up. Upstream floors them with `seconds_to_minutes` or `// 60`, which
