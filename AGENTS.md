@@ -481,7 +481,9 @@ fork divergence.
     `backend/app/integrations/celery/core.py`, `memory_watchdog.py`, its `app/config.py`
     settings and worker-only limits in `buildspec.yml`. Losing the drain and hard exit
     leaves the shared threads process exposed to OOM kills because Celery's child
-    recycling requires prefork. Candidate for upstreaming.
+    recycling requires prefork. Candidate for upstreaming. Also keep the worker's
+    `WORKER_STOP_TIMEOUT=120` in `buildspec.yml`: without it ECS kills the worker 30
+    seconds after telling it to stop, and running tasks without `acks_late` are lost.
 33. **Read-only MCP providers.** Preserve `orion_sleep`, `eight_sleep` and `coros` under
     rule 9, including `services/providers/mcp_common/`, the callback issuer check,
     `scripts/register_mcp_oauth_client.py` and optional buildspec secrets. COROS also
