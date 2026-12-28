@@ -21,7 +21,8 @@ version: 0.2
 # code that is being rolled back and the containers stopped, then start the older image.
 # The target is <branch>@<revision>: it undoes only the upstream branch that holds the
 # encryption migration 7045b6620672. The other targets do not work here: f11911aa1228
-# and -1 undo only the merge revision f11911bb1228 and leave the tokens encrypted.
+# undoes only the merge revision f11911bb1228 and leaves the tokens encrypted, and -1
+# (also the default) fails with "Ambiguous walk" while the head is a merge revision.
 #
 # MIGRATION_DIRECTION (upgrade|downgrade) and MIGRATION_TARGET (any alembic
 # revision: head, -1, -2, <rev-id>, base; empty = head/-1 by direction) are

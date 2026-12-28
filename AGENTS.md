@@ -636,7 +636,8 @@ fork divergence.
     this sync must first run the migration downgrade with the same `SECRET_KEY`. Otherwise the
     older code sends ciphertext to the providers, they reject it and the connections are
     revoked. Use `buildspec.migrate.yml` with the target `bc7919069555@67de921ac7cd`:
-    `f11911aa1228` or `-1` only undoes the merge revision and leaves the tokens encrypted.
+    `f11911aa1228` only undoes the merge revision and leaves the tokens encrypted, and `-1`
+    fails on a merge revision.
     Keep that job loading `SECRET_KEY`, or it cannot decrypt them. A changed `SECRET_KEY` needs
     `backend/scripts/change_secret_key.py`. Never compare these columns with a value in SQL or
     write them in raw SQL, because every write gives a different ciphertext: load them through
