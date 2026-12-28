@@ -1,7 +1,11 @@
 import contextlib
-from collections.abc import Iterable
+from collections import defaultdict
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
+from types import SimpleNamespace
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import UUID as SQL_UUID
@@ -64,6 +68,15 @@ from app.schemas.model_crud.activities import (
 from app.schemas.sync_status import DataTypeKind
 from app.utils.dates import local_date
 from app.utils.pagination import decode_cursor
+from app.utils.sleep_overlap import (
+    SleepDelivery,
+    SleepReplacement,
+    SleepSpan,
+    counted_shares,
+    sleep_state_rank,
+    standing_deliveries,
+    weighted_total,
+)
 
 # What a provider can revise about a session it already sent; the rest is its identity.
 _REFRESHED_FIELDS = ("type", "source_name", "duration_seconds", "start_datetime", "end_datetime", "zone_offset")
@@ -1501,7 +1514,10 @@ class EventRecordRepository(
 
         # Transform results to dict format
         summaries: list[dict] = []  # fork-provider: coros
-        for row in results:
+        overlapping = self._overlapping_sleep(
+            db_session, user_id, local_sleep_date, [row.sleep_date for row in results[:limit]], self._summary_group
+        )
+        for row in self._count_overlaps_once(results, overlapping, self._summary_group):
             # Calculate weighted average efficiency
             efficiency_percent = None
             if row.efficiency_duration_sum and row.efficiency_duration_sum > 0:
@@ -1539,6 +1555,13 @@ class EventRecordRepository(
         sessions_by_key, main_sleeps_by_key = (
             self._get_sleep_sessions(db_session, user_id, min(nights), max(nights)) if nights else ({}, {})
         )
+        shares = {
+            sleep.record_id: share
+            for row in results
+            for is_nap in (False, True)
+            for sleep, share in overlapping.get((self._summary_group(row), is_nap), [])
+        }
+        sessions_by_key, main_sleeps_by_key = self._counted_sessions(sessions_by_key, main_sleeps_by_key, shares)
         # Aggregates and stage timelines only for the page's main sleeps: one source per night, no naps.
         page_keys = {  # fork-provider: coros
             self._sleep_key(s["sleep_date"], s["provider"], s["source"], s["device_model"]) for s in summaries
@@ -1637,6 +1660,144 @@ class EventRecordRepository(
                 }
             )
         return sessions_by_key, main_sleeps_by_key
+
+    @staticmethod
+    def _summary_group(row: Any) -> tuple:
+        """The group ``get_sleep_summaries`` adds a session up in, for a session as for a group's row."""
+        return row.sleep_date, row.provider, row.source, row.device_model, row.device_type
+
+    @staticmethod
+    def _overlapping_sleep(
+        db_session: DbSession,
+        user_id: str,
+        sleep_date: ColumnElement,
+        nights: list[date],
+        group_of: Callable[[Any], tuple],
+    ) -> dict[tuple[tuple, bool], list[tuple[Any, Fraction]]]:
+        """The sessions of each group holding some that overlap, with the share each counts for.
+
+        Keyed by the group and whether they are its naps: a nap is never compared with a main sleep. Only
+        overlapping ones are returned, so a night without any keeps the sums the database made.
+        """
+        if not nights:
+            return {}
+        first, last = min(nights), max(nights)
+        is_nap = func.coalesce(SleepDetails.is_nap, False)
+        rows = (
+            db_session.query(
+                sleep_date.label("sleep_date"),
+                EventRecord.id.label("record_id"),
+                EventRecord.start_datetime,
+                EventRecord.end_datetime,
+                EventRecord.created_at,
+                EventRecord.duration_seconds,
+                case(
+                    (is_nap, func.coalesce(EventRecord.duration_seconds, 0)),
+                    else_=func.coalesce(
+                        SleepDetails.sleep_total_duration_minutes * 60, EventRecord.duration_seconds, 0
+                    ),
+                ).label("asleep_seconds"),
+                is_nap.label("is_nap"),
+                SleepDetails.sleep_time_in_bed_minutes,
+                SleepDetails.sleep_deep_minutes,
+                SleepDetails.sleep_light_minutes,
+                SleepDetails.sleep_rem_minutes,
+                SleepDetails.sleep_awake_minutes,
+                SleepDetails.sleep_efficiency_score,
+                DataSource.provider,
+                DataSource.source,
+                DataSource.device_model,
+                DataSource.device_type,
+            )
+            .join(DataSource, EventRecord.data_source_id == DataSource.id)
+            .outerjoin(SleepDetails, SleepDetails.record_id == EventRecord.id)
+            .filter(
+                DataSource.user_id == user_id,
+                EventRecord.category == EventCategory.SLEEP,
+                EventRecord.end_datetime >= utc_midnight(first) - timedelta(days=1),
+                EventRecord.end_datetime < utc_midnight(last) + timedelta(days=2),
+                sleep_date.between(first, last),
+            )
+        )
+        groups: dict[tuple[tuple, bool], list[Any]] = defaultdict(list)
+        for row in rows:
+            groups[(group_of(row), row.is_nap)].append(row)
+
+        overlapping: dict[tuple[tuple, bool], list[tuple[Any, Fraction]]] = {}
+        for key, sleeps in groups.items():
+            if len(sleeps) < 2:
+                continue
+            shares = counted_shares(
+                SleepSpan(s.record_id, s.start_datetime, s.end_datetime, s.asleep_seconds, s.created_at) for s in sleeps
+            )
+            if any(share < 1 for share in shares.values()):
+                overlapping[key] = [(sleep, shares[sleep.record_id]) for sleep in sleeps]
+        return overlapping
+
+    @staticmethod
+    def _efficiency_sums(
+        sleeps: list[tuple[Any, Fraction]], valid: Callable[[Decimal], bool] = lambda _: True
+    ) -> tuple[Fraction, Fraction]:
+        """Efficiency times counted length, and the counted length, over the sessions reporting a valid one."""
+        rated = [
+            (Fraction(sleep.sleep_efficiency_score), sleep.duration_seconds * share)
+            for sleep, share in sleeps
+            if sleep.duration_seconds is not None
+            and sleep.sleep_efficiency_score is not None
+            and valid(sleep.sleep_efficiency_score)
+        ]
+        return sum((score * length for score, length in rated), Fraction(0)), sum((w for _, w in rated), Fraction(0))
+
+    @staticmethod
+    def _count_overlaps_once(
+        rows: list[Any],
+        overlapping: dict[tuple[tuple, bool], list[tuple[Any, Fraction]]],
+        group_of: Callable[[Any], tuple],
+    ) -> list[Any]:
+        """The summary rows, those with overlapping sessions with their sums weighted by what each counts for."""
+        counted = []
+        for row in rows:
+            changes: dict[str, Any] = {}
+            if mains := overlapping.get((group_of(row), False)):
+                weighted, weight = EventRecordRepository._efficiency_sums(mains, lambda score: 0 <= score <= 100)
+                changes = {
+                    "total_duration": weighted_total((s.asleep_seconds, share) for s, share in mains),
+                    "time_in_bed_minutes": weighted_total((s.sleep_time_in_bed_minutes, share) for s, share in mains),
+                    "deep_minutes": weighted_total((s.sleep_deep_minutes, share) for s, share in mains),
+                    "light_minutes": weighted_total((s.sleep_light_minutes, share) for s, share in mains),
+                    "rem_minutes": weighted_total((s.sleep_rem_minutes, share) for s, share in mains),
+                    "awake_minutes": weighted_total((s.sleep_awake_minutes, share) for s, share in mains),
+                    "efficiency_weighted_sum": weighted,
+                    "efficiency_duration_sum": weight,
+                }
+            if naps := overlapping.get((group_of(row), True)):
+                changes["nap_count"] = sum(share > 0 for _, share in naps)
+                changes["nap_duration"] = weighted_total((s.duration_seconds, share) for s, share in naps) or 0
+            counted.append(SimpleNamespace(**{**row._mapping, **changes}) if changes else row)
+        return counted
+
+    @staticmethod
+    def _counted_sessions(
+        sessions_by_key: dict[tuple, list[dict]],
+        main_sleeps_by_key: dict[tuple, list[tuple[UUID, int]]],
+        shares: dict[UUID, Fraction],
+    ) -> tuple[dict[tuple, list[dict]], dict[tuple, list[tuple[UUID, int]]]]:
+        """Without the sessions that count for nothing, and with the main sleeps' counted durations."""
+        if not shares:
+            return sessions_by_key, main_sleeps_by_key
+        sessions = {
+            key: [session for session in group if shares.get(session["record_id"], 1) > 0]
+            for key, group in sessions_by_key.items()
+        }
+        main_sleeps = {
+            key: [
+                (record_id, weighted_total([(seconds, shares.get(record_id, Fraction(1)))]) or 0)
+                for record_id, seconds in group
+                if shares.get(record_id, 1) > 0
+            ]
+            for key, group in main_sleeps_by_key.items()
+        }
+        return sessions, main_sleeps
 
     @staticmethod
     def _sleep_stages(db_session: DbSession, record_ids: list[UUID]) -> dict[UUID, list[dict] | None]:
@@ -1746,7 +1907,24 @@ class EventRecordRepository(
             .group_by(
                 local_end, DataSource.provider, DataSource.source, DataSource.device_model, DataSource.device_type
             )
+        ).all()
+
+        def group_of(row: Any) -> tuple:
+            return row.sleep_date, row.provider, row.source, row.device_model, row.device_type
+
+        overlapping = EventRecordRepository._overlapping_sleep(
+            db_session, user_id, local_end, [row.day for row in rows], group_of
         )
+        totals: list[Any] = []
+        for row in rows:
+            group = (row.day, row.provider, row.source, row.device_model, row.device_type)
+            if sleeps := overlapping.get((group, False)):
+                weighted, weight = EventRecordRepository._efficiency_sums(sleeps)
+                seconds = weighted_total((sleep.asleep_seconds, share) for sleep, share in sleeps)
+                changes = {"seconds": seconds, "weighted": weighted, "weight": weight}
+                totals.append(SimpleNamespace(**{**row._mapping, **changes}))
+            else:
+                totals.append(row)
         return [
             {
                 "recovery_date": row.day,
@@ -1757,7 +1935,7 @@ class EventRecordRepository(
                 "sleep_duration_seconds": int(row.seconds) if row.seconds else None,
                 "sleep_efficiency_percent": round(float(row.weighted) / float(row.weight), 1) if row.weight else None,
             }
-            for row in rows
+            for row in totals
         ]
 
     @staticmethod
@@ -1985,6 +2163,144 @@ class EventRecordRepository(
             .with_for_update(of=self.model)
             .first()
         )
+
+    def replace_overlapping_sleep(self, db_session: DbSession, deliveries: list[SleepDelivery]) -> SleepReplacement:
+        """Let each delivery take the place of the stored copies of its sleep, before it is stored as usual.
+
+        Only for a provider whose ids change with every revision of a night (Garmin's hold its start and time
+        asleep) and that is the one writer of its sleep: elsewhere the overlapping rows can be another app's.
+        Sleeps of one user and provider whose windows overlap by any amount are the same one, whatever their data
+        source. Naps are only compared with naps.
+
+        - The higher ``SleepDelivery.rank`` stands. A delivery overlapping a stored sleep of higher rank is left
+          out; one of equal or higher rank replaces it, even when shorter.
+        - One stored copy is kept and given the delivery's external_id, flushed, so the external_id lookup of the
+          save that follows refreshes it in place. The others are deleted with their provider scores.
+        - A delivery without an external_id takes over the stored one.
+
+        Accepted limit: of two tentative deliveries of equal rank, the one processed last stands, though nothing
+        tells which of them is the newer. Locks each user's sleep from the provider until commit, so revisions
+        handled by two workers at once cannot both be inserted. The caller commits.
+        """
+        by_owner: dict[tuple[str, str], list[SleepDelivery]] = defaultdict(list)
+        for delivery in deliveries:
+            provider = self.data_source_repo.provider_of(delivery.record).value
+            by_owner[(delivery.record.user_id, provider)].append(delivery)
+        owners = sorted(by_owner)
+        for user_id, provider in owners:
+            db_session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"sleep-overlap:{user_id}:{provider}"},
+            )
+        result = SleepReplacement()
+        for user_id, provider in owners:
+            standing = standing_deliveries(by_owner[(user_id, provider)])
+            self._replace_stored_sleep(db_session, user_id, provider, standing, result)
+        return result
+
+    def _stored_copies(
+        self, db_session: DbSession, user_id: str, provider: str, deliveries: list[SleepDelivery]
+    ) -> list[SimpleNamespace]:
+        """The user's sleeps from this provider in a delivery's window or under its external_id, newest first."""
+        rows = (
+            db_session.query(self.model, func.coalesce(SleepDetails.is_nap, False), SleepDetails.provider_state)
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .outerjoin(SleepDetails, SleepDetails.record_id == self.model.id)
+            .filter(
+                DataSource.user_id == user_id,
+                DataSource.provider == provider,
+                self.model.category == EventCategory.SLEEP,
+                or_(
+                    self.model.external_id.in_({d.record.external_id for d in deliveries if d.record.external_id}),
+                    *(
+                        and_(
+                            self.model.start_datetime < d.record.end_datetime,
+                            self.model.end_datetime > d.record.start_datetime,
+                        )
+                        for d in deliveries
+                    ),
+                ),
+            )
+            .order_by(self.model.created_at.desc(), self.model.id)
+            # Read before the lock was held, a row in the session could be out of date
+            .populate_existing()
+            .with_for_update(of=self.model)
+        )
+        return [
+            SimpleNamespace(record=record, is_nap=is_nap, rank=sleep_state_rank(state))
+            for record, is_nap, state in rows
+        ]
+
+    def _replace_stored_sleep(
+        self,
+        db_session: DbSession,
+        user_id: str,
+        provider: str,
+        deliveries: list[SleepDelivery],
+        result: SleepReplacement,
+    ) -> None:
+        stored = self._stored_copies(db_session, user_id, provider, deliveries)
+
+        def shared(delivery: SleepDelivery, copy: SimpleNamespace) -> timedelta:
+            if delivery.is_nap != copy.is_nap:
+                return timedelta(0)
+            return delivery.overlap_with(copy.record.start_datetime, copy.record.end_datetime)
+
+        def has_its_id(delivery: SleepDelivery, copy: SimpleNamespace) -> bool:
+            external_id = delivery.record.external_id
+            return bool(external_id) and delivery.is_nap == copy.is_nap and copy.record.external_id == external_id
+
+        accepted = [d for d in deliveries if not any(copy.rank > d.rank and shared(d, copy) for copy in stored)]
+        # A delivery whose id is stored goes first, so another one overlapping that row does not take it
+        accepted.sort(key=lambda d: not any(has_its_id(d, copy) for copy in stored))
+
+        extra: list[SimpleNamespace] = []
+        without_id: list[tuple[EventRecordCreate, EventRecord]] = []
+        for delivery in accepted:
+            record = delivery.record
+            copies = [copy for copy in stored if has_its_id(delivery, copy) or shared(delivery, copy)]
+            if not copies:
+                result.records.append(record)
+                continue
+            kept = max(copies, key=lambda copy: (has_its_id(delivery, copy), shared(delivery, copy)))
+            stored = [copy for copy in stored if copy not in copies]
+            extra += [copy for copy in copies if copy is not kept]
+            if record.external_id is None or kept.record.external_id != record.external_id:
+                result.replaced.add(kept.record.id)
+            if record.external_id:
+                kept.record.external_id = record.external_id
+            elif kept.record.external_id:
+                record = record.model_copy(update={"external_id": kept.record.external_id})
+            else:
+                without_id.append((record, kept.record))
+                continue
+            result.records.append(record)
+
+        self._delete_sleep_copies(db_session, user_id, provider, extra)
+        db_session.flush()
+        for record, kept_record in without_id:
+            # No id for the save that follows to find it by
+            if self._refresh_from(db_session, kept_record, record) is kept_record:
+                result.moved[record.id] = kept_record.id
+
+    def _delete_sleep_copies(
+        self, db_session: DbSession, user_id: str, provider: str, copies: list[SimpleNamespace]
+    ) -> None:
+        """Delete further copies of a sleep that is kept, with what was stored for them. The caller commits."""
+        if not copies:
+            return
+        days: list[tuple[UUID, date]] = []
+        for copy in copies:
+            row = copy.record
+            days += local_days(row.data_source_id, row.start_datetime, row.end_datetime, row.zone_offset)
+            if not copy.is_nap:  # A nap has no score of its own; one at its end is a night's
+                HealthScoreRepository(HealthScore).drop_provider_sleep_score(
+                    db_session, row.data_source_id, row.end_datetime
+                )
+            db_session.delete(row)
+        db_session.flush()
+        data_type_coverage_repository.refresh_events(db_session, [(user_id, provider, EventCategory.SLEEP.value)])
+        mark_dirty_days(db_session, days)
 
     def get_source_sleep_records(
         self,
