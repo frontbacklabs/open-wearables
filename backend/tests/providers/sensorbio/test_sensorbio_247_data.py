@@ -222,6 +222,24 @@ class TestSensorBio247SaveSleepData:
         assert detail.sleep_rem_minutes == 0
         assert detail.sleep_total_duration_minutes == 0
 
+    def test_the_total_keeps_the_fraction_of_each_stage(self, data_247: SensorBio247Data) -> None:
+        raw = {
+            "id": "sleep-abc",
+            "start_timestamp": 1_700_000_000,
+            "end_timestamp": 1_700_028_800,
+            "deep_sleep_mins": 100.01,
+            "light_sleep_mins": 240.01,
+            "rem_sleep_mins": 60.49,
+        }
+        normalized = data_247.normalize_sleep(raw, USER_ID)
+        assert normalized is not None
+        with patch("app.services.providers.sensorbio.data_247.event_record_service", autospec=True) as mock_svc:
+            mock_svc.create.return_value = EventRecord(id=normalized["id"])
+            data_247.save_sleep_data(MagicMock(spec=Session), USER_ID, normalized)
+
+        # 24030.6 seconds; cutting each stage to whole seconds first gives 24029.
+        assert mock_svc.create_detail.call_args[0][1].sleep_total_duration_minutes == 401
+
 
 class TestSensorBio247SleepNaps:
     def test_a_nap_is_flagged_once_it_is_saved(self, data_247: SensorBio247Data, db: Session) -> None:

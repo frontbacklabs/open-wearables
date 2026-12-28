@@ -500,6 +500,37 @@ def test_sleep_row_stores_the_hypnogram(mocker: MockerFixture) -> None:
     assert mock_request.call_args.kwargs["action"] == "get"
 
 
+def test_sleep_durations_round_to_the_nearest_minute(mocker: MockerFixture) -> None:
+    module = "app.services.providers.withings.data_247"
+    row = {
+        **SLEEP_ROW,
+        "data": {
+            "total_timeinbed": 27030,
+            "total_sleep_time": 24030,
+            "deepsleepduration": 7230,
+            "lightsleepduration": 13200,
+            "remsleepduration": None,
+            "wakeupduration": 3029,
+        },
+    }
+    mocker.patch(f"{module}.paginate", autospec=True, return_value=PaginatedResult(rows=[row], envelope={}))
+    mocker.patch(f"{module}.withings_request", autospec=True, return_value={"series": []})
+    mock_event = mocker.patch(
+        f"{module}.event_record_service", autospec=True, **{"create_or_merge_sleep.return_value.id": uuid4()}
+    )
+    mocker.patch(f"{module}.timeseries_service", autospec=True)
+
+    _data_247().save_sleep(MagicMock(spec=Session), str(uuid4()), *_WINDOW)
+
+    detail = mock_event.create_or_merge_sleep.call_args.args[3]
+    assert detail.sleep_total_duration_minutes == 401
+    assert detail.sleep_time_in_bed_minutes == 451
+    assert detail.sleep_deep_minutes == 121
+    assert detail.sleep_light_minutes == 220
+    assert detail.sleep_rem_minutes is None
+    assert detail.sleep_awake_minutes == 50
+
+
 HRV_SERIES_BODY = {
     "series": [
         {

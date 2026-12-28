@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy.orm import Session
 
+from app.constants.sleep import SleepStageType
 from app.integrations.rollup_queue import pop_dirty_days
 from app.models import DataSource, EventRecord, EventRecordAggregate, HealthScore, SleepDetails, WorkoutDetails
 from app.repositories import AggregateRepository, data_point_series_repository
@@ -1087,6 +1088,31 @@ class TestCreateOrMergeSleep:
         assert d.sleep_light_minutes is None
         assert d.sleep_rem_minutes is None
         assert d.sleep_awake_minutes is None
+
+    def test_overlapping_merge_rounds_the_total_once_from_the_summed_seconds(self, db: Session) -> None:
+        user = UserFactory()
+        data_source = DataSourceFactory(user=user)
+        start = self._dt(1, 0)
+        ends = [start + timedelta(seconds=seconds) for seconds in (3630, 7260, 10890, 12120)]
+        blocks = [
+            SleepStage(stage=SleepStageType(stage), start_time=block_start, end_time=block_end)
+            for stage, block_start, block_end in zip(("deep", "light", "rem", "awake"), [start, *ends], ends)
+        ]
+        self._existing_sleep(
+            data_source, start, ends[1], sleep_stages=[block.model_dump(mode="json") for block in blocks[:2]]
+        )
+        record = self._record(data_source, ends[0], ends[3])
+
+        result = event_record_service.create_or_merge_sleep(
+            db, user.id, record, self._unstaged_detail(record.id, blocks[1:]), self.THRESHOLD
+        )
+
+        db.refresh(result)
+        d = result.sleep_detail
+        assert (d.sleep_deep_minutes, d.sleep_light_minutes, d.sleep_rem_minutes) == (61, 61, 61)
+        assert d.sleep_awake_minutes == 21
+        # Three phases of 60.5 minutes: 181.5 rounds to 182, their rounded minutes would give 183.
+        assert d.sleep_total_duration_minutes == 182
 
     def test_merge_calculates_weighted_efficiency(self, db: Session) -> None:
         """Efficiency is a time-in-bed weighted average of both sessions."""

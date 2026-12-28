@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.models import EventRecord, SeriesAggregate, SleepDetails
 from app.schemas.enums import SeriesType
+from app.schemas.model_crud.activities.event_record_detail import EventRecordDetailCreate
 from app.services.providers.eight_sleep.strategy import EightSleepStrategy
 from app.services.providers.mcp_common.client import MCPClient
 from tests.factories import UserFactory
@@ -58,6 +59,27 @@ def test_nap_and_missing_fields(tools: dict[str, Any]) -> None:
         assert SeriesType.heart_rate_variability_rmssd not in night.averages
     with patch.object(MCPClient, "call", return_value={}):
         assert data.process_sleep_data(MagicMock(), "test", END, END) == []
+
+
+def test_durations_round_to_the_nearest_minute(tools: dict[str, Any]) -> None:
+    data = EightSleepStrategy().data_247
+    assert data is not None
+    raw = tools["get_sleep_sessions"]["sessions"][0]
+    durations = {"deep": 3630, "light": 14430, "rem": 5430, "awake": 1230}
+
+    def detail_of(**changes: Any) -> EventRecordDetailCreate:
+        raw.update(stages=None, stage_durations=durations, **changes)
+        with patch.object(MCPClient, "call", side_effect=lambda name, **kwargs: tools[name]):
+            session = data.process_sleep_data(MagicMock(), "test", END, END)[0]["night"].sessions[0]
+        return session.records("test", "eight_sleep", "Eight Sleep")[1]
+
+    detail = detail_of(sleep_duration_seconds=24030)
+    assert detail.sleep_total_duration_minutes == 401
+    assert (detail.sleep_deep_minutes, detail.sleep_light_minutes, detail.sleep_rem_minutes) == (61, 241, 91)
+    assert detail.sleep_awake_minutes == 21
+
+    # Without a reported total, the phases are summed before rounding: 23490 seconds.
+    assert detail_of(sleep_duration_seconds=None).sleep_total_duration_minutes == 392
 
 
 def test_complete_timeline_without_rem(tools: dict[str, Any]) -> None:

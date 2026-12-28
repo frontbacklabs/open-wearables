@@ -31,7 +31,7 @@ from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.whoop.coverage import RECOVERY_SERIES
 from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
-from app.utils.conversion import kilojoules_to_kcal, seconds_to_minutes
+from app.utils.conversion import kilojoules_to_kcal, sleep_seconds_to_minutes
 from app.utils.dates import parse_iso_datetime, to_rfc3339
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
@@ -264,12 +264,12 @@ class Whoop247Data(Base247DataTemplate):
         total_slow_wave_ms = stage_summary.get("total_slow_wave_sleep_time_milli")
         total_rem_ms = stage_summary.get("total_rem_sleep_time_milli")
 
-        # Convert milliseconds to seconds
+        # Convert milliseconds to seconds. The stages keep their fraction: they are summed before rounding
         duration_seconds = int(total_in_bed_ms / 1000) if total_in_bed_ms else 0
-        deep_seconds = int(total_slow_wave_ms / 1000) if total_slow_wave_ms is not None else None
-        light_seconds = int(total_light_ms / 1000) if total_light_ms is not None else None
-        rem_seconds = int(total_rem_ms / 1000) if total_rem_ms is not None else None
-        awake_seconds = int(total_awake_ms / 1000) if total_awake_ms is not None else None
+        deep_seconds = total_slow_wave_ms / 1000 if total_slow_wave_ms is not None else None
+        light_seconds = total_light_ms / 1000 if total_light_ms is not None else None
+        rem_seconds = total_rem_ms / 1000 if total_rem_ms is not None else None
+        awake_seconds = total_awake_ms / 1000 if total_awake_ms is not None else None
 
         # If duration is 0 but we have start/end times, calculate from timestamps
         if duration_seconds == 0 and start_time and end_time:
@@ -375,19 +375,19 @@ class Whoop247Data(Base247DataTemplate):
         rem_seconds = stages.get("rem_seconds")
 
         # Time in bed (total duration)
-        time_in_bed_minutes = normalized_sleep.get("duration_seconds", 0) // 60
+        time_in_bed_minutes = sleep_seconds_to_minutes(normalized_sleep.get("duration_seconds", 0))
 
         detail = EventRecordDetailCreate(
             record_id=sleep_id,
-            sleep_total_duration_minutes=seconds_to_minutes(deep_seconds, light_seconds, rem_seconds),
+            sleep_total_duration_minutes=sleep_seconds_to_minutes(deep_seconds, light_seconds, rem_seconds),
             sleep_time_in_bed_minutes=time_in_bed_minutes,
             sleep_efficiency_score=Decimal(str(normalized_sleep.get("efficiency_percent", 0)))
             if normalized_sleep.get("efficiency_percent") is not None
             else None,
-            sleep_deep_minutes=seconds_to_minutes(deep_seconds),
-            sleep_light_minutes=seconds_to_minutes(light_seconds),
-            sleep_rem_minutes=seconds_to_minutes(rem_seconds),
-            sleep_awake_minutes=seconds_to_minutes(stages.get("awake_seconds")),
+            sleep_deep_minutes=sleep_seconds_to_minutes(deep_seconds),
+            sleep_light_minutes=sleep_seconds_to_minutes(light_seconds),
+            sleep_rem_minutes=sleep_seconds_to_minutes(rem_seconds),
+            sleep_awake_minutes=sleep_seconds_to_minutes(stages.get("awake_seconds")),
             is_nap=normalized_sleep.get("is_nap", False),
             provider_state=normalized_sleep.get("score_state"),
         )
