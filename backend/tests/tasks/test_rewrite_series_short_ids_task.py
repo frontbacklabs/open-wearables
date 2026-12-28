@@ -19,6 +19,7 @@ from app.integrations.redis_client import get_redis_client
 from app.models import DataSource, SeriesSample, User
 from app.repositories.data_migration_repository import DataMigrationRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
+from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.series_short_id_repository import (
     BEFORE_FIRST,
     SampleKey,
@@ -329,6 +330,49 @@ class TestState:
 def queued(db: Session, mocker: MockerFixture) -> MagicMock:
     mocker.patch.object(task, "SessionLocal", return_value=nullcontext(db))
     return mocker.patch.object(task.rewrite_series_short_ids, "apply_async")
+
+
+# begin fork: detached sources (AGENTS.md rule 41)
+class TestDetachedSource:
+    def test_detaching_a_source_keeps_its_short_id(self, db: Session) -> None:
+        user = UserFactory()
+        stored_before_short_ids(db, user, "Watch", 1)
+        stored_before_short_ids(db, user, "Ring", 1)
+        numbers = text("SELECT id, short_id FROM data_source ORDER BY short_id")
+        before = db.execute(numbers).all()
+        assert [row.short_id for row in before] == [0, 1]
+
+        # Both at once: two rows without an owner may hold any numbers, equal ones included.
+        detached = DataSourceRepository().detach_sources(db, user.id)
+        db.commit()
+
+        assert set(detached) == {row.id for row in before}
+        assert db.execute(numbers).all() == before
+
+    def test_the_rewrite_finishes_past_a_detached_source_that_still_has_samples(
+        self, db: Session, queued: MagicMock
+    ) -> None:
+        leaving, staying = UserFactory(), UserFactory()
+        stored_before_short_ids(db, leaving, "Watch", 3)
+        stored_before_short_ids(db, staying, "Ring", 3)
+        gone = source_of(db, "Watch")
+        DataSourceRepository().detach_sources(db, leaving.id)
+        db.commit()
+
+        result = task.rewrite_series_short_ids()
+
+        assert result == {"finished": True, "rows": 6, "failed": 0}
+        assert not queued.called
+        assert DataMigrationRepository().is_completed(db, task.MIGRATION)
+        assert mismatched(db) == 0
+        # Without an owner there is no user number to store. The purge is about to erase these samples.
+        assert (
+            db.execute(select(SeriesSample.data_source_id).where(SeriesSample.user_short_id.is_(None))).all()
+            == [(gone,)] * 6
+        )
+
+
+# end fork: detached sources
 
 
 class TestTask:

@@ -39,8 +39,8 @@ def run(db: Session) -> Step:
     return _run
 
 
-def old_user(db: Session, created_minutes: int) -> UUID:
-    user_id = uuid4()
+def old_user(db: Session, created_minutes: int) -> str:
+    user_id = str(uuid4())
     db.execute(
         text('INSERT INTO "user" (id, created_at) VALUES (:id, :at)'),
         {"id": user_id, "at": _START + timedelta(minutes=created_minutes)},
@@ -48,7 +48,7 @@ def old_user(db: Session, created_minutes: int) -> UUID:
     return user_id
 
 
-def old_source(db: Session, user_id: UUID, created_minutes: int) -> UUID:
+def old_source(db: Session, user_id: str | None, created_minutes: int) -> UUID:
     source_id = uuid4()
     db.execute(
         text(
@@ -60,7 +60,7 @@ def old_source(db: Session, user_id: UUID, created_minutes: int) -> UUID:
     return source_id
 
 
-def short_id(db: Session, table: str, row_id: UUID) -> int:
+def short_id(db: Session, table: str, row_id: UUID | str) -> int:
     return db.execute(text(f'SELECT short_id FROM "{table}" WHERE id = :id'), {"id": row_id}).scalar_one()
 
 
@@ -87,6 +87,24 @@ class TestShortIdsMigration:
         run(upgrade)
 
         assert short_id(db, "data_source", old_source(db, user_id, 2)) == 0
+
+    # begin fork: detached sources (AGENTS.md rule 41)
+    def test_detached_sources_are_numbered_too_and_do_not_stop_the_upgrade(self, db: Session, run: Step) -> None:
+        run(downgrade)
+        user_id = old_user(db, 1)
+        owned = [old_source(db, user_id, minutes) for minutes in (2, 3)]
+        detached = [old_source(db, None, minutes) for minutes in (4, 5, 6)]
+
+        run(upgrade)
+
+        assert [short_id(db, "data_source", source_id) for source_id in owned] == [0, 1]
+        assert [short_id(db, "data_source", source_id) for source_id in detached] == [0, 1, 2]
+        owners = db.execute(text("SELECT count(*) FROM data_source WHERE user_id IS NULL")).scalar_one()
+        assert owners == len(detached)
+        # The detached ones used up none of the user's numbers.
+        assert short_id(db, "data_source", old_source(db, user_id, 7)) == 2
+
+    # end fork: detached sources
 
     def test_a_user_with_more_sources_than_short_ids_stops_the_upgrade(self, db: Session, run: Step) -> None:
         run(downgrade)

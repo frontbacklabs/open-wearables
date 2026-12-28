@@ -180,6 +180,7 @@ class TestSeriesSampleShortIds:
     def test_a_sample_of_a_source_deleted_meanwhile_fails_instead_of_vanishing(self, db: Session) -> None:
         repo = DataPointSeriesRepository(SeriesSample)
         row = repo._StagingRow(
+            owner_id=None,  # fork-provider: coros, eight_sleep, orion_sleep, throne
             data_source_id=uuid4(),
             recorded_at=datetime(2099, 1, 1, tzinfo=timezone.utc),
             zone_offset=None,
