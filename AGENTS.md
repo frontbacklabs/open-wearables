@@ -589,6 +589,12 @@ fork divergence.
     writes `external_id` and fails without the column. Remove runtime links
     only when all four providers have equivalent upstream attribution or no
     longer need it.
+    Keep `uq_data_source_user_short_id` a partial unique index (`WHERE user_id IS NOT NULL`)
+    on every sync, in `models/data_source.py` and the database (`f11911bb1228`). Upstream's
+    is a plain unique constraint (`0b1e044e76aa`). With any plain unique index on `user_id`,
+    a detach waits for running sample inserts and ends in a 503. A later upstream migration
+    that drops or changes this constraint by name fails on our index and needs adapting:
+    restore the constraint first or drop the index instead, in a fork revision before it.
 42. **Svix outage retries (Backend Engineer, FRO-9161).** Keep `send` in
     `backend/app/services/outgoing_webhooks/svix.py` propagating transport failures.
     Upstream drops events during Svix restarts. Preserve `emit_webhook_event` and
@@ -636,7 +642,7 @@ fork divergence.
     this sync must first run the migration downgrade with the same `SECRET_KEY`. Otherwise the
     older code sends ciphertext to the providers, they reject it and the connections are
     revoked. Use `buildspec.migrate.yml` with the target `bc7919069555@67de921ac7cd`:
-    `f11911aa1228` only undoes the merge revision and leaves the tokens encrypted, and `-1`
+    `f11911aa1228` only undoes `f11911bb1228` and leaves the tokens encrypted, and `-1`
     fails on a merge revision.
     Keep that job loading `SECRET_KEY`, or it cannot decrypt them. A changed `SECRET_KEY` needs
     `backend/scripts/change_secret_key.py`. Never compare these columns with a value in SQL or

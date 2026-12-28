@@ -6,6 +6,7 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.integrations.celery.tasks import rewrite_series_short_ids_task as rewrite_task
@@ -15,11 +16,15 @@ from tests.utils.migrations import load_migration
 migration = load_migration("2026_12_21_1200-0b1e044e76aa_short_ids.py")
 fill_migration = load_migration("2026_12_23_1200-bc7919069555_series_sample_fill_short_ids.py")
 
+# Fork: turns the constraint of 0b1e044e76aa into a partial index, which the test database has from the models.
+index_migration = load_migration("2026_12_28_1800-f11911bb1228_merge_heads_partial_source_short_id_index.py")
+
 Step = Callable[[Callable[[], None]], None]
 _START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def downgrade() -> None:
+    index_migration.downgrade()  # fork: 0b1e044e76aa drops the constraint by name
     fill_migration.downgrade()
     migration.downgrade()
 
@@ -27,6 +32,7 @@ def downgrade() -> None:
 def upgrade() -> None:
     migration.upgrade()
     fill_migration.upgrade()
+    index_migration.upgrade()  # fork
 
 
 @pytest.fixture
@@ -150,3 +156,54 @@ class TestFillShortIdsMigration:
         run(fill_migration.upgrade)
 
         assert rewrite_markers(db) == []
+
+
+# begin fork: partial index (AGENTS.md rule 41)
+def source_short_id_index(db: Session) -> tuple[str, bool]:
+    """The index's definition, and whether a constraint owns it."""
+    return (
+        db.execute(
+            text("""
+            SELECT pg_get_indexdef(i.oid), EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid)
+            FROM pg_class i WHERE i.oid = to_regclass('uq_data_source_user_short_id')
+        """)
+        )
+        .one()
+        ._tuple()
+    )
+
+
+def share_short_id(db: Session, source_id: UUID) -> None:
+    db.execute(text("UPDATE data_source SET short_id = 0 WHERE id = :id"), {"id": source_id})
+
+
+class TestPartialIndexMigration:
+    def test_upgrade_makes_it_partial_and_keeps_a_users_numbers_unique(self, db: Session, run: Step) -> None:
+        run(index_migration.downgrade)
+
+        run(index_migration.upgrade)
+
+        definition, constraint = source_short_id_index(db)
+        assert definition.startswith("CREATE UNIQUE INDEX")
+        assert definition.endswith("(user_id, short_id) WHERE (user_id IS NOT NULL)")
+        assert not constraint
+        user_id = old_user(db, 1)
+        old_source(db, user_id, 2)
+        second = old_source(db, user_id, 3)
+        with pytest.raises(IntegrityError, match="uq_data_source_user_short_id"), db.begin_nested():
+            share_short_id(db, second)
+
+    def test_downgrade_restores_the_constraint_with_equal_numbers_detached(self, db: Session, run: Step) -> None:
+        sources = [old_source(db, old_user(db, minutes), minutes) for minutes in (1, 2)]
+        db.execute(text("UPDATE data_source SET user_id = NULL WHERE id = ANY(:ids)"), {"ids": sources})
+        assert [short_id(db, "data_source", source_id) for source_id in sources] == [0, 0]
+
+        run(index_migration.downgrade)
+
+        definition, constraint = source_short_id_index(db)
+        assert definition.endswith("(user_id, short_id)")
+        assert constraint
+        assert [short_id(db, "data_source", source_id) for source_id in sources] == [0, 0]
+
+
+# end fork: partial index

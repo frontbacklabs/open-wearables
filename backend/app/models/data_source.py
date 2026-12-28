@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import Index, UniqueConstraint, text
+from sqlalchemy import Index, text
 from sqlalchemy.orm import Mapped
 
 from app.database import BaseDbModel
@@ -28,7 +28,15 @@ class DataSource(BaseDbModel):
         # which Postgres does not index for you. Without it, deleting a user_connection
         # sequentially scans this table.
         Index("ix_data_source_user_connection_id", "user_connection_id"),
-        UniqueConstraint("user_id", "short_id", name="uq_data_source_user_short_id"),
+        # Partial (fork, AGENTS.md rule 41): with a plain unique index or constraint on user_id, a detach
+        # waits for running sample inserts.
+        Index(
+            "uq_data_source_user_short_id",
+            "user_id",
+            "short_id",
+            unique=True,
+            postgresql_where=text("user_id IS NOT NULL"),
+        ),
         Index(
             "uq_data_source_device",
             "user_id",
