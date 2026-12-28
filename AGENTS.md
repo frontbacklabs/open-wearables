@@ -618,6 +618,17 @@ fork divergence.
     `SeriesAggregateRepository.stale_edge_day` in `_period_timeseries`: a day that holds none
     of the requested series must not be a page edge, or paging stops at it with no cursor.
     Candidate for upstreaming.
+49. **Garmin export import route (FRO-11976).** Keep `POST /api/v1/providers/garmin/import`
+    (`import_garmin_export` in `backend/app/api/routes/v1/garmin_import.py`, included in
+    `v1/__init__.py`). It lets a server with an API key queue a user's own Garmin export
+    through `GarminWebhookHandler.dispatch`, because the webhook needs a callback token that
+    only Garmin should hold. Keep `EXPORT_IMPORT_TYPES` in `providers/garmin/webhook_handler.py`
+    written out and closed to lifecycle events (`deregistrations`, `userPermissionsChange`) and
+    `activityFiles`: otherwise an API key could revoke connections or make the worker download
+    from a submitted URL. Keep `/webhooks` out of the path, as load balancers may publish those
+    paths. Keep `IMPORT_MARKER_KEY`, set only by `dispatch(is_import=True)`, making
+    `process_payload` skip backfill marking, chaining and `last_synced_at`: otherwise an old
+    record hides data Garmin still has to send. Candidate for upstreaming.
 45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
     Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
     in `backend/app/database.py` and `backend/migrations/env.py`. Keep `describe_error`,

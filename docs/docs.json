@@ -269,7 +269,8 @@
             "pages": [
               "POST /api/v1/providers/{provider}/users/{user_id}/sync",
               "GET /api/v1/providers/garmin/users/{user_id}/backfill/status",
-              "POST /api/v1/providers/{provider}/users/{user_id}/sync/historical"
+              "POST /api/v1/providers/{provider}/users/{user_id}/sync/historical",
+              "POST /api/v1/providers/garmin/import"
             ]
           },
           {
