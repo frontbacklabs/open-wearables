@@ -77,6 +77,7 @@ from app.utils.sleep_overlap import (
     StoredSleep,
     counted_shares,
     standing_deliveries,
+    weighted_sum,
     weighted_total,
 )
 
@@ -1765,7 +1766,8 @@ class EventRecordRepository(
             if mains := overlapping.get((group_of(row), False)):
                 weighted, weight = EventRecordRepository._efficiency_sums(mains, lambda score: 0 <= score <= 100)
                 changes = {
-                    "total_duration": weighted_total((s.asleep_seconds, share) for s, share in mains),
+                    # Exact: rounded to a second here, it could round up again to the minute
+                    "total_duration": weighted_sum((s.asleep_seconds, share) for s, share in mains),
                     "time_in_bed_minutes": weighted_total((s.sleep_time_in_bed_minutes, share) for s, share in mains),
                     "deep_minutes": weighted_total((s.sleep_deep_minutes, share) for s, share in mains),
                     "light_minutes": weighted_total((s.sleep_light_minutes, share) for s, share in mains),
@@ -1776,7 +1778,7 @@ class EventRecordRepository(
                 }
             if naps := overlapping.get((group_of(row), True)):
                 changes["nap_count"] = sum(share > 0 for _, share in naps)
-                changes["nap_duration"] = weighted_total((s.duration_seconds, share) for s, share in naps) or 0
+                changes["nap_duration"] = weighted_sum((s.duration_seconds, share) for s, share in naps) or 0
             counted.append(SimpleNamespace(**{**row._mapping, **changes}) if changes else row)
         return counted
 

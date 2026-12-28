@@ -52,10 +52,17 @@ def counted_shares(sessions: Iterable[SleepSpan]) -> dict[UUID, Fraction]:
     return shares
 
 
-def weighted_total(values: Iterable[tuple[int | None, Fraction]]) -> int | None:
-    """Sum of the values by their session's share, rounded half up once; None when no counted session has one."""
+def weighted_sum(values: Iterable[tuple[int | None, Fraction]]) -> Fraction | None:
+    """Exact sum of the values by their session's share, for seconds that are still to become minutes; None when
+    no counted session has one."""
     counted = [value * share for value, share in values if value is not None and share > 0]
-    return int(sum(counted, Fraction(0)) + Fraction(1, 2)) if counted else None
+    return sum(counted, Fraction(0)) if counted else None
+
+
+def weighted_total(values: Iterable[tuple[int | None, Fraction]]) -> int | None:
+    """``weighted_sum`` rounded half up once, to the unit of the values."""
+    total = weighted_sum(values)
+    return None if total is None else int(total + Fraction(1, 2))
 
 
 # ----------------------------------------------------------------------------

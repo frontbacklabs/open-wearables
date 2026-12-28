@@ -173,6 +173,30 @@ def test_overlapping_naps_count_once_and_never_against_the_night(db: Session, us
     assert [s["is_nap"] for s in row["sessions"]] == [False, True, True]
 
 
+@pytest.mark.parametrize(
+    ("extra_seconds", "minutes"),
+    [
+        (14.5, 180),  # 29 seconds together
+        (14.8, 180),  # 29.6: not to 30 seconds first and then up to a minute
+        (15, 181),  # half a minute together, though neither part reaches it
+        (20, 181),
+    ],
+)
+def test_counted_seconds_round_once_to_the_nearest_minute(
+    db: Session, user: User, source: DataSource, extra_seconds: float, minutes: int
+) -> None:
+    """A three-hour session, and two that add only the seconds before its start and after its end."""
+    extra = extra_seconds / 3600
+    for start, is_nap in ((2, False), (14, True)):
+        sleep(db, source, start, start + 3, is_nap=is_nap)
+        sleep(db, source, start - extra, start + 1, is_nap=is_nap)
+        sleep(db, source, start + 2, start + 3 + extra, is_nap=is_nap)
+
+    row = summary(db, user)
+
+    assert (row["total_duration_minutes"], row["nap_duration_minutes"]) == (minutes, minutes)
+
+
 def test_copies_from_another_device_are_another_group(db: Session, user: User, source: DataSource) -> None:
     """One of the two is picked for the night, and neither reduces the other."""
     twin = DataSourceFactory(user=user, provider=ProviderName.GARMIN, source="garmin", device_model="Invented 2")
@@ -210,7 +234,7 @@ def test_without_overlap_everything_reads_as_before(db: Session, user: User, sou
         "awake_minutes": 7,
         "efficiency_percent": (91 * 14400 + 85 * 12780) / 27180,
         "nap_count": 1,
-        "nap_duration_minutes": 30,
+        "nap_duration_minutes": 31,
         "sessions": [
             {
                 "start_time": at(start),
@@ -223,7 +247,7 @@ def test_without_overlap_everything_reads_as_before(db: Session, user: User, sou
                 if is_nap
                 else [{"stage": "light", "start_time": at(start).isoformat(), "end_time": at(end).isoformat()}],
             }
-            for start, end, minutes, is_nap in ((0, 4, 229, False), (4, 7.55, 200, False), (16, 16.51, 30, True))
+            for start, end, minutes, is_nap in ((0, 4, 229, False), (4, 7.55, 200, False), (16, 16.51, 31, True))
         ],
         "avg_hr": 52.0,
         "resting_hr": None,
