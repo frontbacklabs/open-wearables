@@ -324,20 +324,6 @@ class TestRepair:
 
         assert snapshot(sessions, "event_record_aggregate") == before
 
-    def test_a_row_overwritten_by_its_neighbour_has_a_copy(self, sessions: Sessions, seeding: Session) -> None:
-        """BEFORE at -10:00 and DAY at +14:00 start at the same instant, so they share a key."""
-        source_id = DataSourceFactory().id
-        seeding.commit()
-        add_samples(seeding, source_id, {at(12, BEFORE): 5}, "-10:00")
-        add_samples(seeding, source_id, {at(1): 7}, "+14:00")
-        add_row(seeding, source_id, BEFORE, [5], "-10:00")
-        add_row(seeding, source_id, DAY, [7, 7], "+13:00")
-
-        repair_series_aggregates()
-
-        steps = get_series_type_id(STEPS)
-        assert copies(sessions) == {(steps, DAY): (True, True, False), (steps, BEFORE): (True, False, False)}
-
     def test_tells_consumers_and_queues_recent_days_for_the_merge(
         self, sessions: Sessions, seeding: Session, mocker: MockerFixture
     ) -> None:
@@ -358,6 +344,235 @@ class TestRepair:
             ((user_id, 1), options),
         ]
         assert rollup_queue.pop_reconcile_days(10) == [(user_id, recent)]
+
+
+def seed_shared_key(db: Session, source_id: UUID, day: date = DAY) -> None:
+    """``day`` is too high and, recalculated at +14:00, starts at the same instant as the right row of the day before
+    at -10:00: the two would share a key."""
+    add_samples(db, source_id, {at(12, day - timedelta(days=1)): 5}, "-10:00")
+    add_samples(db, source_id, {at(1, day): 7}, "+14:00")
+    add_row(db, source_id, day - timedelta(days=1), [5], "-10:00")
+    add_row(db, source_id, day, [7, 7], "+13:00")
+
+
+class TestSharedKey:
+    """Two neighbouring days whose offsets are 24 hours apart share a key: one must never replace the other."""
+
+    @pytest.fixture
+    def source_id(self, seeding: Session) -> UUID:
+        source_id = DataSourceFactory().id
+        seeding.commit()
+        return source_id
+
+    @pytest.mark.parametrize("neighbour", ["live", "frozen"])
+    def test_a_day_that_would_replace_its_neighbour_stays(
+        self, sessions: Sessions, seeding: Session, source_id: UUID, mocker: MockerFixture, neighbour: str
+    ) -> None:
+        seed_shared_key(seeding, source_id)
+        if neighbour == "frozen":
+            seeding.query(SeriesSample).filter_by(data_source_id=source_id, zone_offset="-10:00").delete()
+            seeding.merge(ArchivalSetting(id=1, rollup_enabled=True, deleted_before=DAY))
+            seeding.commit()
+        before = snapshot(sessions)
+        warning = mocker.patch.object(series_aggregate_repair.logger, "warning")
+
+        result = repair_series_aggregates()
+
+        assert (counts(result), result["blocked"], result["failed"]) == ({"sources": 1}, 1, 0)
+        assert snapshot(sessions) == before
+        assert copies(sessions) == {}
+        assert warning.call_args.kwargs == {"data_source_id": str(source_id), "day": DAY.isoformat()}
+        assert is_done(sessions)
+        assert repair_series_aggregates()["skipped"] == "done"
+
+    def test_of_two_wrong_neighbours_one_is_repaired(
+        self, sessions: Sessions, seeding: Session, source_id: UUID
+    ) -> None:
+        seed_shared_key(seeding, source_id)
+        # The day before is wrong too, under another key.
+        before_row = seeding.query(SeriesAggregate).filter_by(zone_offset="-10:00")
+        before_row.delete()
+        add_row(seeding, source_id, BEFORE, [5, 5], "-09:00")
+
+        result = repair_series_aggregates()
+
+        assert (counts(result), result["blocked"]) == ({"high": 1, "sources": 1}, 1)
+        steps = get_series_type_id(STEPS)
+        with sessions() as db:
+            assert rows_of(db, source_id) == {(steps, BEFORE): (1, 5), (steps, DAY): (2, 7)}
+        assert copies(sessions) == {(steps, BEFORE): (True, True, False)}
+        assert is_done(sessions)
+
+    def test_other_wrong_days_of_the_range_are_repaired(
+        self, sessions: Sessions, seeding: Session, source_id: UUID
+    ) -> None:
+        seed_shared_key(seeding, source_id)
+        for day in (DAY + timedelta(days=2), DAY + timedelta(days=3)):
+            add_samples(seeding, source_id, {at(14, day): 9})
+            add_row(seeding, source_id, day, [9, 9], WEST)
+
+        result = repair_series_aggregates()
+
+        assert (counts(result), result["days"], result["blocked"]) == ({"high": 2, "sources": 1}, 2, 1)
+        with sessions() as db:
+            wrong = {key for key, row in rows_of(db, source_id).items() if row != samples_of(db, source_id)[key]}
+            assert wrong == {(get_series_type_id(STEPS), DAY)}
+
+    def test_the_key_of_an_emptied_row_is_free(self, sessions: Sessions, seeding: Session, source_id: UUID) -> None:
+        """The samples left DAY for the day before, whose new row starts where the emptied one did."""
+        add_samples(seeding, source_id, {at(11, BEFORE): 5, at(12, BEFORE): 6}, "-10:00")
+        add_row(seeding, source_id, DAY, [5, 6], "+14:00")
+        add_row(seeding, source_id, BEFORE, [5], WEST)
+        before = snapshot(sessions)
+
+        result = repair_series_aggregates()
+
+        assert (counts(result), result["blocked"]) == ({"low": 1, "emptied": 1, "sources": 1}, 0)
+        with sessions() as db:
+            assert rows_of(db, source_id) == samples_of(db, source_id)
+        assert _script.restore(dry_run=False)["skipped"] == 0
+        assert snapshot(sessions) == before
+
+    def test_restore_undoes_a_day_that_took_the_key_another_gave_up(
+        self, sessions: Sessions, seeding: Session, source_id: UUID
+    ) -> None:
+        add_samples(seeding, source_id, {at(12, BEFORE): 5}, "-10:00")
+        add_samples(seeding, source_id, {at(1): 7}, "+13:00")
+        add_row(seeding, source_id, BEFORE, [5, 5], "+00:00")
+        add_row(seeding, source_id, DAY, [7, 7], "+14:00")
+        before = snapshot(sessions)
+        assert counts(repair_series_aggregates()) == {"high": 2, "sources": 1}
+
+        done = _script.restore(dry_run=False)
+
+        assert (done["restored"], done["skipped"]) == (2, 0)
+        assert snapshot(sessions) == before
+
+    def test_restore_brings_back_every_row_of_a_source_with_all_kinds(
+        self, sessions: Sessions, seeding: Session
+    ) -> None:
+        source_id = seed_wrong_days(seeding)
+        seed_shared_key(seeding, source_id, AFTER + timedelta(days=2))
+        before = snapshot(sessions)
+        result = repair_series_aggregates()
+        assert (counts(result), result["blocked"]) == (WRONG, 1)
+        assert snapshot(sessions) != before
+
+        assert _script.restore(dry_run=False)["skipped"] == 0
+
+        assert snapshot(sessions) == before
+
+
+class TestSlowRanges:
+    @pytest.fixture
+    def time_out(self, mocker: MockerFixture) -> Callable[[Callable[[UUID, list[date]], bool]], list[list[date]]]:
+        """Make finding these ranges hit a real statement timeout; returns every range asked for."""
+        wrong_rows = series_aggregate_repair._repo.wrong_rows
+
+        def install(slow: Callable[[UUID, list[date]], bool]) -> list[list[date]]:
+            asked: list[list[date]] = []
+
+            def find(db: Session, source_id: UUID, days: list[date]) -> Any:
+                asked.append(days)
+                if slow(source_id, days):
+                    db.execute(text("SET LOCAL statement_timeout = '5ms'"))
+                    db.execute(text("SELECT pg_sleep(5)"))
+                return wrong_rows(db, source_id, days)
+
+            mocker.patch.object(series_aggregate_repair._repo, "wrong_rows", side_effect=find)
+            return asked
+
+        return install
+
+    # The first find reads four days; the one under the locks only the two wrong ones.
+    @pytest.mark.parametrize("slow_days", [4, 2], ids=["first find", "find under the locks"])
+    def test_a_range_that_times_out_is_done_a_day_at_a_time(
+        self, sessions: Sessions, seeding: Session, time_out: Callable[..., Any], slow_days: int
+    ) -> None:
+        source_id = seed_wrong_days(seeding)
+        # In the same range: kept, and counted once however often the range is read.
+        add_row(seeding, source_id, AFTER + timedelta(days=1), [1, 2])
+        slow_days += slow_days == 4
+        asked = time_out(lambda _, days: len(days) == slow_days)
+        found = _script.dry_run_repair()
+
+        result = repair_series_aggregates()
+
+        names = ("high", "low", "emptied", "kept", "sources", "failed")
+        expected = {**WRONG, "kept": 1, "failed": 0}
+        assert {name: result[name] for name in names} == expected
+        assert {name: found[name] for name in names} == expected
+        assert result["days"] == 2
+        assert sum(len(days) == slow_days for days in asked) == (2 if slow_days == 5 else 1)
+        assert is_done(sessions)
+        assert rollup_queue.take_lock() is not None
+        with sessions() as db:
+            stored = rows_of(db, source_id)
+            stored.pop((get_series_type_id(STEPS), AFTER + timedelta(days=1)))
+            assert stored == samples_of(db, source_id)
+
+    def test_a_day_that_always_times_out_fails_its_source_only(
+        self, sessions: Sessions, seeding: Session, time_out: Callable[..., Any], mocker: MockerFixture
+    ) -> None:
+        first, second = sorted([seed_wrong_days(seeding), seed_wrong_days(seeding)])
+        time_out(lambda source_id, days: source_id == first and DAY in days)
+        error = mocker.patch.object(series_aggregate_repair.logger, "error")
+
+        assert _script.dry_run_repair()["failed"] == 1
+        result = repair_series_aggregates()
+
+        assert result["failed"] == 1
+        assert error.call_args.kwargs["error_type"] == "QueryCanceled"
+        assert not is_done(sessions)
+        with sessions() as db:
+            assert rows_of(db, second) == samples_of(db, second)
+            steps = get_series_type_id(STEPS)
+            assert rows_of(db, first)[(steps, DAY)] != samples_of(db, first)[(steps, DAY)]
+
+    def test_another_error_is_not_tried_again(
+        self, sessions: Sessions, seeding: Session, mocker: MockerFixture
+    ) -> None:
+        seed_wrong_days(seeding)
+        find = mocker.patch.object(
+            series_aggregate_repair._repo, "wrong_rows", side_effect=lambda db, *_: db.execute(text("SELECT 1 / 0"))
+        )
+
+        assert repair_series_aggregates()["failed"] == 1
+
+        find.assert_called_once()
+
+    def test_a_run_resumes_inside_a_slow_range(
+        self,
+        sessions: Sessions,
+        seeding: Session,
+        time_out: Callable[..., Any],
+        mocker: MockerFixture,
+        next_run: Any,
+    ) -> None:
+        mocker.patch.object(repair_series_aggregates_task, "_BUDGET_SECONDS", 0)
+        source_id = seed_wrong_days(seeding)
+        time_out(lambda _, days: len(days) > 1)
+
+        results = [repair_series_aggregates()]
+        positions = []
+        while not results[-1]["finished"]:
+            assert len(results) < 7
+            position = next_run.call_args.kwargs["kwargs"]
+            positions.append((position["source_id"], position["day"]))
+            results.append(repair_series_aggregates(**position))
+
+        # The first run did one day; each later one the next.
+        days = [BEFORE, DAY, AFTER]
+        assert positions[:3] == [(str(source_id), day.isoformat()) for day in days]
+        assert {name: sum(r[name] for r in results) for name in ("high", "low", "emptied", "failed")} == {
+            "high": 1,
+            "low": 1,
+            "emptied": 1,
+            "failed": 0,
+        }
+        assert is_done(sessions)
+        with sessions() as db:
+            assert rows_of(db, source_id) == samples_of(db, source_id)
 
 
 class TestLeftAlone:
@@ -662,6 +877,7 @@ class TestDryRun:
         out = capsys.readouterr().out
         assert "2 too high, 2 too low, 2 emptied days to delete; 1 emptied days left" in out
         assert "2 with wrong totals, 0 failed" in out
+        assert "counts it as blocked" in out
         assert str(source_id) not in out
         result = repair_series_aggregates()
         names = ("high", "low", "emptied", "kept", "sources", "failed")

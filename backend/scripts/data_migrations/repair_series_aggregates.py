@@ -42,7 +42,9 @@ def dry_run_repair() -> Counter[str]:
     print(
         f"Would repair daily totals: {done['high']} too high, {done['low']} too low, {done['emptied']} emptied days "
         f"to delete; {done['kept']} emptied days left as they are. "
-        f"Sources: {done['sources']} with wrong totals, {done['failed']} failed.\n\nDry run: no changes made."
+        f"Sources: {done['sources']} with wrong totals, {done['failed']} failed.\n"
+        "The repair leaves a wrong day as it is, and counts it as blocked, if correcting it would replace the total of "
+        "another day. This count can't tell which those are.\n\nDry run: no changes made."
     )
     return done
 

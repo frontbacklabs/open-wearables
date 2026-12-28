@@ -16,8 +16,9 @@ from app.models import DataSource
 from app.repositories.local_day import OFFSET_REACH, sample_day_sql, utc_midnight
 from app.repositories.series_reconcile_repository import NOT_RECONCILED_SOURCE
 
-# A statement reads at most 31 days of samples: these local days and the 14 hours an offset reaches either side.
-MAX_DAYS_PER_RANGE = 29
+# Local days one statement reads, with the 14 hours an offset reaches either side. Few, because a busy source's samples
+# are scattered over the table, and reading them uncached has to end within the statement timeout.
+MAX_DAYS_PER_RANGE = 7
 
 _SAMPLE_DAY = sample_day_sql("s")
 _ROW_DAY = "((a.period_start AT TIME ZONE 'UTC') + a.zone_offset::interval)::date"
@@ -83,7 +84,7 @@ _DELETE_OLD_COPIES = text("""
 _SOURCES_TO_RESTORE = text(
     "SELECT DISTINCT data_source_id FROM series_aggregate_repair WHERE restored_at IS NULL ORDER BY data_source_id"
 )
-# Latest repair first. Within one, rows that were added go before the ones they replaced come back.
+# Latest repair first. Within one, added rows go first: they can hold the key of a row deleted from the day beside.
 _COPIES_TO_RESTORE = text("""
     SELECT id, local_day FROM series_aggregate_repair
     WHERE data_source_id = :source_id AND restored_at IS NULL
@@ -136,7 +137,7 @@ _MARK_RESTORED = text("UPDATE series_aggregate_repair SET restored_at = now() WH
 
 
 class Kind(StrEnum):
-    """How a day row differs from its samples."""
+    """How a day row differs from its samples; BLOCKED counts days instead."""
 
     HIGH = "high"
     LOW = "low"
@@ -144,6 +145,8 @@ class Kind(StrEnum):
     EMPTIED = "emptied"
     # No sample is left on the day and they can't be seen to have moved: the row stays.
     KEPT = "kept"
+    # A wrong day left as it was: correcting it would replace the row of another day.
+    BLOCKED = "blocked"
 
 
 class FoundRow(NamedTuple):
@@ -181,8 +184,8 @@ class SeriesAggregateRepairRepository:
         return [FoundRow(row.id, row.day, Kind(row.kind)) for row in rows]
 
     def day_rows(self, db: DbSession, source_id: UUID, days: Iterable[date], lock: bool = False) -> list[DayRow]:
-        """Whole copies of the computed rows of these days and the days beside them: a row's key is its start, which
-        two neighbouring days share when their offsets are a day apart."""
+        """Whole copies of the computed rows of these days and the days beside them. A row's key is its start, which two
+        neighbouring days share when their offsets are a day apart, so writing one day can replace the other's row."""
         around = sorted({day + timedelta(days=step) for day in days for step in (-1, 0, 1)})
         rows = db.execute(_LOCK_DAY_ROWS if lock else _READ_DAY_ROWS, _range(source_id, around))
         return [DayRow(row.id, row.type_id, row.day, row.copy) for row in rows]
