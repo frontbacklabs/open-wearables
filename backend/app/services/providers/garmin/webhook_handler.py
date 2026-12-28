@@ -74,6 +74,29 @@ WELLNESS_TYPES: list[str] = [
     "activityFiles",
 ]
 
+#: Types the API-key import route accepts. Written out so a type added to the webhook is not opened to
+#: imports unseen. ``activityFiles`` stays out because its ``callbackURL`` makes the worker download from
+#: it, and lifecycle events (``deregistrations``, ``userPermissionsChange``) may come from Garmin only.
+EXPORT_IMPORT_TYPES: frozenset[str] = frozenset(
+    {
+        "activities",
+        "moveIQActivities",
+        "sleeps",
+        "hrv",
+        "stressDetails",
+        "allDayRespiration",
+        "pulseox",
+        "bloodPressures",
+        "bodyComps",
+        "userMetrics",
+        "skinTemp",
+        "healthSnapshot",
+        "epochs",
+        "mct",
+        "dailies",
+    }
+)
+
 
 #: Prints the full callback URL, token included. Run it in the backend directory or container.
 WEBHOOK_URL_COMMAND = "uv run python scripts/garmin_webhook_url.py"
