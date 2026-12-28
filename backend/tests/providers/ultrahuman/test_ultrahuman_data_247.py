@@ -220,6 +220,37 @@ class TestUltrahumanSleepData:
         assert detail.sleep_deep_minutes == 0
         assert detail.sleep_total_duration_minutes == 390
 
+    def test_the_total_keeps_the_fraction_of_each_stage(self, mocker: MockerFixture, db: Session) -> None:
+        mock_event = mocker.patch("app.services.providers.ultrahuman.data_247.event_record_service", autospec=True)
+        data_247 = self._data_247()
+        raw_sleep = {
+            **self._NIGHT,
+            "sleep_stages": [
+                {"type": "deep_sleep", "stage_time": 6000.5},
+                {"type": "light_sleep", "stage_time": 14400.5},
+                {"type": "rem_sleep", "stage_time": 3629.5},
+            ],
+        }
+
+        normalized = data_247.normalize_sleep(raw_sleep, UserFactory().id)
+        data_247.save_sleep_data(db, normalized["user_id"], normalized)
+
+        assert mock_event.create_or_merge_sleep.call_args[0][3].sleep_total_duration_minutes == 401
+
+    def test_inferred_total_is_rounded_once_from_seconds(self, mocker: MockerFixture, db: Session) -> None:
+        mock_event = mocker.patch("app.services.providers.ultrahuman.data_247.event_record_service", autospec=True)
+        data_247 = self._data_247()
+        raw_sleep = {**self._NIGHT, "sleep_stages": [{"type": "awake", "stage_time": 1830}]}
+
+        normalized = data_247.normalize_sleep(raw_sleep, UserFactory().id)
+        data_247.save_sleep_data(db, normalized["user_id"], normalized)
+
+        detail = mock_event.create_or_merge_sleep.call_args[0][3]
+        assert detail.sleep_time_in_bed_minutes == 420
+        assert detail.sleep_awake_minutes == 31
+        # 420 - 30.5 = 389.5 minutes
+        assert detail.sleep_total_duration_minutes == 390
+
     def test_save_sleep_without_stages_takes_time_in_bed_as_total(self, mocker: MockerFixture, db: Session) -> None:
         mock_event = mocker.patch("app.services.providers.ultrahuman.data_247.event_record_service", autospec=True)
         data_247 = self._data_247()

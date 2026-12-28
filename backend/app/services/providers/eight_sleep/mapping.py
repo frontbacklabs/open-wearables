@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from app.schemas.providers.eight_sleep import Interval, SleepSession
 from app.services.providers.eight_sleep.coverage import SERIES
 from app.services.providers.mcp_common.sleep import Night, Session, local, timezone
+from app.utils.conversion import sleep_seconds_to_minutes
 
 
 def account_zone(status: dict[str, Any]) -> ZoneInfo | None:
@@ -48,8 +49,14 @@ def map_day(raw: dict[str, Any]) -> Night:
             continue
         session = Session(str(parsed.session_id), start, end, parsed.is_nap, parsed.efficiency)
         if parsed.sleep_duration_seconds is not None:
-            session.asleep_minutes = round(parsed.sleep_duration_seconds / 60)
-        session.minutes = {k: round(v / 60) for k, v in (parsed.stage_durations or {}).items() if v is not None}
+            session.asleep_minutes = sleep_seconds_to_minutes(parsed.sleep_duration_seconds)
+        elif parsed.stage_durations:
+            asleep = [parsed.stage_durations.get(stage) for stage in ("deep", "light", "rem")]
+            if None not in asleep:
+                session.asleep_minutes = sleep_seconds_to_minutes(*asleep)
+        for stage, seconds in (parsed.stage_durations or {}).items():
+            if (minutes := sleep_seconds_to_minutes(seconds)) is not None:
+                session.minutes[stage] = minutes
         for stage in item.get("stages") or []:
             try:
                 interval = Interval.model_validate(stage)

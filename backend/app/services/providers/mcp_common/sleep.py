@@ -47,6 +47,7 @@ from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.sleep_naps import SleepWindow, find_naps
 from app.services.timeseries_service import timeseries_service
 from app.utils.context import sync_run_var
+from app.utils.conversion import sleep_seconds_to_minutes
 from app.utils.dates import local_date, offset_of
 
 
@@ -91,13 +92,13 @@ class Session:
         self, user_id: str, provider: str, display_name: str
     ) -> tuple[EventRecordCreate, EventRecordDetailCreate]:
         start, end = self.start.astimezone(UTC), self.end.astimezone(UTC)
-        duration = int((end - start).total_seconds())
+        elapsed_seconds = (end - start).total_seconds()
         record = EventRecordCreate(
             id=uuid4(),
             category=EventCategory.SLEEP,
             type="sleep_session",
             source_name=display_name,
-            duration_seconds=duration,
+            duration_seconds=int(elapsed_seconds),
             start_datetime=start,
             end_datetime=end,
             external_id=self.external_id,
@@ -108,7 +109,7 @@ class Session:
         seconds: dict[str, float] = {}
         for stage in self.stages:
             seconds[stage.stage] = seconds.get(stage.stage, 0) + (stage.end_time - stage.start_time).total_seconds()
-        minutes = {key: round(value / 60) for key, value in seconds.items()} | self.minutes
+        minutes = {key: sleep_seconds_to_minutes(value) for key, value in seconds.items()} | self.minutes
         asleep = self.asleep_minutes
         # Complete timelines also describe nights with zero REM or deep sleep.
         cursor = start
@@ -123,10 +124,10 @@ class Session:
         if asleep is None and {"deep", "light", "rem"} <= self.minutes.keys():
             asleep = sum(self.minutes[k] for k in ("deep", "light", "rem"))
         elif asleep is None and cursor == end:
-            asleep = round((duration - seconds.get("awake", 0)) / 60)
+            asleep = sleep_seconds_to_minutes(elapsed_seconds - seconds.get("awake", 0))
         detail = EventRecordDetailCreate(
             record_id=record.id,
-            sleep_time_in_bed_minutes=duration // 60,
+            sleep_time_in_bed_minutes=sleep_seconds_to_minutes(elapsed_seconds),
             sleep_total_duration_minutes=asleep,
             sleep_efficiency_score=self.efficiency,
             sleep_deep_minutes=minutes.get("deep"),
