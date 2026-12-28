@@ -1,0 +1,276 @@
+"""One-off, undoable repair of computed daily totals that don't match the samples stored now (fork, rule 51).
+
+Re-sending a sample with a corrected offset can move it to a neighbouring local day. The day it left used to keep its
+old total, so both days counted the sample. New writes are fixed; this repairs the rows stored before. Samples are
+only read, and every changed row is copied to series_aggregate_repair in the same transaction.
+"""
+
+import time
+from collections import Counter
+from collections.abc import Callable, Iterator
+from datetime import date, timedelta
+from itertools import batched
+from typing import NamedTuple
+from uuid import UUID
+
+from app.config import settings
+from app.database import DbSession
+from app.integrations import rollup_queue
+from app.repositories.archival_repository import ArchivalSettingRepository
+from app.repositories.series_aggregate_repair_repository import (
+    MAX_DAYS_PER_RANGE,
+    FoundRow,
+    Kind,
+    SeriesAggregateRepairRepository,
+)
+from app.repositories.series_rollup_repository import SeriesRollupRepository
+from app.services.sync_status_service import emit_data_changed
+from app.utils.structured_logging import get_logger
+
+logger = get_logger(__name__)
+
+# How long a fix waits for the rollup to finish before the run ends, and how often it looks.
+LOCK_WAIT_SECONDS = 100.0
+_LOCK_POLL_SECONDS = 1.0
+_SOURCES_PER_QUERY = 100
+# Saved copies put back per transaction: each reads a day of samples.
+_RESTORES_PER_COMMIT = 50
+COPY_AGE = timedelta(days=30)
+_OLD_COPIES_PER_COMMIT = 1000
+
+_repo = SeriesAggregateRepairRepository()
+_rollup_repo = SeriesRollupRepository()
+
+
+class RollupBusyError(Exception):
+    """Another rollup held the lock for longer than a fix waits."""
+
+
+class Position(NamedTuple):
+    """Where a run goes on: after the last finished data source, or inside the one it stopped in."""
+
+    after: UUID | None = None
+    # A source checked up to, but not including, this day. The days before it are right, and stay so.
+    source_id: UUID | None = None
+    day: date | None = None
+
+
+class RepairRun(NamedTuple):
+    position: Position
+    # Rows by Kind, "days" changed, "sources" with wrong rows and those that "failed".
+    done: Counter[str]
+    finished: bool
+
+
+def repair_sources(
+    db: DbSession,
+    start: Position,
+    budget_seconds: float,
+    keep_alive: Callable[[], bool] = lambda: True,
+    dry_run: bool = False,
+) -> RepairRun:
+    """Repair the data sources from ``start`` on, up to a month of a source's days at a time, until the budget is
+    spent, the lock is lost or the rollup stays busy. A run does at least one range of days, so even a source too large
+    for one run gets done.
+
+    A failing source is rolled back, logged and counted under "failed". A dry run only finds and counts.
+    """
+    deadline = time.monotonic() + budget_seconds
+    done: Counter[str] = Counter()
+    after = start.after
+    stepped = False
+    while batch := _repo.sources(db, after, _SOURCES_PER_QUERY):
+        db.rollback()
+        for source_id in batch:
+            counts: Counter[str] = Counter()
+            reached: date | None = None
+            stopped = False
+            try:
+                first_day = start.day if source_id == start.source_id else None
+                for days in _day_ranges(db, source_id, first_day):
+                    reached = days[0]
+                    if stepped and (time.monotonic() >= deadline or not keep_alive()):
+                        stopped = True
+                        break
+                    stepped = True
+                    counts += _repair_range(db, source_id, days, dry_run)
+            except RollupBusyError:
+                stopped = True
+            except Exception as exc:
+                db.rollback()
+                counts["failed"] = 1
+                # The type alone: an error's text can hold values.
+                logger.error(
+                    "Failed to repair daily totals of a data source",
+                    data_source_id=str(source_id),
+                    error_type=type(getattr(exc, "orig", None) or exc).__name__,
+                    alert=True,
+                )
+            if any(counts[kind] for kind in (Kind.HIGH, Kind.LOW, Kind.EMPTIED)):
+                counts["sources"] = 1
+                if not dry_run:
+                    logger.info(
+                        "Repaired daily totals of a data source",
+                        data_source_id=str(source_id),
+                        days=counts["days"],
+                        **{str(kind): counts[kind] for kind in Kind},
+                    )
+            done += counts
+            if stopped:
+                return RepairRun(Position(after, source_id, reached), done, False)
+            after = source_id
+            if time.monotonic() >= deadline or not keep_alive():
+                return RepairRun(Position(after), done, False)
+    db.rollback()
+    return RepairRun(Position(after), done, True)
+
+
+def _day_ranges(db: DbSession, source_id: UUID, first_day: date | None) -> Iterator[list[date]]:
+    """The days the source has computed rows for, from ``first_day`` on, in ranges one statement can read."""
+    days = _repo.row_days(db, source_id)
+    db.rollback()
+    found: list[date] = []
+    for day in days:
+        if first_day is not None and day < first_day:
+            continue
+        if found and (day - found[0]).days >= MAX_DAYS_PER_RANGE:
+            yield found
+            found = []
+        found.append(day)
+    if found:
+        yield found
+
+
+def _repair_range(db: DbSession, source_id: UUID, days: list[date], dry_run: bool) -> Counter[str]:
+    found = _find(db, source_id, days)
+    db.rollback()
+    counts = Counter(str(row.kind) for row in found)
+    wrong_days = sorted({row.day for row in found if row.kind is not Kind.KEPT})
+    if dry_run or not wrong_days:
+        return counts
+    return Counter({str(Kind.KEPT): counts[Kind.KEPT]}) + _fix(db, source_id, wrong_days)
+
+
+def _find(db: DbSession, source_id: UUID, days: list[date]) -> list[FoundRow]:
+    """The rows of these days that don't match their samples, but for the days retention has deleted samples of."""
+    # The source's mark first: a finishing retention run moves the global cutoff before it clears the marks.
+    mark = rollup_queue.source_deleted_before(source_id) or date.min
+    frozen_before = max(mark, ArchivalSettingRepository().deleted_before(db) or date.min)
+    fresh = [day for day in days if day >= frozen_before]
+    return _repo.wrong_rows(db, source_id, fresh) if fresh else []
+
+
+def _fix(db: DbSession, source_id: UUID, days: list[date]) -> Counter[str]:
+    """Correct the rows of these days in one transaction; returns them by kind and the days changed."""
+    token = _take_rollup_lock()
+    try:
+        # An SDK or COROS upload that moves samples holds this lock until it commits.
+        attached = _rollup_repo._lock_mutable_source(db, source_id)
+        user_id = _repo.owner(db, source_id)
+        if not attached or user_id is None:
+            db.rollback()
+            return Counter()
+        # What was found before the locks may have changed since.
+        wrong = [row for row in _find(db, source_id, days) if row.kind is not Kind.KEPT]
+        if not wrong:
+            db.rollback()
+            return Counter()
+        wrong_days = sorted({row.day for row in wrong})
+        before = _repo.day_rows(db, source_id, wrong_days, lock=True)
+        _rollup_repo.recalculate_days(db, source_id, {row.day for row in wrong if row.kind is not Kind.EMPTIED})
+        _repo.delete_rows(db, [row.id for row in wrong if row.kind is Kind.EMPTIED])
+        changed = _repo.save_changes(db, source_id, before, _repo.day_rows(db, source_id, wrong_days))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        rollup_queue.release_lock(token)
+    if changed:
+        if settings.reconcile_enabled:
+            # As after a rollup: older days are merged only when a read asks for them.
+            stored_since = date.today() - timedelta(days=settings.reconcile_stored_days)
+            rollup_queue.queue_reconcile_days((user_id, day) for day in sorted(changed) if day >= stored_since)
+        emit_data_changed(user_id, len(changed), source="rollup", operation="repair_series_aggregates")
+    return Counter(str(row.kind) for row in wrong) + Counter(days=len(changed))
+
+
+def _take_rollup_lock() -> str:
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while (token := rollup_queue.take_lock()) is None:
+        if time.monotonic() >= deadline:
+            raise RollupBusyError
+        time.sleep(_LOCK_POLL_SECONDS)
+    return token
+
+
+def delete_old_copies(db: DbSession, budget_seconds: float) -> int:
+    """Delete the saved copies older than COPY_AGE, a batch per commit."""
+    deadline = time.monotonic() + budget_seconds
+    deleted = 0
+    while rows := _repo.delete_old_copies(db, COPY_AGE, _OLD_COPIES_PER_COMMIT):
+        db.commit()
+        deleted += rows
+        if time.monotonic() >= deadline:
+            break
+    db.rollback()
+    return deleted
+
+
+def restore_copies(db: DbSession, keep_alive: Callable[[], bool] = lambda: True, dry_run: bool = False) -> Counter[str]:
+    """Put the rows the repair changed back, where nothing has changed the day since; new data always wins.
+
+    Returns the copies "restored" and "skipped", and the sources that "failed". Raises RollupBusyError when the rollup
+    doesn't free its lock; what was put back until then stays, and a later run goes on with the rest.
+    """
+    done: Counter[str] = Counter()
+    sources = _repo.sources_to_restore(db)
+    db.rollback()
+    for source_id in sources:
+        try:
+            copies = _repo.copies_to_restore(db, source_id)
+            db.rollback()
+            for batch in batched(copies, _RESTORES_PER_COMMIT):
+                if not keep_alive():
+                    raise RollupBusyError
+                done += _restore_batch(db, source_id, list(batch), dry_run)
+        except RollupBusyError:
+            raise
+        except Exception as exc:
+            db.rollback()
+            done["failed"] += 1
+            logger.error(
+                "Failed to restore daily totals of a data source",
+                data_source_id=str(source_id),
+                error_type=type(getattr(exc, "orig", None) or exc).__name__,
+            )
+    return done
+
+
+def _restore_batch(db: DbSession, source_id: UUID, copies: list[tuple[UUID, date]], dry_run: bool) -> Counter[str]:
+    if dry_run:
+        try:
+            waiting = _waiting_days(source_id, copies)
+            restored = sum(day not in waiting and _repo.can_restore(db, copy_id) for copy_id, day in copies)
+        finally:
+            db.rollback()
+        return Counter(restored=restored, skipped=len(copies) - restored)
+    token = _take_rollup_lock()
+    try:
+        restored = 0
+        if _rollup_repo._lock_mutable_source(db, source_id):
+            waiting = _waiting_days(source_id, copies)
+            restored = sum(day not in waiting and _repo.restore(db, copy_id) for copy_id, day in copies)
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        rollup_queue.release_lock(token)
+    return Counter(restored=restored, skipped=len(copies) - restored)
+
+
+def _waiting_days(source_id: UUID, copies: list[tuple[UUID, date]]) -> set[date]:
+    """Days with new samples the rollup has not counted yet."""
+    days = [day for _, day in copies]
+    return rollup_queue.queued_days([source_id], min(days), max(days)).of(source_id)
