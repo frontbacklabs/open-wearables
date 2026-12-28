@@ -1048,7 +1048,8 @@ phases:
             {"name":"WORKER_MEMORY_HARD_LIMIT_MB","value":"6912"}
           ]' <<<"$SHARED_ENVIRONMENT")"
         # Celery finishes its running tasks after SIGTERM, but ECS kills it after 30
-        # seconds by default and a killed task is not run again. 120 is the Fargate max.
+        # seconds by default. A killed task runs again only if it sets acks_late, which
+        # provider syncs and SDK uploads don't. 120 is the Fargate max.
         WORKER_STOP_TIMEOUT=120
         WORKER_COMMAND='["celery","-A","app.main:celery_app","worker","--loglevel=info",'
         WORKER_COMMAND+='"--pool=threads","--concurrency=8","--prefetch-multiplier=1",'
