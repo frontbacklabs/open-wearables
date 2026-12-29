@@ -26,7 +26,15 @@ _COMPUTED_DAY = "a.data_source_id = :source_id AND a.computed_by = 'open_wearabl
 
 _ROW_DAYS = text(f"SELECT DISTINCT {_ROW_DAY} AS day FROM series_aggregate a WHERE {_COMPUTED_DAY} ORDER BY day")
 
-# stored: without the rows built from the old archive, whose samples were deleted on purpose.
+# Days with a row built from the old archive, whose samples were deleted on purpose. The whole day counts: recalculating
+# it rewrites the rows of every series.
+_ARCHIVE_DAYS = text(f"""
+    SELECT DISTINCT {_ROW_DAY} AS day FROM series_aggregate a
+    JOIN data_point_series_archive o ON o.data_source_id = a.data_source_id AND o.bucket_start_at = a.period_start
+        AND o.series_type_definition_id = a.series_type_definition_id
+    WHERE {_COMPUTED_DAY} AND a.period_start >= :lo AND a.period_start < :hi AND {_ROW_DAY} = ANY(:days)
+""")
+
 # moved: the samples of an emptied row's own period, all of which belong to another local day by now.
 _WRONG_ROWS = text(f"""
     WITH stored AS MATERIALIZED (
@@ -34,11 +42,6 @@ _WRONG_ROWS = text(f"""
             a.count, a.avg
         FROM series_aggregate a
         WHERE {_COMPUTED_DAY} AND a.period_start >= :lo AND a.period_start < :hi AND {_ROW_DAY} = ANY(:days)
-            AND NOT EXISTS (
-                SELECT 1 FROM data_point_series_archive o
-                WHERE o.data_source_id = a.data_source_id AND o.bucket_start_at = a.period_start
-                    AND o.series_type_definition_id = a.series_type_definition_id
-            )
     ), actual AS (
         SELECT s.series_type_definition_id AS type_id, {_SAMPLE_DAY} AS day, count(*) AS count, avg(s.value) AS avg
         FROM series_sample s
@@ -61,6 +64,16 @@ _WRONG_ROWS = text(f"""
     ) moved ON true
     WHERE actual.count IS NULL OR actual.count <> stored.count
         OR abs(actual.avg - stored.avg) > power(10::numeric, -{SERIES_VALUE_SCALE})
+""")
+
+_MOVED_TO = text(f"""
+    SELECT a.id, moved.day FROM series_aggregate a
+    CROSS JOIN LATERAL (
+        SELECT DISTINCT {_SAMPLE_DAY} AS day FROM series_sample s
+        WHERE s.data_source_id = a.data_source_id AND s.series_type_definition_id = a.series_type_definition_id
+            AND s.recorded_at >= a.period_start AND s.recorded_at < a.period_end
+    ) moved
+    WHERE a.id = ANY(:ids)
 """)
 
 # In the order AggregateRepository upserts them, so the two can't deadlock. The copy stays text on its way through
@@ -149,7 +162,7 @@ class Kind(StrEnum):
     LOW = "low"
     # No sample is left on the day: they moved to another one.
     EMPTIED = "emptied"
-    # No sample is left on the day and they can't be seen to have moved: the row stays.
+    # No sample is left on the day, and not all are on days the repair can put right: the row stays.
     KEPT = "kept"
     # A wrong day left as it was: correcting it would replace the row of another day.
     BLOCKED = "blocked"
@@ -159,6 +172,8 @@ class FoundRow(NamedTuple):
     id: UUID
     day: date
     kind: Kind
+    # Of an emptied row: the days that hold its samples now.
+    moved_to: frozenset[date] = frozenset()
 
 
 class DayRow(NamedTuple):
@@ -188,6 +203,17 @@ class SeriesAggregateRepairRepository:
         samples stored now."""
         rows = db.execute(_WRONG_ROWS, _range(source_id, days))
         return [FoundRow(row.id, row.day, Kind(row.kind)) for row in rows]
+
+    def archive_days(self, db: DbSession, source_id: UUID, days: list[date]) -> set[date]:
+        """Those of these days with a row built from the old archive."""
+        return set(db.scalars(_ARCHIVE_DAYS, _range(source_id, days)))
+
+    def moved_to(self, db: DbSession, ids: Collection[UUID]) -> dict[UUID, frozenset[date]]:
+        """The local days that now hold the samples of these emptied rows."""
+        found: dict[UUID, set[date]] = defaultdict(set)
+        for row in db.execute(_MOVED_TO, {"ids": list(ids)}) if ids else ():
+            found[row.id].add(row.day)
+        return {id_: frozenset(days) for id_, days in found.items()}
 
     def day_rows(self, db: DbSession, source_id: UUID, days: Iterable[date], lock: bool = False) -> list[DayRow]:
         """Whole copies of the computed rows of these days and the days beside them. A row's key is its start, which two
