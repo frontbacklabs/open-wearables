@@ -687,7 +687,8 @@ fork divergence.
     copy of. Keep the second find under the locks and the check for moved samples: without them the repair
     deletes rows nothing can replace. Keep `_keeps_other_days`: neighbouring days whose offsets are 24 hours
     apart share a key, so correcting one could replace the other's row for good; such a day stays as it is
-    ("blocked"). Keep ranges short and the retry a day at a time after a statement timeout, or busy sources
+    ("blocked"). Keep emptied rows in one attempt with the wrong days around them (`_groups`): deleted alone, their
+    samples could be in no total. Keep ranges short and the retry a day at a time after a statement timeout, or busy sources
     fail and the pass repeats forever. Remove the task, script, beat entry and startup step after about
     2027-05-01, once the marker is set and the copies are past their 30 days; the table then goes with a new
     migration.
