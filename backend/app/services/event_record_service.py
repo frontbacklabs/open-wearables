@@ -103,11 +103,14 @@ from app.utils.conversion import (
 from app.utils.dates import local_date
 from app.utils.pagination import encode_cursor
 from app.utils.sleep_overlap import (
+    NightPlacement,
+    SleepCoveredError,
     SleepDelivery,
     SleepReplacement,
     SleepSpan,
+    clip_stages,
     counted_shares,
-    stages_outside_session,
+    place_in_night,
     weighted_total,
 )
 from app.utils.sleep_stages import measured_stages
@@ -399,6 +402,8 @@ class EventRecordService(
 
         A session already stored under the record's external_id is refreshed in place wherever it sits.
         Without merge_adjacent, no other session is merged into it.
+        With replace_resent, a session replaces its stored copy in a merged night, under any external_id;
+        SleepCoveredError is raised for one that is only a part of a longer stored session.
 
         When an adjacent session already exists in the database within the gap threshold,
         the two records are merged: the time window expands to cover both, stage minutes
@@ -471,20 +476,26 @@ class EventRecordService(
     @staticmethod
     def _with_other_sessions(
         stored: EventRecord, record: EventRecordCreate, detail: EventRecordDetailCreate
-    ) -> tuple[bool, EventRecordCreate, EventRecordDetailCreate]:
-        """Whether the stored night already holds this session, and the night with the delivery in its place.
+    ) -> tuple[NightPlacement, EventRecordCreate, EventRecordDetailCreate]:
+        """How the delivery relates to the stored night, and the night with the delivery in its place.
 
         The night's other sessions are rebuilt from their stages. Nothing changes without stages on both sides.
         """
         old = stored.sleep_detail
         stages = [SleepStage.model_validate(s) for s in (old.sleep_stages if old else None) or []]
         if old is None or not stages or not detail.sleep_stages:
-            return False, record, detail
-        kept = stages_outside_session(stages, record.start_datetime, record.end_datetime)
-        if not kept:
-            return True, record, detail
-        if len(kept) == len({(s.start_time, s.end_time, s.stage) for s in stages}):
-            return False, record, detail
+            return NightPlacement(), record, detail
+        placement = place_in_night(stages, record.start_datetime, record.end_datetime)
+        if not placement.replaces or not placement.kept:
+            return placement, record, detail
+
+        first, last = min(s.start_time for s in stages), max(s.end_time for s in stages)
+        kept_start, kept_end = placement.kept[0].start_time, max(s.end_time for s in placement.kept)
+        start = stored.start_datetime if kept_start == first else kept_start
+        end = stored.end_datetime if kept_end == last else kept_end
+        start, end = min(start, record.start_datetime), max(end, record.end_datetime)
+        # Time the delivery covers counts for the delivery only
+        kept = clip_stages(placement.kept, record.start_datetime, record.end_datetime)
 
         def seconds(*names: str) -> float:
             return sum((s.end_time - s.start_time).total_seconds() for s in kept if str(s.stage) in names)
@@ -492,11 +503,6 @@ class EventRecordService(
         has_phases, has_awake = measured_stages(kept)
         asleep = sleep_seconds_to_minutes(seconds("deep", "light", "rem", "sleeping")) or 0
         new_is_longer = (detail.sleep_total_duration_minutes or 0) >= asleep
-        first, last = min(s.start_time for s in stages), max(s.end_time for s in stages)
-        start = stored.start_datetime if kept[0].start_time == first else kept[0].start_time
-        kept_end = max(s.end_time for s in kept)
-        end = stored.end_datetime if kept_end == last else kept_end
-        start, end = min(start, record.start_datetime), max(end, record.end_datetime)
 
         def phase(name: str, new: int | None) -> int | None:
             return sum_optional(sleep_seconds_to_minutes(seconds(name)) if has_phases else None, new)
@@ -520,8 +526,15 @@ class EventRecordService(
                 "sleep_stages": sorted([*kept, *detail.sleep_stages], key=lambda s: s.start_time),
             }
         )
-        window = {"start_datetime": start, "end_datetime": end, "external_id": stored.external_id or record.external_id}
-        return True, record.model_copy(update=window), night
+        # The id of the longest session, never that of one the delivery has replaced
+        external_id = record.external_id if new_is_longer else stored.external_id
+        window = {
+            "start_datetime": start,
+            "end_datetime": end,
+            "duration_seconds": int((end - start).total_seconds()),
+            "external_id": external_id or record.external_id,
+        }
+        return placement, record.model_copy(update=window), night
 
     def _create_or_merge_sleep_inner(
         self,
@@ -554,8 +567,19 @@ class EventRecordService(
             )
 
         resent = False
+        fragment: EventRecord | None = None
         if replace_resent and adjacent is not None:
-            resent, record, detail = self._with_other_sessions(adjacent, record, detail)
+            same_id = record.external_id is not None and adjacent.external_id == record.external_id
+            placement, record, detail = self._with_other_sessions(adjacent, record, detail)
+            if placement.covered and not same_id:
+                db_session.commit()  # Releases the row lock
+                raise SleepCoveredError
+            resent = placement.replaces
+            stored_window = (adjacent.start_datetime, adjacent.end_datetime)
+            same_window = (record.start_datetime, record.end_datetime) == stored_window
+            if resent and not placement.known and not same_id and not same_window:
+                # Only a part of this session was stored: it is new, so it gets its own record and event
+                fragment, adjacent = adjacent, None
 
         if adjacent is not None:
             # Same external_id → re-ingestion of the same session (e.g. webhook
@@ -821,6 +845,9 @@ class EventRecordService(
             return created_record, True, merged_final_detail
 
         created_record = self.crud.create_and_flush(db_session, record)
+        if fragment is not None:
+            self.aggregate_repo.move_record(db_session, fragment.id, created_record.id)
+            self.crud.delete_flush(db_session, fragment)
         new_detail = detail.model_copy(update={"record_id": created_record.id})
         if created_record.id != record.id:
             # A stored night under another external_id holds this window: it is this session, re-issued
