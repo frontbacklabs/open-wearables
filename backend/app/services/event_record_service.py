@@ -564,10 +564,12 @@ class EventRecordService(
                 threshold_minutes,
                 source=record.source,
                 provider=record.provider,
+                most_overlap_first=replace_resent,
             )
 
         resent = False
         fragment: EventRecord | None = None
+        placement: NightPlacement | None = None
         if replace_resent and adjacent is not None:
             same_id = record.external_id is not None and adjacent.external_id == record.external_id
             placement, record, detail = self._with_other_sessions(adjacent, record, detail)
@@ -691,7 +693,10 @@ class EventRecordService(
                     - max(adjacent.start_datetime, record.start_datetime)
                 ).total_seconds(),
             )
-            combined_in_bed = sleep_seconds_to_minutes((adj_in_bed + new_in_bed) * 60 - overlap_seconds) or 0
+            in_bed_twice = overlap_seconds
+            if placement is not None and adj_stages and new_stages:
+                in_bed_twice = placement.shared.total_seconds()  # A session in a gap of the night shares nothing
+            combined_in_bed = sleep_seconds_to_minutes((adj_in_bed + new_in_bed) * 60 - in_bed_twice) or 0
             merged_in_bed = max(adj_in_bed, new_in_bed, combined_in_bed)
             if overlap_seconds > 0 and merged_stages:
                 deep_secs = light_secs = rem_secs = awake_secs = sleeping_secs = 0.0

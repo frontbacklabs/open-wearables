@@ -307,6 +307,21 @@ class TestOneSync:
             _sync(db, user, list(order))
             assert _stored(db, user) == [(0, 480, 430, 430, 2)]
 
+    def test_session_goes_to_the_row_that_holds_it(self, db: Session, user: User) -> None:
+        # Stored as a + b and c + d, because d came before c: b is in the first row, but near the second
+        sessions = [("a", 0, 200), ("b", 210, 340), ("d", 500, 600), ("c", 400, 480)]
+        _sync(db, user, sessions)
+        stored = _stored(db, user)
+        assert sum(in_bed or 0 for _, _, _, in_bed, _ in stored) == 510
+        for _ in range(3):
+            _sync(db, user, sessions)
+            assert _stored(db, user) == stored
+
+    def test_session_in_a_gap_of_the_night_adds_its_time_in_bed(self, db: Session, user: User) -> None:
+        for _ in range(3):
+            _sync(db, user, [("a", 0, 90), ("c", 190, 480), ("b", 140, 180)])
+            assert _stored(db, user) == [(0, 480, 420, 420, 3)]
+
     def test_three_sessions_with_the_longest_between_are_one_night(self, db: Session, user: User) -> None:
         for _ in range(3):
             _sync(db, user, [("a", 0, 60), ("b", 100, 400), ("c", 450, 520)])
