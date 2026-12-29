@@ -596,9 +596,13 @@ fork divergence.
     Upstream drops events during Svix restarts. Preserve `emit_webhook_event` and
     `EMIT_RETRY_DELAYS_SECONDS` in `backend/app/integrations/celery/tasks/emit_webhook_event_task.py`
     so retries reuse the queued event ID across developers and mixed failures.
-    Keep `_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS` in `backend/app/services/user_service.py`
+    Keep `_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS` in `backend/app/services/outgoing_webhooks/events.py`
     longer than the retry window so late deliveries cannot repopulate purged health
     data during normal retries. Candidate for upstreaming.
+    Keep `delete_user_message_payloads` on `_payload_deletion_client` (FRO-12108): 180 s per
+    request and no SDK retries. Finding a user's messages can scan Svix's whole message
+    table, so the SDK's 15 s default fails the purge, and its instant retries start more
+    scans while the first still runs. The Celery task does the retrying.
 50. **Overlapping sleep counts once (FRO-11978).** On upstream sync, keep both halves:
     - Writes: `EventRecordRepository.replace_overlapping_sleep`, called through
       `event_record_service` by Garmin's `process_items_batch` and `save_sleep_data` before

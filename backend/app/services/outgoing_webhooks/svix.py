@@ -62,6 +62,12 @@ _USER_CHANNEL_PREFIX = "user."
 _MESSAGE_LIST_PAGE_SIZE = 250
 _PAYLOAD_DELETE_BATCH_SIZE = 100
 
+# Listing one user's messages can make Svix scan its whole message table, which takes
+# far longer than the SDK's default 15 s. The limit is per request: one purge makes several
+# and can hold its worker thread for longer. There is no overall deadline, because nothing is
+# deleted until every page is listed, so a purge cut short would start again from the first page.
+_PAYLOAD_DELETION_TIMEOUT_SECONDS = 180.0
+
 
 def _walk_pages(fetch_page: Callable[[str | None], Any], listing: str) -> Iterator[Any]:
     """Every item of a Svix list, fetched page by page from the previous page's iterator."""
@@ -114,17 +120,34 @@ def _resolve_auth_token() -> str | None:
     return None
 
 
-def _build_client() -> Svix | None:
-    """Create the Svix client. Returns None when webhooks are disabled or no credentials are configured."""
+def _build_clients() -> tuple[Svix | None, Svix | None]:
+    """Create the general Svix client and the one that deletes payloads.
+
+    Both are None when webhooks are disabled or no credentials are configured.
+    """
     if not settings.outgoing_webhooks_enabled:
-        return None
+        return None, None
     token = _resolve_auth_token()
     if token is None:
-        return None
-    return Svix(token, SvixOptions(server_url=settings.svix_server_url))
+        return None, None
+    return (
+        Svix(token, SvixOptions(server_url=settings.svix_server_url)),
+        # No SDK retries: they follow within milliseconds, and Svix may still be running the
+        # scan that timed out, so each one would add another. The Celery task retries instead.
+        Svix(
+            token,
+            SvixOptions(
+                server_url=settings.svix_server_url,
+                timeout=_PAYLOAD_DELETION_TIMEOUT_SECONDS,
+                retry_schedule=[],
+            ),
+        ),
+    )
 
 
-_client: Svix | None = _build_client()
+_client: Svix | None
+_payload_deletion_client: Svix | None
+_client, _payload_deletion_client = _build_clients()
 
 
 def is_enabled() -> bool:
@@ -404,10 +427,10 @@ def delete_user_message_payloads(app_id: str, user_id: str) -> int:
     """
     if not is_enabled():
         return 0
-    assert _client is not None
+    assert _payload_deletion_client is not None
     channel = f"{_USER_CHANNEL_PREFIX}{user_id}"
 
-    client = _client
+    client = _payload_deletion_client
     msg_ids = [
         msg.id
         for msg in _walk_pages(
@@ -422,13 +445,13 @@ def delete_user_message_payloads(app_id: str, user_id: str) -> int:
     for start in range(0, len(msg_ids), _PAYLOAD_DELETE_BATCH_SIZE):
         batch = msg_ids[start : start + _PAYLOAD_DELETE_BATCH_SIZE]
         try:
-            result = _client.message.bulk_expunge_content(app_id, BulkExpungeContentsIn(ids=batch))
+            result = client.message.bulk_expunge_content(app_id, BulkExpungeContentsIn(ids=batch))
         except HttpError as exc:
             # bulk-expunge only exists on svix-server >= 1.101.0; delete one by one on older servers.
             if exc.status_code not in (404, 405):
                 raise
             for msg_id in batch:
-                _client.message.expunge_content(app_id, msg_id)
+                client.message.expunge_content(app_id, msg_id)
             deleted += len(batch)
             continue
         deleted += sum(1 for status in result.results.values() if status == BulkExpungeStatus.EXPUNGED)
