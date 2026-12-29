@@ -556,8 +556,9 @@ fork divergence.
     several Oura sessions, and Oura can re-send any of them, also under a new id. The
     delivery takes the place of the stored session it shares at least half of the shorter
     one with; the night's other sessions stay. Without this every sync appends the stages
-    again, or drops the other half of the night. Off for other providers. Candidate for
-    upstreaming.
+    again, or drops the other half of the night. `save_sleep_data` saves the longest session
+    last, so a short one inside a night can't replace it. Off for other providers. Candidate
+    for upstreaming.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
     `f09130aa1201`. Its composite FK follows sample rekeys and cascades all
