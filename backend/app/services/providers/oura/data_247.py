@@ -736,7 +736,8 @@ class Oura247Data(Base247DataTemplate):
         """Save normalized sleep data to database as EventRecord with SleepDetails."""
         provider_user_id, trace_id = log_ctx or LogContext()
         count = 0
-        for normalized_sleep in normalized_items:
+        # Longest last: a short session inside a night takes the stored night's place, so the night must follow it
+        for normalized_sleep in sorted(normalized_items, key=lambda item: item.get("duration_seconds") or 0):
             sleep_id = normalized_sleep["id"]
 
             start_dt = None
