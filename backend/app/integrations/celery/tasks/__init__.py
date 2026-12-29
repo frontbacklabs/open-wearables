@@ -33,6 +33,7 @@ from .periodic_sync_task import sync_all_users
 from .process_aws_upload_task import complete_and_process_aws_upload, process_aws_upload
 from .process_sdk_upload_task import process_sdk_upload
 from .process_xml_upload_task import process_xml_upload
+from .provider_token_encryption_task import apply_provider_token_encryption
 from .provider_webhooks_task import reconcile_provider_webhooks
 from .purge_detached_sources_task import purge_detached_sources
 from .refresh_dashboard_stats_task import refresh_dashboard_total_data_points
@@ -40,6 +41,7 @@ from .release_app_seat_task import release_app_seat
 from .renew_oura_webhooks_task import renew_oura_webhooks
 from .repair_condensed_series_task import repair_condensed_series
 from .repair_series_aggregates_task import repair_series_aggregates
+from .rewrite_series_short_ids_task import rewrite_series_short_ids
 from .save_sdk_sleep_task import save_sdk_sleep
 from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
@@ -69,9 +71,11 @@ __all__ = [
     "complete_and_process_aws_upload",
     # Other tasks
     "dispatch_extension_events",
+    "apply_provider_token_encryption",
     "classify_sleep_naps",
     "repair_condensed_series",
     "repair_series_aggregates",
+    "rewrite_series_short_ids",
     "close_stale_sync_runs",
     "finalize_stale_sleeps",
     "process_sdk_upload",

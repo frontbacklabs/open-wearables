@@ -12,6 +12,7 @@ class CeleryTask(StrEnum):
     RUN_AGGREGATE_BACKFILL = f"{_PREFIX}.aggregate_backfill_task.run_aggregate_backfill"
     CLASSIFY_SLEEP_NAPS = f"{_PREFIX}.classify_sleep_naps_task.classify_sleep_naps"
     REPAIR_CONDENSED_SERIES = f"{_PREFIX}.repair_condensed_series_task.repair_condensed_series"
+    REWRITE_SERIES_SHORT_IDS = f"{_PREFIX}.rewrite_series_short_ids_task.rewrite_series_short_ids"
     REPAIR_SERIES_AGGREGATES = f"{_PREFIX}.repair_series_aggregates_task.repair_series_aggregates"  # fork
     BACKFILL_DATA_TYPE_COVERAGE = f"{_PREFIX}.backfill_data_type_coverage_task.backfill_data_type_coverage"
     CLOSE_STALE_SYNC_RUNS = f"{_PREFIX}.close_stale_sync_runs_task.close_stale_sync_runs"
@@ -32,6 +33,7 @@ class CeleryTask(StrEnum):
     PROCESS_SDK_UPLOAD = f"{_PREFIX}.process_sdk_upload_task.process_sdk_upload"
     SAVE_SDK_SLEEP = f"{_PREFIX}.save_sdk_sleep_task.save_sdk_sleep"
     PROCESS_XML_UPLOAD = f"{_PREFIX}.process_xml_upload_task.process_xml_upload"
+    APPLY_PROVIDER_TOKEN_ENCRYPTION = f"{_PREFIX}.provider_token_encryption_task.apply_provider_token_encryption"
     RECONCILE_PROVIDER_WEBHOOKS = f"{_PREFIX}.provider_webhooks_task.reconcile_provider_webhooks"
     REFRESH_DASHBOARD_TOTAL_DATA_POINTS = f"{_PREFIX}.refresh_dashboard_stats_task.refresh_dashboard_total_data_points"
     RENEW_OURA_WEBHOOKS = f"{_PREFIX}.renew_oura_webhooks_task.renew_oura_webhooks"

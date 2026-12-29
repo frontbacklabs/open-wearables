@@ -123,6 +123,8 @@ docker compose exec app uv run alembic downgrade -1
 uv run alembic downgrade -1
 ```
 
+While the head is a merge revision, `-1` fails with "Ambiguous walk": name the revision instead.
+
 ### Running Tests
 
 ```bash

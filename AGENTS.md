@@ -290,7 +290,7 @@ fork divergence.
     then keep both guards through merges.
 14. **Statement timeout and cancelled-statement recovery.** `db_statement_timeout_ms`
     (15 s) in `config.py` and the `connect_args` `-c statement_timeout` in
-    `database.py` are fork-only — upstream sets no global timeout. Two compensations
+    `database.py` are fork-only — upstream sets no global timeout. Three compensations
     hang off it: `_BULK_STATEMENT_TIMEOUT_MS` + `SET LOCAL` in
     `DataPointSeriesRepository._insert_data_points` (the pull-lookback merge
     rewrites tens of thousands of rows and needs minutes, not 15 s), and
@@ -298,10 +298,19 @@ fork divergence.
     inside a savepoint's release leaves a transaction context registered over a
     closed transaction that neither `rollback()` nor `close()` clears — unwind it
     via `__exit__` or every later statement raises "closed transaction inside
-    context manager"). `_reset_session` also recovers savepoint steps whose
+    context manager"). A third, `waiting_for_syncs` in
+    `data_source_repository.py`, lets a sync wait up to 5 minutes for another one of the same
+    user: upstream's short id trigger (#2230) locks the user's row until commit, so a new source
+    waits for another provider's sync while later batches of its own provider wait for its locks.
+    At 15 s they were cancelled and their samples lost. Every writer that resolves a source or
+    takes `lock_users` before saving needs it; the rollup doesn't, because it is retried, and a
+    deletion has its own `lock_timeout`. A user update gives up after 5 s with a retryable 503
+    (`request_lock_timeout`). A sync that runs in a request (`async=false`) keeps the 15 s:
+    `_get_db_dependency` marks its session with `REQUEST_SESSION`, and `waiting_for_syncs` skips
+    those. `_reset_session` also recovers savepoint steps whose
     handlers commit internally. Upstream's `step` only calls `rollback()`; taking
-    it drops the recovery. Keep all three through merges; if the global timeout is
-    ever dropped the two compensations go with it.
+    it drops the recovery. Keep all four through merges; if the global timeout is
+    ever dropped the three compensations go with it.
 15. **Live-sync mode switcher stays hidden.** This deployment runs a hybrid
     upstream cannot express — `pull` mode plus manually registered provider
     subscriptions, i.e. webhook push freshness *and* pull reconciliation
@@ -481,7 +490,9 @@ fork divergence.
     `backend/app/integrations/celery/core.py`, `memory_watchdog.py`, its `app/config.py`
     settings and worker-only limits in `buildspec.yml`. Losing the drain and hard exit
     leaves the shared threads process exposed to OOM kills because Celery's child
-    recycling requires prefork. Candidate for upstreaming.
+    recycling requires prefork. Candidate for upstreaming. Also keep the worker's
+    `WORKER_STOP_TIMEOUT=120` in `buildspec.yml`: without it ECS kills the worker 30
+    seconds after telling it to stop, and running tasks without `acks_late` are lost.
 33. **Read-only MCP providers.** Preserve `orion_sleep`, `eight_sleep` and `coros` under
     rule 9, including `services/providers/mcp_common/`, the callback issuer check,
     `scripts/register_mcp_oauth_client.py` and optional buildspec secrets. COROS also
@@ -589,6 +600,12 @@ fork divergence.
     writes `external_id` and fails without the column. Remove runtime links
     only when all four providers have equivalent upstream attribution or no
     longer need it.
+    Keep `uq_data_source_user_short_id` a partial unique index (`WHERE user_id IS NOT NULL`)
+    on every sync, in `models/data_source.py` and the database (`f11911bb1228`). Upstream's
+    is a plain unique constraint (`0b1e044e76aa`). With any plain unique index on `user_id`,
+    a detach waits for running sample inserts and ends in a 503. A later upstream migration
+    that drops or changes this constraint by name fails on our index and needs adapting:
+    restore the constraint first or drop the index instead, in a fork revision before it.
 42. **Svix outage retries (Backend Engineer, FRO-9161).** Keep `send` in
     `backend/app/services/outgoing_webhooks/svix.py` propagating transport failures.
     Upstream drops events during Svix restarts. Preserve `emit_webhook_event` and
@@ -629,6 +646,36 @@ fork divergence.
     erases values by the named provider. Sharing across the COROS boundary in either
     direction can retain disconnected data or erase another provider's readings.
     <!-- end fork-provider: coros -->
+52. **Provider token encryption and rollback (FRO-11911).** Upstream #2062 encrypts
+    `user_connection.access_token` and `refresh_token` and `provider_settings.webhook_secret`
+    with a key derived from `SECRET_KEY`, starting 7 days after migration `7045b6620672` ran
+    (`backend/app/utils/token_encryption.py`). From then on, a rollback to an image older than
+    this sync must first run the migration downgrade with the same `SECRET_KEY`. Otherwise the
+    older code sends ciphertext to the providers, they reject it and the connections are
+    revoked. Use `buildspec.migrate.yml` with the target `bc7919069555@67de921ac7cd`:
+    `f11911aa1228` only undoes `f11911bb1228` and leaves the tokens encrypted, and `-1`
+    fails on a merge revision. Stop every container before this downgrade, also in the first 7
+    days: it drops the short id columns, which the code being rolled back still queries.
+    Keep that job loading `SECRET_KEY`, or it cannot decrypt them. A changed `SECRET_KEY` needs
+    `backend/scripts/change_secret_key.py`. Never compare these columns with a value in SQL or
+    write them in raw SQL, because every write gives a different ciphertext: load them through
+    the model and compare in Python, as rules 28, 30 and 33 do. `TokenDecryptionError` must
+    never revoke a connection. Throne's own ciphertext (rule 28) is encrypted a second time.
+    Its `decrypt_token` in `services/providers/throne/api_key.py` is not the function of the
+    same name in `token_encryption.py`.
+53. **Short id rewrite never waits for a sample (FRO-11911).** On every sync, keep
+    `FOR UPDATE NOWAIT` in `_FILL` (`backend/app/repositories/series_short_id_repository.py`);
+    upstream has `FOR UPDATE`. A sync can lock stored samples in several rounds before it
+    commits, a later round with earlier keys: a Garmin push with several sample types, or an
+    SDK batch with `replaceRanges`. A rewrite waiting for those samples deadlocks with it.
+    PostgreSQL may then cancel the sync, whose samples are lost because neither is retried.
+    With `NOWAIT` a busy batch fails at once and `rewrite_series_short_ids` tries it again,
+    then parks the source and finishes it later. Upstream #2254, not merged yet, adds a
+    statement of the same shape (`_FILL_EMPTY` in `series_short_key_repository.py`): give it
+    `NOWAIT` too when taking it. A sample updated between the statement's
+    snapshot and its lock is locked but not filled, so `fill_batch` compares both counts and
+    runs the statement once more; keep that, or the sample stays without short ids for good.
+    `tests/tasks/test_rewrite_short_ids_locks.py` covers this.
 47. **Rollup retries (FRO-10920).** Keep failed rollup days held for a later run in
     `backend/app/integrations/rollup_queue.py` (`HELD_DAYS_KEY`, `FAILED_ATTEMPTS_KEY`,
     `RETRY_WAITS_SECONDS`, `hold_failed_days`, `queue_due_days` and the held-day handling in

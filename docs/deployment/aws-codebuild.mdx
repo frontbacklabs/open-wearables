@@ -62,14 +62,33 @@ The separate `open-wearables-migrate` CodeBuild project (`buildspec.migrate.yml`
 # Upgrade to head (redundant now that deploys migrate automatically)
 aws codebuild start-build --project-name open-wearables-migrate
 
-# Downgrade one revision
+# Downgrade to a revision
 aws codebuild start-build --project-name open-wearables-migrate \
   --environment-variables-override \
     name=MIGRATION_DIRECTION,value=downgrade \
-    name=MIGRATION_TARGET,value=-1
+    name=MIGRATION_TARGET,value=<rev-id>
 ```
 
-`MIGRATION_TARGET` accepts any Alembic revision (`head`, `-1`, `<rev-id>`, `base`). Downgrades are **manual only** — the deploy pipeline never runs them.
+`MIGRATION_TARGET` accepts any Alembic revision (`head`, `<rev-id>`, `<branch>@<rev-id>`, `base`). A downgrade has to name one. Don't use `-1`: it fails with "Ambiguous walk" while the head is a merge revision, which is usual after an upstream sync. Downgrades are **manual only** — the deploy pipeline never runs them.
+
+### Roll back to a release from before the provider token encryption
+
+An older image can't read encrypted provider tokens: it sends them to the providers as they are, and the connections are revoked. It also doesn't know the short id columns. So undo the migrations before you start it:
+
+1. Stop the backend, worker and beat services, also in the first 7 days after the upgrade, when the tokens are still plaintext.
+2. Run the downgrade with the code that is being rolled back (`--source-version <its commit>`) and the same `SECRET_KEY`:
+
+   ```bash
+   aws codebuild start-build --project-name open-wearables-migrate \
+     --source-version <commit> \
+     --environment-variables-override \
+       name=MIGRATION_DIRECTION,value=downgrade \
+       name=MIGRATION_TARGET,value=bc7919069555@67de921ac7cd
+   ```
+
+3. Check that the build ends on `f11911aa1228`, then start the older image.
+
+Don't use `f11911aa1228` as the target: that build succeeds but leaves the tokens encrypted.
 
 ## Failure behavior
 
@@ -81,4 +100,4 @@ aws codebuild start-build --project-name open-wearables-migrate \
 
 ## Local development
 
-Unrelated to the pipeline: `make migrate` / `make downgrade` against the docker-compose database work exactly as before.
+Unrelated to the pipeline: `make migrate` and `make downgrade` run against the docker-compose database. `make downgrade` is `alembic downgrade -1`, so it also fails while the head is a merge revision; run `alembic downgrade <rev-id>` instead.

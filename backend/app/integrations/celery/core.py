@@ -283,6 +283,14 @@ def create_celery() -> Celery:
             "args": (),
             "kwargs": {},
         },
+        # TODO: Remove with the task once the switch to the short key has shipped. Picks a lost run up again;
+        # a no-op once it is done.
+        "rewrite-series-short-ids": {
+            "task": CeleryTask.REWRITE_SERIES_SHORT_IDS,
+            "schedule": crontab(minute="*/15"),
+            "args": (),
+            "kwargs": {},
+        },
         # Fork. TODO: Remove after ~2027-05-01, with the task. Picks a lost run up again; once the repair is done it
         # only deletes the saved copies older than 30 days.
         "repair-series-aggregates": {
@@ -295,6 +303,13 @@ def create_celery() -> Celery:
         "run-aggregate-backfill": {
             "task": CeleryTask.RUN_AGGREGATE_BACKFILL,
             "schedule": crontab(minute="*/15"),
+            "args": (),
+            "kwargs": {},
+        },
+        # Encrypts the stored provider secrets once the wait after the upgrade is over (decrypts any before that)
+        "apply-provider-token-encryption": {
+            "task": CeleryTask.APPLY_PROVIDER_TOKEN_ENCRYPTION,
+            "schedule": crontab(minute="*/5"),
             "args": (),
             "kwargs": {},
         },

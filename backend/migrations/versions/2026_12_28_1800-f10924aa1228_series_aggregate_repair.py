@@ -1,7 +1,7 @@
 """Copies of the daily totals the one-off repair changes, so they can be put back (fork).
 
 Revision ID: f10924aa1228
-Revises: f11911aa1228
+Revises: f11911bb1228
 
 """
 
@@ -10,7 +10,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "f10924aa1228"
-down_revision = "f11911aa1228"
+down_revision = "f11911bb1228"
 branch_labels = None
 depends_on = None
 
