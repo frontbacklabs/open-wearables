@@ -655,6 +655,15 @@ fork divergence.
     paths. Keep `IMPORT_MARKER_KEY`, set only by `dispatch(is_import=True)`, making
     `process_payload` skip backfill marking, chaining and `last_synced_at`: otherwise an old
     record hides data Garmin still has to send. Candidate for upstreaming.
+56. **Garmin partial saves (FRO-12233).** Keep the commit per type and user in
+    `process_wellness_items`, with its `SELECT 1` before the commit, and `_Unsaved` in
+    `providers/garmin/webhook_handler.py`. Keep `UnsavedDeliveryError` in
+    `backend/app/utils/exceptions.py` and its handling in `process_webhook_push`, which
+    retries only the part of a delivery that was not stored. Upstream commits once at the
+    end: one database error then rolls back the types saved before it, reports them as saved
+    and marks them done in the backfill, and Garmin has no pull sync to fetch them again.
+    PostgreSQL turns COMMIT on an aborted transaction into a rollback without an error, so
+    the `SELECT 1` is what makes it fail. Candidate for upstreaming.
 45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
     Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
     in `backend/app/database.py` and `backend/migrations/env.py`. Keep `describe_error`,
