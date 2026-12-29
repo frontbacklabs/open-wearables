@@ -7,7 +7,7 @@ only read, and every changed row is copied to series_aggregate_repair in the sam
 
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from datetime import date, timedelta
 from itertools import batched
 from typing import NamedTuple
@@ -40,8 +40,6 @@ _SOURCES_PER_QUERY = 100
 # Saved copies put back per transaction: each reads a day of samples.
 _RESTORES_PER_COMMIT = 50
 COPY_AGE = timedelta(days=30)
-# How many days away a new offset can move a sample: offsets span 26 hours.
-_MOVE_REACH = 2
 _OLD_COPIES_PER_COMMIT = 1000
 
 _repo = SeriesAggregateRepairRepository()
@@ -169,19 +167,43 @@ def _repair_range(db: DbSession, source_id: UUID, days: list[date], dry_run: boo
 
 
 def _find(db: DbSession, source_id: UUID, days: list[date]) -> list[FoundRow]:
-    """The rows of these days that don't match their samples, but for the days retention has deleted samples of."""
+    """The rows of these days that don't match their samples, but for the days the repair leaves alone.
+
+    An emptied row is kept if any of its samples moved to such a day: nothing could count them there.
+    """
+    open_days = _open_days(db, source_id, days)
+    found = _repo.wrong_rows(db, source_id, open_days) if open_days else []
+    moved_to = _repo.moved_to(db, [row.id for row in found if row.kind is Kind.EMPTIED])
+    if not moved_to:
+        return found
+    reachable = set(_open_days(db, source_id, sorted(set().union(*moved_to.values()))))
+    return [
+        row
+        if row.id not in moved_to
+        else row._replace(moved_to=moved_to[row.id])
+        if moved_to[row.id] <= reachable
+        else row._replace(kind=Kind.KEPT)
+        for row in found
+    ]
+
+
+def _open_days(db: DbSession, source_id: UUID, days: list[date]) -> list[date]:
+    """These days without those whose samples were deleted on purpose, by retention or by the old archive: their rows
+    can't be recalculated."""
     # The source's mark first: a finishing retention run moves the global cutoff before it clears the marks.
     mark = rollup_queue.source_deleted_before(source_id) or date.min
     frozen_before = max(mark, ArchivalSettingRepository().deleted_before(db) or date.min)
     fresh = [day for day in days if day >= frozen_before]
-    return _repo.wrong_rows(db, source_id, fresh) if fresh else []
+    archived = _repo.archive_days(db, source_id, fresh) if fresh else set()
+    return [day for day in fresh if day not in archived]
 
 
 def _fix(db: DbSession, source_id: UUID, days: list[date]) -> Counter[str]:
     """Correct the rows of these days in one transaction; returns them by kind and the days changed.
 
-    An emptied row goes only together with the wrong days that may hold its samples now, in this range or beside it:
-    deleted alone, while such a day stays blocked, those samples would be in no total at all.
+    An emptied row goes only together with the days its samples moved to, in this range or beside it: deleted alone,
+    while such a day stays blocked, those samples would be in no total at all. A day that still has samples is put right
+    whatever happens to the others.
     """
     token = _take_rollup_lock()
     try:
@@ -196,7 +218,7 @@ def _fix(db: DbSession, source_id: UUID, days: list[date]) -> Counter[str]:
         if not wrong:
             db.rollback()
             return Counter()
-        beside = _days_around(row.day for row in wrong if row.kind is Kind.EMPTIED) - set(days)
+        beside = {day for row in wrong for day in row.moved_to} - set(days)
         # A day per statement, so this can't time out where the range itself didn't.
         found_beside = [row for day in sorted(beside) for row in _find(db, source_id, [day])]
         wrong += [row for row in found_beside if row.kind in (Kind.HIGH, Kind.LOW)]
@@ -227,33 +249,34 @@ def _fix(db: DbSession, source_id: UUID, days: list[date]) -> Counter[str]:
     return corrected + Counter({"days": len(changed), str(Kind.BLOCKED): len(blocked)})
 
 
-def _days_around(days: Iterable[date]) -> set[date]:
-    return {day + timedelta(days=step) for day in days for step in range(-_MOVE_REACH, _MOVE_REACH + 1)}
-
-
 def _groups(wrong: list[FoundRow]) -> list[list[FoundRow]]:
-    """The rows by day, with the days around an emptied row in one group."""
+    """The rows by day, with an emptied row and the days its samples moved to in one group."""
     groups: list[set[date]] = [{day} for day in sorted({row.day for row in wrong})]
-    for emptied in {row.day for row in wrong if row.kind is Kind.EMPTIED}:
-        around = _days_around([emptied])
-        near = [group for group in groups if group & around]
-        groups = [group for group in groups if not group & around] + [set().union(*near)]
+    for row in wrong:
+        together = {row.day, *row.moved_to}
+        joined = [group for group in groups if group & together]
+        groups = [group for group in groups if not group & together] + [together.union(*joined)]
     return [[row for row in wrong if row.day in group] for group in sorted(groups, key=min)]
 
 
 def _correct(db: DbSession, source_id: UUID, wrong: list[FoundRow]) -> set[date] | None:
     """Correct these rows and save the copies; returns the days changed. None, with nothing changed, if that would
     change or lose the row of any other day."""
-    days = sorted({row.day for row in wrong})
-    emptied = {row.id for row in wrong if row.kind is Kind.EMPTIED}
+    emptied = {row.id: row.moved_to for row in wrong if row.kind is Kind.EMPTIED}
+    read = sorted({row.day for row in wrong}.union(*emptied.values()))
     # A savepoint, so undoing it keeps the writer lock.
     savepoint = db.begin_nested()
-    before = _repo.day_rows(db, source_id, days, lock=True)
+    before = _repo.day_rows(db, source_id, read, lock=True)
+    # A day the samples moved to may have no row of their series yet, so it wasn't found to be wrong.
+    has_row = {(row.type_id, row.day) for row in before}
+    without_row = {day for row in before for day in emptied.get(row.id, ()) if (row.type_id, day) not in has_row}
+    recalculate = {row.day for row in wrong if row.kind is not Kind.EMPTIED} | without_row
+    days = sorted({row.day for row in wrong} | without_row)
     # First, so the key of an emptied row is free for the day that now holds its samples.
-    _repo.delete_rows(db, emptied)
-    _rollup_repo.recalculate_days(db, source_id, {row.day for row in wrong if row.kind is not Kind.EMPTIED})
-    after = _repo.day_rows(db, source_id, days)
-    if not _keeps_other_days(before, after, days, emptied):
+    _repo.delete_rows(db, emptied.keys())
+    _rollup_repo.recalculate_days(db, source_id, recalculate)
+    after = _repo.day_rows(db, source_id, read)
+    if not _keeps_other_days(before, after, days, emptied.keys()):
         savepoint.rollback()
         return None
     changed = _repo.save_changes(db, source_id, before, after)
@@ -261,7 +284,7 @@ def _correct(db: DbSession, source_id: UUID, wrong: list[FoundRow]) -> set[date]
     return changed
 
 
-def _keeps_other_days(before: list[DayRow], after: list[DayRow], days: list[date], emptied: set[UUID]) -> bool:
+def _keeps_other_days(before: list[DayRow], after: list[DayRow], days: list[date], emptied: Collection[UUID]) -> bool:
     """Whether every row of a day not in ``days`` is unchanged and every series and day with a row still has one, but
     for the emptied rows deleted on purpose."""
     others_before, others_after = ({row for row in rows if row.day not in days} for rows in (before, after))

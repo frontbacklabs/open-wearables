@@ -363,6 +363,21 @@ def seed_shared_key(db: Session, source_id: UUID, day: date = DAY, series_type: 
     add_row(db, source_id, day, [7, 7], "+13:00", series_type)
 
 
+def add_archive_row(db: Session, source_id: UUID, day: date, offset: str, series_type: SeriesType) -> None:
+    db.add(
+        DataPointSeriesArchive(
+            id=uuid4(),
+            data_source_id=source_id,
+            series_type_definition_id=get_series_type_id(series_type),
+            bucket_start_at=CalendarPeriod.of_date(day, offset).start,
+            aggregation_type=AggregationMethod.SUM,
+            value=1,
+            sample_count=1,
+        )
+    )
+    db.commit()
+
+
 def seed_right_day(db: Session, source_id: UUID, day: date) -> None:
     add_samples(db, source_id, {at(14, day): 9})
     add_row(db, source_id, day, [9], WEST)
@@ -487,6 +502,79 @@ class TestSharedKey:
         assert (counts(result), result["blocked"], result["failed"]) == ({"sources": 1}, 2, 0)
         assert snapshot(sessions) == before
         assert copies(sessions) == {}
+        assert is_done(sessions)
+
+    @pytest.mark.parametrize("beside", [False, True], ids=["one range", "two ranges"])
+    def test_a_day_without_a_row_gets_one_when_the_emptied_row_goes(
+        self, sessions: Sessions, seeding: Session, source_id: UUID, beside: bool
+    ) -> None:
+        """No row is wrong on the day the samples moved to, so nothing else would count them there."""
+        add_samples(seeding, source_id, {at(1): 5, at(2): 6})
+        add_row(seeding, source_id, DAY, [5, 6])
+        if beside:
+            seed_right_day(seeding, source_id, DAY - timedelta(days=6))
+        before = snapshot(sessions)
+
+        result = repair_series_aggregates()
+
+        assert (counts(result), result["blocked"], result["days"]) == ({"emptied": 1, "sources": 1}, 0, 2)
+        with sessions() as db:
+            assert rows_of(db, source_id) == samples_of(db, source_id)
+        with sessions() as db:
+            assert series_aggregate_repair.restore_copies(db)["restored"] == 2
+        assert snapshot(sessions) == before
+
+    @pytest.mark.parametrize("closed_by", ["old archive", "old archive of another series", "retention"])
+    @pytest.mark.parametrize("has_row", [True, False])
+    def test_an_emptied_row_stays_when_its_samples_moved_to_a_day_left_alone(
+        self, sessions: Sessions, seeding: Session, source_id: UUID, closed_by: str, has_row: bool
+    ) -> None:
+        """Deleted, its samples would be in no total. The wrong day after it is put right all the same."""
+        add_samples(seeding, source_id, {at(1): 5, at(2): 6})
+        add_row(seeding, source_id, DAY, [5, 6])
+        add_samples(seeding, source_id, {at(14, AFTER): 9})
+        add_row(seeding, source_id, AFTER, [9, 9], WEST)
+        if has_row:
+            add_row(seeding, source_id, BEFORE, [50], WEST)
+        archived = STEPS if closed_by == "old archive" else HEART_RATE
+        if closed_by == "retention":
+            seeding.merge(ArchivalSetting(id=1, rollup_enabled=True, deleted_before=DAY))
+            seeding.commit()
+        elif closed_by == "old archive" and not has_row:
+            pytest.skip("an archive row is known by the day row built from it")
+        else:
+            if archived is HEART_RATE:
+                add_samples(seeding, source_id, {at(14, BEFORE): 61}, series_type=HEART_RATE)
+                add_row(seeding, source_id, BEFORE, [60, 62], WEST, HEART_RATE)
+            add_archive_row(seeding, source_id, BEFORE, WEST, archived)
+        steps = get_series_type_id(STEPS)
+        with sessions() as db:
+            before = rows_of(db, source_id)
+        with sessions() as db:
+            dry = repair_sources(db, Position(), 60, dry_run=True)
+
+        result = repair_series_aggregates()
+
+        assert (counts(result), result["kept"], result["blocked"]) == ({"high": 1, "sources": 1}, 1, 0)
+        assert (dry.done["high"], dry.done["emptied"], dry.done["kept"]) == (1, 0, 1)
+        with sessions() as db:
+            assert rows_of(db, source_id) == before | {(steps, AFTER): (1, 9)}
+        assert is_done(sessions)
+
+    def test_a_day_with_a_row_from_the_old_archive_stays_whole(
+        self, sessions: Sessions, seeding: Session, source_id: UUID
+    ) -> None:
+        """Recalculating the wrong steps would rewrite the heart rate too, from the few samples left."""
+        add_samples(seeding, source_id, {at(14): 9})
+        add_row(seeding, source_id, DAY, [9, 9], WEST)
+        add_samples(seeding, source_id, {at(15): 61}, series_type=HEART_RATE)
+        add_row(seeding, source_id, DAY, [60, 62, 64], WEST, HEART_RATE)
+        add_archive_row(seeding, source_id, DAY, WEST, HEART_RATE)
+        before = snapshot(sessions)
+
+        assert counts(repair_series_aggregates()) == {}
+
+        assert snapshot(sessions) == before
         assert is_done(sessions)
 
     def test_restore_undoes_a_day_that_took_the_key_another_gave_up(
@@ -721,7 +809,10 @@ class TestLeftAlone:
         seeding.merge(ArchivalSetting(id=1, rollup_enabled=True, deleted_before=DAY))
         seeding.commit()
 
-        assert counts(repair_series_aggregates()) == {"high": 1, "emptied": 1, "sources": 1}
+        result = repair_series_aggregates()
+
+        # The emptied row's sample moved behind the cutoff.
+        assert (counts(result), result["kept"]) == ({"high": 1, "sources": 1}, 1)
 
 
 class TestRuns:
