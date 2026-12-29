@@ -1,6 +1,6 @@
 import contextlib
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from typing import NamedTuple, cast
 from uuid import UUID, uuid4
 
@@ -87,9 +87,23 @@ _INSERT_FIELDS = (
 )
 
 
-# Fork (AGENTS.md rule 14): how long creating a source may wait. The short id trigger locks the user's row until commit,
-# so it waits for a first sync of the user's other provider, whose merge may take this long.
-_SOURCE_INSERT_TIMEOUT_MS = 300_000
+# Fork (AGENTS.md rule 14): how long a sync may wait for another one, whose merge has the same budget.
+_SYNC_WAIT_TIMEOUT_MS = 300_000
+
+
+@contextlib.contextmanager
+def waiting_for_syncs(db_session: DbSession) -> Generator[None]:
+    """Let the block's statements outwait another sync of the user, then put the statement timeout back.
+
+    The short id trigger locks the user's row until commit, so a sync that creates a source waits for one of another
+    provider. Meanwhile it holds its own locks, which later batches of its provider wait for. On an error the
+    transaction's rollback restores the timeout.
+    """
+    set_timeout = text("SELECT set_config('statement_timeout', :timeout, true)")
+    default = db_session.execute(text("SELECT current_setting('statement_timeout')")).scalar_one()
+    db_session.execute(set_timeout, {"timeout": str(_SYNC_WAIT_TIMEOUT_MS)})
+    yield
+    db_session.execute(set_timeout, {"timeout": default})
 
 
 def _version_key(version: str) -> tuple[int, ...] | None:
@@ -265,7 +279,8 @@ class DataSourceRepository(
     ) -> DataSource:
         identity = DataSourceIdentity(user_id, device_model, source, device_id, source_app_id).with_clean_ids()
         details = SourceDetails(software_version, original_source_name, reported_type, device_manufacturer)
-        return self._resolve_many(db_session, provider, [(identity, details)], user_connection_id)[identity]
+        with waiting_for_syncs(db_session):
+            return self._resolve_many(db_session, provider, [(identity, details)], user_connection_id)[identity]
 
     @staticmethod
     def provider_of(creator: SourceCreator) -> ProviderName:
@@ -354,11 +369,7 @@ class DataSourceRepository(
         # The short id trigger locks each user's row; one order keeps concurrent batches from deadlocking
         pending.sort(key=lambda row: row.user_id or "")
         values = [{field: getattr(row, field) for field in _INSERT_FIELDS} for row in pending]
-        default_timeout = db_session.execute(text("SELECT current_setting('statement_timeout')")).scalar_one()
-        set_timeout = text("SELECT set_config('statement_timeout', :timeout, true)")
-        db_session.execute(set_timeout, {"timeout": str(_SOURCE_INSERT_TIMEOUT_MS)})
         db_session.execute(insert(self.model).values(values).on_conflict_do_nothing())
-        db_session.execute(set_timeout, {"timeout": default_timeout})
         # Re-read so a row a concurrent sync inserted first is returned instead of the transient one
         stored = self._load(db_session, provider, {row.user_id for row in pending if row.user_id is not None})
         pending_ids = {id(row) for row in pending}
@@ -477,7 +488,8 @@ class DataSourceRepository(
         requests = [(normalized[identity], details) for identity, details in sources.items()]
         if not requests:
             return {}
-        resolved = self._resolve_many(db_session, provider, requests, user_connection_id)
+        with waiting_for_syncs(db_session):
+            resolved = self._resolve_many(db_session, provider, requests, user_connection_id)
         return {identity: resolved[key].id for identity, key in normalized.items()}
 
     def sleep_sources(

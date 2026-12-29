@@ -298,10 +298,13 @@ fork divergence.
     inside a savepoint's release leaves a transaction context registered over a
     closed transaction that neither `rollback()` nor `close()` clears — unwind it
     via `__exit__` or every later statement raises "closed transaction inside
-    context manager"). A third, `_SOURCE_INSERT_TIMEOUT_MS` in `DataSourceRepository._resolve_many`,
-    lets a new source wait for another provider's first sync of the same user: upstream's short
-    id trigger (#2230) locks the user's row until commit, and at 15 s the second sync was
-    cancelled and its samples lost. `_reset_session` also recovers savepoint steps whose
+    context manager"). A third, `waiting_for_syncs` in
+    `data_source_repository.py`, lets a sync wait up to 5 minutes for another one of the same
+    user: upstream's short id trigger (#2230) locks the user's row until commit, so a new source
+    waits for another provider's sync while later batches of its own provider wait for its locks.
+    At 15 s they were cancelled and their samples lost. Every writer that resolves a source or
+    takes `lock_users` before saving needs it; the rollup doesn't, because it is retried, and a
+    deletion has its own `lock_timeout`. `_reset_session` also recovers savepoint steps whose
     handlers commit internally. Upstream's `step` only calls `rollback()`; taking
     it drops the recovery. Keep all four through merges; if the global timeout is
     ever dropped the three compensations go with it.
@@ -666,9 +669,10 @@ fork divergence.
     With `NOWAIT` a busy batch fails at once and `rewrite_series_short_ids` tries it again,
     then parks the source and finishes it later. Upstream #2254, not merged yet, adds a
     statement of the same shape (`_FILL_EMPTY` in `series_short_key_repository.py`): give it
-    `NOWAIT` too when taking it. The rewrite skips a sample that is updated between its snapshot
-    and its lock, so every statement that updates a sample must also fill its short ids, as the
-    merge and `_RESTORE_REPLACED` do. `tests/tasks/test_rewrite_short_ids_locks.py` covers this.
+    `NOWAIT` too when taking it. A sample updated between the statement's
+    snapshot and its lock is locked but not filled, so `fill_batch` compares both counts and
+    runs the statement once more; keep that, or the sample stays without short ids for good.
+    `tests/tasks/test_rewrite_short_ids_locks.py` covers this.
 47. **Rollup retries (FRO-10920).** Keep failed rollup days held for a later run in
     `backend/app/integrations/rollup_queue.py` (`HELD_DAYS_KEY`, `FAILED_ATTEMPTS_KEY`,
     `RETRY_WAITS_SECONDS`, `hold_failed_days`, `queue_due_days` and the held-day handling in

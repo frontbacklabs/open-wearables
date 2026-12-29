@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
-from typing import NamedTuple, cast
+from typing import NamedTuple
 from uuid import UUID
 
-from sqlalchemy import CursorResult, text
+from sqlalchemy import text
 
 from app.database import DbSession
 
@@ -35,12 +35,15 @@ _FILL = """
     WITH batch AS (
         SELECT ctid FROM series_sample WHERE {where} AND user_short_id IS NULL
         ORDER BY series_type_definition_id, recorded_at FOR UPDATE NOWAIT
+    ), filled AS (
+        UPDATE series_sample
+        SET user_short_id = owner.short_id, source_short_id = source.short_id, type_short_id = series_type_definition_id
+        FROM data_source source JOIN "user" owner ON owner.id = source.user_id
+        WHERE series_sample.ctid = ANY(ARRAY(SELECT ctid FROM batch)) AND series_sample.user_short_id IS NULL
+            AND source.id = :source
+        RETURNING 1
     )
-    UPDATE series_sample
-    SET user_short_id = owner.short_id, source_short_id = source.short_id, type_short_id = series_type_definition_id
-    FROM data_source source JOIN "user" owner ON owner.id = source.user_id
-    WHERE series_sample.ctid = ANY(ARRAY(SELECT ctid FROM batch)) AND series_sample.user_short_id IS NULL
-        AND source.id = :source
+    SELECT (SELECT count(*) FROM batch) AS locked, (SELECT count(*) FROM filled) AS filled
 """
 _FILL_UP_TO = text(
     _FILL.format(where=f"{_AFTER} AND (series_type_definition_id, recorded_at) <= (:end_type_id, :end_recorded_at)")
@@ -60,5 +63,10 @@ class SeriesShortIdRepository:
         end_key = SampleKey(*end) if end else None
         if end_key:
             params |= {"end_type_id": end_key.series_type_definition_id, "end_recorded_at": end_key.recorded_at}
-        result = cast(CursorResult, db.execute(_FILL_UP_TO if end_key else _FILL_REST, params))
-        return end_key, result.rowcount
+        fill = _FILL_UP_TO if end_key else _FILL_REST
+        locked, filled = db.execute(fill, params).one()
+        if filled < locked:
+            # Fork (AGENTS.md rule 53): a sample updated between the statement's snapshot and its lock is locked but not
+            # filled. This transaction holds them all now, so a second statement sees and fills the rest.
+            filled += db.execute(fill, params).one().filled
+        return end_key, filled

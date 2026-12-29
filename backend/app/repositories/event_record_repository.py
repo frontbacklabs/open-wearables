@@ -40,7 +40,12 @@ from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days
 from app.models import DataSource, EventRecord, EventRecordAggregate, HealthScore, SleepDetails, WorkoutDetails
 from app.models.event_record import EXTERNAL_ID_KEYED_CATEGORIES, EXTERNAL_ID_KEYED_WHERE, TIME_KEYED_WHERE
-from app.repositories.data_source_repository import DATA_SOURCE_FIELDS, DataSourceIdentity, DataSourceRepository
+from app.repositories.data_source_repository import (
+    DATA_SOURCE_FIELDS,
+    DataSourceIdentity,
+    DataSourceRepository,
+    waiting_for_syncs,
+)
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.health_score_repository import HealthScoreRepository
 from app.repositories.local_day import utc_midnight
@@ -593,7 +598,8 @@ class EventRecordRepository(
 
     def create(self, db_session: DbSession, creator: EventRecordCreate) -> EventRecord:
         if creator.source == "coros":  # fork-provider: coros
-            self.data_source_repo.lock_users(db_session, ProviderName.COROS, {creator.user_id})  # fork-provider: coros
+            with waiting_for_syncs(db_session):  # fork-provider: coros
+                self.data_source_repo.lock_users(db_session, ProviderName.COROS, {creator.user_id})
         if existing := self._fetch_by_external_id(db_session, [creator]).get(creator.id):
             record = self._refresh_from(db_session, existing, creator)
             db_session.commit()

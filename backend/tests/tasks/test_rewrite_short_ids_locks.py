@@ -7,7 +7,7 @@ import json
 import time
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from functools import partial
 from threading import Thread
 from typing import Any
 from unittest.mock import MagicMock
@@ -21,12 +21,14 @@ from app.integrations.celery.tasks import process_sdk_upload_task, webhook_push_
 from app.integrations.celery.tasks import rewrite_series_short_ids_task as task
 from app.integrations.redis_client import get_redis_client
 from app.models import SeriesSample, User
+from app.repositories import series_short_id_repository as repository
 from app.repositories.data_migration_repository import DataMigrationRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
 from app.repositories.data_source_repository import DataSourceIdentity, DataSourceRepository, SourceDetails
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ProviderName, SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
+from app.services.timeseries_service import TimeSeriesService
 from tests import factories
 from tests.factories import UserConnectionFactory, UserFactory
 
@@ -284,68 +286,94 @@ def test_an_sdk_batch_that_replaces_ranges_is_saved(sessions: Sessions, user: Us
     finish_the_rewrite(sessions)
 
 
-def test_a_restored_sample_has_its_short_ids(sessions: Sessions, user: User) -> None:
-    """The rewrite misses a sample updated between its snapshot and its lock, so the update has to fill it."""
-    with sessions() as db:
-        repo = DataPointSeriesRepository(SeriesSample)
-        repo.bulk_create(
-            db,
-            [
-                TimeSeriesSampleCreate(
-                    user_id=user.id, source="apple", recorded_at=START, value=60, series_type=HEART_RATE
-                )
-            ],
-        )
-        db.execute(text("UPDATE series_sample SET user_short_id = NULL, source_short_id = NULL, type_short_id = NULL"))
-        source_id = db.execute(text("SELECT id FROM data_source")).scalar_one()
-        repo.restore_replaced(db, source_id, [(get_series_type_id(HEART_RATE), START, Decimal(61))])
-        filled = db.execute(
-            text("""
-                SELECT s.value, s.user_short_id = u.short_id AND s.source_short_id = d.short_id
-                    AND s.type_short_id = s.series_type_definition_id
-                FROM series_sample s JOIN data_source d ON d.id = s.data_source_id JOIN "user" u ON u.id = d.user_id
-            """)
-        ).one()
-        db.commit()
-    assert tuple(filled) == (Decimal(61), True)
+def test_a_sample_updated_before_its_lock_is_filled(sessions: Sessions, user: User, mocker: MockerFixture) -> None:
+    """A value-only update that commits after the batch's snapshot, before its locks."""
+    store_before_short_ids(sessions, user)
+    # The subquery runs once, after the snapshot and before the first lock
+    slow = repository._FILL_REST.text.replace(
+        "AND user_short_id IS NULL\n        ORDER",
+        "AND user_short_id IS NULL AND (SELECT pg_sleep(1)) IS NOT NULL\n        ORDER",
+    )
+    assert slow != repository._FILL_REST.text
+    mocker.patch.object(repository, "_FILL_REST", text(slow))
+    mocker.patch.object(task, "BATCH_ROWS", 100)
+    rewrite = RunningRewrite()
+    rewrite.thread.start()
+    time.sleep(0.5)
+    with sessions() as sync:
+        sync.execute(text("UPDATE series_sample SET value = value + 1 WHERE recorded_at = :at"), {"at": START})
+        sync.commit()
+
+    assert rewrite.result() == {"finished": True, "rows": 6, "failed": 0}
+    assert values(sessions) == {"heart_rate": [61, 61, 62], "steps": [101, 101, 102]}
+    assert without_right_short_ids(sessions) == 0
 
 
-def test_a_second_provider_waits_for_the_first_ones_sync(sessions: Sessions, user: User) -> None:
-    """Creating a source waits past the default statement timeout, which the rest of the sync keeps."""
+def ensure_source(db: Session, user: User, source: str, version: str | None = None) -> None:
+    identity = DataSourceIdentity(user.id, None, source, None, None)
+    details = SourceDetails(software_version=version)
+    DataSourceRepository().batch_ensure_data_sources(db, ProviderName(source), None, {identity: details})
 
-    def sync(db: Session, source: str) -> None:
-        DataPointSeriesRepository(SeriesSample).bulk_create(
-            db,
-            [
-                TimeSeriesSampleCreate(
-                    user_id=user.id, source=source, recorded_at=START, value=60, series_type=HEART_RATE
-                )
-            ],
-        )
 
+def update_source_then_create_another(db: Session, user: User) -> None:
+    ensure_source(db, user, "garmin", "2.0")
+    identity = DataSourceIdentity(user.id, "Watch 2", "garmin", None, None)
+    DataSourceRepository().batch_ensure_data_sources(db, ProviderName.GARMIN, None, {identity: SourceDetails()})
+
+
+@pytest.mark.parametrize(
+    ("known", "second", "third"),
+    [
+        pytest.param(
+            False, partial(ensure_source, source="garmin"), partial(ensure_source, source="garmin"), id="create"
+        ),
+        pytest.param(
+            True, update_source_then_create_another, partial(ensure_source, source="garmin", version="3.0"), id="update"
+        ),
+        pytest.param(
+            False,
+            partial(ensure_source, source="garmin"),
+            lambda db, user: TimeSeriesService.lock_replacement(db, user.id, ProviderName.GARMIN),
+            id="replace",
+        ),
+    ],
+)
+def test_batches_of_a_second_provider_wait_for_the_first_ones_sync(
+    sessions: Sessions,
+    user: User,
+    known: bool,
+    second: Callable[[Session, User], None],
+    third: Callable[[Session, User], None],
+) -> None:
+    """The second batch waits for the user's row, the third for the second. Neither is cancelled at the default
+    statement timeout, which the rest of both syncs keeps."""
+    if known:
+        with sessions() as db:
+            ensure_source(db, user, "garmin", "1.0")
+            db.commit()
     errors: list[Exception] = []
     timeouts: list[str] = []
 
-    def second() -> None:
+    def run(sync: Callable[[Session, User], None]) -> None:
         with sessions() as db:
             db.execute(text("SET LOCAL statement_timeout = '500ms'"))
             try:
-                identity = DataSourceIdentity(user.id, None, "garmin", None, None)
-                DataSourceRepository().batch_ensure_data_sources(
-                    db, ProviderName.GARMIN, None, {identity: SourceDetails()}
-                )
+                sync(db, user)
                 timeouts.append(db.execute(text("SHOW statement_timeout")).scalar_one())
                 db.commit()
             except Exception as error:
                 errors.append(error)
 
     with sessions() as first:
-        sync(first, "oura")
-        other = Thread(target=second)
-        other.start()
-        time.sleep(1.5)
-        assert other.is_alive()
+        ensure_source(first, user, "oura")
+        threads = [Thread(target=run, args=(sync,)) for sync in (second, third)]
+        for thread in threads:
+            thread.start()
+            time.sleep(1)
+        alive = [thread.is_alive() for thread in threads]
         first.commit()
-    other.join(timeout=10)
+    for thread in threads:
+        thread.join(timeout=10)
     assert errors == []
-    assert timeouts == ["500ms"]
+    assert alive == [True, True]
+    assert timeouts == ["500ms", "500ms"]
