@@ -663,7 +663,10 @@ fork divergence.
     end: one database error then rolls back the types saved before it, reports them as saved
     and marks them done in the backfill, and Garmin has no pull sync to fetch them again.
     PostgreSQL turns COMMIT on an aborted transaction into a rollback without an error, so
-    the `SELECT 1` is what makes it fail. Candidate for upstreaming.
+    the `SELECT 1` is what makes it fail. Queue what must wait for the commit with
+    `run_after_commit` (`backend/app/utils/after_commit.py`), not a one-time `after_commit`
+    listener: that one survives a rollback and announces rows that were never stored.
+    Candidate for upstreaming.
 45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
     Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
     in `backend/app/database.py` and `backend/migrations/env.py`. Keep `describe_error`,
