@@ -131,6 +131,17 @@ def is_enabled() -> bool:
     return _client is not None
 
 
+def allowed_event_types() -> frozenset[str]:
+    """Event types this instance emits. Empty means every type."""
+    names = settings.outgoing_webhook_event_types.split(",")
+    return frozenset(name.strip() for name in names if name.strip())
+
+
+def is_event_type_allowed(event_type: str) -> bool:
+    allowed = allowed_event_types()
+    return not allowed or event_type in allowed
+
+
 def event_types() -> dict[str, str]:
     """Name -> description of the core's event types and the active extensions'."""
     core = {evt.value: EVENT_TYPE_DESCRIPTIONS.get(evt, "") for evt in WebhookEventType}
@@ -148,6 +159,12 @@ def register_event_types() -> bool:
     if not is_enabled():
         return True
     assert _client is not None
+
+    # A misspelled name matches nothing, so the events it was meant to allow are dropped.
+    if unknown := allowed_event_types() - event_types().keys():
+        logger.error(
+            "OUTGOING_WEBHOOK_EVENT_TYPES has unknown event types", alert=True, unknown_event_types=sorted(unknown)
+        )
 
     # List existing types once (paginated) so a steady-state startup makes a single
     # call instead of a create+update round-trip per type. If Svix is still coming up,
