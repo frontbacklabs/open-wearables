@@ -550,17 +550,19 @@ fork divergence.
     277 leaves an active connection with no durable explanation when live runs
     are ephemeral. Candidate for upstreaming.
 40. Upstream anonymous telemetry is off in our deployment (TELEMETRY_ENABLED=false in buildspec SHARED_ENVIRONMENT): it sends usage data to openwearables.io and its exact series_sample count exceeds our statement_timeout (Backend Engineer, FRO-8646).
-55. **A re-sent Oura session replaces its copy (FRO-12124).** Keep `replace_resent=True` in
-    Oura's `save_sleep_data`, `_with_other_sessions` in `event_record_service.py` and
-    `place_in_night` in `utils/sleep_overlap.py`. A merged night is one row holding several
-    Oura sessions, and Oura can re-send any of them, also under a new id. Two sessions are the
-    same when they share at least half of the longer one: the delivery replaces it. If they
-    share half of the shorter one only, the longer one stands: a night replaces a stored part
-    of it, and `SleepCoveredError` keeps a part from replacing a stored night. The night's
-    other sessions stay. A night can be stored as two rows:
-    `most_overlap_first` picks the one that holds the session, and `_other_rows_of_night` joins
-    the others the delivery replaces a part of. Without this every sync appends the stages again, or drops the other
-    half of the night. Off for other providers. Candidate for upstreaming.
+55. **A re-sent Oura session replaces its copy (FRO-12124).** Keep `replace_resent=True` and
+    `sent_with` in Oura's `save_sleep_data`, `_with_other_sessions` in
+    `event_record_service.py` and `place_in_night` in `utils/sleep_overlap.py`. A merged night
+    is one row holding several Oura sessions, and Oura can re-send any of them, also under a
+    new id. Two sessions are the same when they share at least half of the longer one: the
+    delivery replaces it. If they share half of the shorter one only, the longer one stands: a
+    night replaces a stored part of it, and `SleepCoveredError` keeps a part from replacing a
+    stored night. The night's other sessions stay. Stored sessions that touch look like one, so
+    `sent_with` passes the times of the other sessions in the response, and their stored time
+    is kept. A night can be stored as two rows: `most_overlap_first` picks the one that holds
+    the session, and `_other_rows_of_night` joins the others the delivery replaces a part of.
+    Without this every sync appends the stages again, or drops the other half of the night. Off
+    for other providers. Candidate for upstreaming.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
     `f09130aa1201`. Its composite FK follows sample rekeys and cascades all
