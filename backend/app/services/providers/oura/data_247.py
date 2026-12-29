@@ -1,6 +1,5 @@
 """Oura Ring 247 Data implementation for sleep, readiness, heart rate, activity, and SpO2."""
 
-from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
@@ -56,6 +55,12 @@ from app.utils.sleep_overlap import SleepCoveredError
 from app.utils.structured_logging import LogContext, get_logger
 
 logger = get_logger(__name__)
+
+
+def _as_datetime(value: str | datetime | None) -> datetime | None:
+    if isinstance(value, str):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+    return value
 
 
 class Oura247Data(Base247DataTemplate):
@@ -738,27 +743,15 @@ class Oura247Data(Base247DataTemplate):
         """Save normalized sleep data to database as EventRecord with SleepDetails."""
         provider_user_id, trace_id = log_ctx or LogContext()
         count = 0
-        waiting = deque((item, True) for item in normalized_items)
-        while waiting:
-            normalized_sleep, may_wait = waiting.popleft()
+        windows = {
+            id(item): (_as_datetime(item.get("start_time")), _as_datetime(item.get("end_time")))
+            for item in normalized_items
+        }
+        for normalized_sleep in normalized_items:
             sleep_id = normalized_sleep["id"]
 
-            start_dt = None
-            end_dt = None
+            start_dt, end_dt = windows[id(normalized_sleep)]
             zone_offset = None
-            if normalized_sleep.get("start_time"):
-                start_time = normalized_sleep["start_time"]
-                if isinstance(start_time, str):
-                    start_dt = datetime.fromisoformat(start_time.replace("Z", "+00:00"))
-                elif isinstance(start_time, datetime):
-                    start_dt = start_time
-
-            if normalized_sleep.get("end_time"):
-                end_time = normalized_sleep["end_time"]
-                if isinstance(end_time, str):
-                    end_dt = datetime.fromisoformat(end_time.replace("Z", "+00:00"))
-                elif isinstance(end_time, datetime):
-                    end_dt = end_time
 
             if not start_dt or not end_dt:
                 logger.warning(
@@ -821,16 +814,18 @@ class Oura247Data(Base247DataTemplate):
             sleep_record_id = None
             try:
                 stored = event_record_service.create_or_merge_sleep(
-                    db, user_id, record, detail, settings.sleep_end_gap_minutes, replace_resent=True
+                    db,
+                    user_id,
+                    record,
+                    detail,
+                    settings.sleep_end_gap_minutes,
+                    replace_resent=True,
+                    sent_with=[(s, e) for s, e in windows.values() if s and e and (s, e) != (start_dt, end_dt)],
                 )
                 sleep_record_id = stored.id
                 count += 1
             except SleepCoveredError:
-                if may_wait:
-                    # The longer session may be one Oura has split, and its other part replaces it: try again then
-                    waiting.append((normalized_sleep, False))
-                    continue
-                # Its readings are saved below, but not as values of the stored night
+                pass  # Its readings are saved below, but not as values of the stored night
             except Exception as e:
                 db.rollback()
                 logger.error(
