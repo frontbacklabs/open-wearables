@@ -147,6 +147,11 @@ def _nutrient_values(nutrients: dict[SeriesType, float]) -> dict[str, NutrientVa
     return {t.value: NutrientValue(value=v, unit=get_series_type_unit(t)) for t, v in nutrients.items()}
 
 
+def _stored_stages(record: EventRecord) -> list[SleepStage]:
+    stored = record.sleep_detail.sleep_stages if record.sleep_detail else None
+    return [SleepStage.model_validate(stage) for stage in stored or []]
+
+
 def _valid_sleep_efficiency(value: Decimal | None) -> Decimal | None:
     if value is None or not 0 <= value <= 100:
         return None
@@ -475,14 +480,16 @@ class EventRecordService(
 
     @staticmethod
     def _with_other_sessions(
-        stored: EventRecord, record: EventRecordCreate, detail: EventRecordDetailCreate
+        rows: list[EventRecord], record: EventRecordCreate, detail: EventRecordDetailCreate
     ) -> tuple[NightPlacement, EventRecordCreate, EventRecordDetailCreate]:
         """How the delivery relates to the stored night, and the night with the delivery in its place.
 
-        The night's other sessions are rebuilt from their stages. Nothing changes without stages on both sides.
+        A night can be several rows; the first is the one the delivery goes to. The night's other sessions are
+        rebuilt from their stages. Nothing changes without stages on both sides.
         """
+        stored = rows[0]
         old = stored.sleep_detail
-        stages = [SleepStage.model_validate(s) for s in (old.sleep_stages if old else None) or []]
+        stages = [stage for row in rows for stage in _stored_stages(row)]
         if old is None or not stages or not detail.sleep_stages:
             return NightPlacement(), record, detail
         placement = place_in_night(stages, record.start_datetime, record.end_datetime)
@@ -491,8 +498,8 @@ class EventRecordService(
 
         first, last = min(s.start_time for s in stages), max(s.end_time for s in stages)
         kept_start, kept_end = placement.kept[0].start_time, max(s.end_time for s in placement.kept)
-        start = stored.start_datetime if kept_start == first else kept_start
-        end = stored.end_datetime if kept_end == last else kept_end
+        start = min(row.start_datetime for row in rows) if kept_start == first else kept_start
+        end = max(row.end_datetime for row in rows) if kept_end == last else kept_end
         start, end = min(start, record.start_datetime), max(end, record.end_datetime)
         # Time the delivery covers counts for the delivery only
         kept = clip_stages(placement.kept, record.start_datetime, record.end_datetime)
@@ -522,7 +529,7 @@ class EventRecordService(
                 ),
                 "sleep_latency_seconds": detail.sleep_latency_seconds if new_is_longer else old.sleep_latency_seconds,
                 "sleep_efficiency_score": old.sleep_efficiency_score,
-                "is_nap": bool(old.is_nap) and bool(detail.is_nap),
+                "is_nap": all(row.sleep_detail and row.sleep_detail.is_nap for row in rows) and bool(detail.is_nap),
                 "sleep_stages": sorted([*kept, *detail.sleep_stages], key=lambda s: s.start_time),
             }
         )
@@ -535,6 +542,16 @@ class EventRecordService(
             "external_id": external_id or record.external_id,
         }
         return placement, record.model_copy(update=window), night
+
+    def _other_rows_of_night(
+        self, db_session: DbSession, user_id: str, record: EventRecordCreate, stored: EventRecord
+    ) -> list[EventRecord]:
+        """The other rows with a session the delivery replaces: one night can be stored as several rows."""
+        return [
+            row
+            for row in self.crud.find_other_sleep_overlapping(db_session, user_id, record, stored.id)
+            if place_in_night(_stored_stages(row), record.start_datetime, record.end_datetime).replaces
+        ]
 
     def _create_or_merge_sleep_inner(
         self,
@@ -572,10 +589,23 @@ class EventRecordService(
         placement: NightPlacement | None = None
         if replace_resent and adjacent is not None:
             same_id = record.external_id is not None and adjacent.external_id == record.external_id
-            placement, record, detail = self._with_other_sessions(adjacent, record, detail)
+            others = []
+            stored_stages = _stored_stages(adjacent)
+            # A session moved to another time under its id leaves nothing of its row to add to the night
+            moved = same_id and not place_in_night(stored_stages, record.start_datetime, record.end_datetime).replaces
+            if detail.sleep_stages and stored_stages and not moved:
+                others = self._other_rows_of_night(db_session, user_id, record, adjacent)
+            placement, record, detail = self._with_other_sessions([adjacent, *others], record, detail)
             if placement.covered and not same_id:
                 db_session.commit()  # Releases the row lock
                 raise SleepCoveredError
+            for row in others:
+                # Its other sessions are in the delivery's record now. Not committed: it only goes if that is stored
+                mark_dirty_days(
+                    db_session, local_days(row.data_source_id, row.start_datetime, row.end_datetime, row.zone_offset)
+                )
+                self.aggregate_repo.move_record(db_session, row.id, adjacent.id)
+                self.crud.delete_flush(db_session, row)
             resent = placement.replaces
             stored_window = (adjacent.start_datetime, adjacent.end_datetime)
             same_window = (record.start_datetime, record.end_datetime) == stored_window
@@ -601,6 +631,8 @@ class EventRecordService(
                 except IntegrityError:
                     # Another night holds the delivery's window: like an insert that conflicts, it is not stored
                     nested.rollback()
+                    if replace_resent:
+                        db_session.rollback()  # Rows deleted for this delivery come back
                     db_session.refresh(adjacent)
                     return adjacent, False, detail
                 if adjacent.end_datetime != old_end:
