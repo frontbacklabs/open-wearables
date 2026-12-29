@@ -102,9 +102,12 @@ class BaseDbModel(DeclarativeBase, metaclass=AutoRelMeta):
 
 SessionLocal = _prepare_sessionmaker(engine)
 
+# Fork (AGENTS.md rule 14): marks a request's session in ``Session.info``. It never waits for a whole sync.
+REQUEST_SESSION = "request_session"
+
 
 def _get_db_dependency() -> Iterator[Session]:
-    db = SessionLocal()
+    db = SessionLocal(info={REQUEST_SESSION: True})
     try:
         yield db
     except Exception as exc:

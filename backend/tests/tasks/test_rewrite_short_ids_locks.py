@@ -6,6 +6,7 @@ The ``db`` fixture turns commits into savepoints, so these tests use independent
 import json
 import time
 from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from threading import Thread
@@ -15,8 +16,10 @@ from unittest.mock import MagicMock
 import pytest
 from pytest_mock import MockerFixture
 from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app import database
 from app.integrations.celery.tasks import process_sdk_upload_task, webhook_push_task
 from app.integrations.celery.tasks import rewrite_series_short_ids_task as task
 from app.integrations.redis_client import get_redis_client
@@ -377,3 +380,29 @@ def test_batches_of_a_second_provider_wait_for_the_first_ones_sync(
     assert errors == []
     assert alive == [True, True]
     assert timeouts == ["500ms", "500ms"]
+
+
+def test_a_sync_in_a_request_keeps_the_default_timeout(sessions: Sessions, user: User, mocker: MockerFixture) -> None:
+    """Waiting for the other sync would hold an API thread and a pooled connection."""
+    mocker.patch.object(database, "SessionLocal", sessions)
+    errors: list[Exception] = []
+
+    def request() -> None:
+        try:
+            with contextmanager(database._get_db_dependency)() as db:
+                db.execute(text("SET LOCAL statement_timeout = '500ms'"))
+                ensure_source(db, user, "garmin")
+        except Exception as error:
+            errors.append(error)
+
+    with sessions() as first:
+        ensure_source(first, user, "oura")
+        thread = Thread(target=request)
+        thread.start()
+        thread.join(timeout=10)
+        waited = thread.is_alive()
+        first.commit()
+    thread.join(timeout=10)
+    assert not waited
+    assert [type(error) for error in errors] == [OperationalError]
+    assert "statement timeout" in str(errors[0])

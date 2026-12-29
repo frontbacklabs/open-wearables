@@ -10,7 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.constants.devices_map import infer_device_type, is_host_model
 from app.constants.devices_map.device_types import APPLE_SOURCE_APP_PREFIX
 from app.constants.sdk_providers import SDK_PROVIDERS
-from app.database import DbSession
+from app.database import REQUEST_SESSION, DbSession
 from app.models import DataSource, EventRecord, HealthScore, ProviderPriority, UserConnection
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.detached_sources import deletion_lock_timeout
@@ -97,8 +97,12 @@ def waiting_for_syncs(db_session: DbSession) -> Generator[None]:
 
     The short id trigger locks the user's row until commit, so a sync that creates a source waits for one of another
     provider. Meanwhile it holds its own locks, which later batches of its provider wait for. On an error the
-    transaction's rollback restores the timeout.
+    transaction's rollback restores the timeout. A request keeps the default timeout: waiting would hold an API
+    thread and a pooled connection.
     """
+    if db_session.info.get(REQUEST_SESSION):
+        yield
+        return
     set_timeout = text("SELECT set_config('statement_timeout', :timeout, true)")
     default = db_session.execute(text("SELECT current_setting('statement_timeout')")).scalar_one()
     db_session.execute(set_timeout, {"timeout": str(_SYNC_WAIT_TIMEOUT_MS)})
