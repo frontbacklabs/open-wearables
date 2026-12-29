@@ -156,6 +156,8 @@ class NightPlacement:
     known: bool = False
     # A stored session more than twice as long covers it
     covered: bool = False
+    # Time it shares with the stored sessions, the gaps between them left out
+    shared: timedelta = timedelta(0)
 
 
 def place_in_night(stages: list[SleepStage], start: datetime, end: datetime) -> NightPlacement:
@@ -177,6 +179,7 @@ def place_in_night(stages: list[SleepStage], start: datetime, end: datetime) -> 
     for run in runs:
         run_start, run_end = run[0].start_time, max(s.end_time for s in run)
         shared = overlap(run_start, run_end, start, end)
+        placement.shared += shared
         shorter, longer = sorted((run_end - run_start, end - start))
         if not shared or shared < shorter / 2:
             placement.kept += run

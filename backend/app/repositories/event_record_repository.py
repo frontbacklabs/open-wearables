@@ -2082,6 +2082,7 @@ class EventRecordRepository(
         source: str | None = None,
         provider: str | None = None,
         source_app_id: str | None = None,
+        most_overlap_first: bool = False,
     ) -> EventRecord | None:
         """Return the most-recent sleep session adjacent to [start_time, end_time].
 
@@ -2096,6 +2097,7 @@ class EventRecordRepository(
         When *source* is provided an additional filter on DataSource.source is applied.
         When *source_app_id* is provided only the same writer app matches, Apple's own
         sources counting as one, like the open sessions in Redis.
+        With *most_overlap_first* the record sharing the most time with the window comes before a more recent one.
         """
         threshold = timedelta(minutes=threshold_minutes)
         filters = [
@@ -2115,12 +2117,18 @@ class EventRecordRepository(
                 if is_apple_own_source(source_app_id)
                 else DataSource.source_app_id == source_app_id
             )
+        order = [self.model.start_datetime.desc()]
+        if most_overlap_first:
+            shared = func.least(self.model.end_datetime, end_time) - func.greatest(
+                self.model.start_datetime, start_time
+            )
+            order.insert(0, func.greatest(shared, timedelta(0)).desc())
         return (
             db_session.query(self.model)
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .options(selectinload(self.model.sleep_detail))
             .filter(*filters)
-            .order_by(self.model.start_datetime.desc())
+            .order_by(*order)
             .with_for_update(of=self.model)
             .first()
         )
