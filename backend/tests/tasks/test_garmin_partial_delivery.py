@@ -19,11 +19,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.constants.celery_tasks import CeleryTask
 from app.integrations.celery.tasks.webhook_push_task import process_webhook_push
-from app.models import DataSource, EventRecord, SeriesSample, User, UserConnection
+from app.models import DataSource, EventRecord, ProviderPriority, SeriesSample, User, UserConnection
 from app.repositories import UserConnectionRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository, WriteCounts
 from app.schemas.auth import ConnectionStatus
-from app.schemas.enums import SeriesType, get_series_type_id
+from app.schemas.enums import ProviderName, SeriesType, get_series_type_id
 from app.services.providers.garmin.webhook_handler import IMPORT_MARKER_KEY
 from app.services.providers.garmin.workouts import GarminWorkouts
 
@@ -190,6 +190,8 @@ class Garmin:
 @pytest.fixture
 def garmin(engine: Engine) -> Generator[Garmin]:
     sessions = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    with sessions() as db:
+        had_priority = db.query(ProviderPriority).filter_by(provider=ProviderName.GARMIN).first() is not None
     with (
         patch(f"{TASK_MODULE}.SessionLocal", sessions),
         patch(f"{HANDLER_MODULE}.celery_app") as celery,
@@ -201,6 +203,10 @@ def garmin(engine: Engine) -> Generator[Garmin]:
         mark.side_effect = garmin.mark
         yield garmin
         garmin.disconnect()
+    if not had_priority:
+        # The first save ranks Garmin, which would change how later tests in this database pick a source
+        with sessions.begin() as db:
+            db.execute(delete(ProviderPriority).where(ProviderPriority.provider == ProviderName.GARMIN))
 
 
 @pytest.mark.parametrize("fail", [_statement_timeout, _lost_connection], ids=["timeout", "lost-connection"])
