@@ -8,6 +8,7 @@ from uuid import UUID
 
 from app.models import EventRecord
 from app.schemas.model_crud.activities import EventRecordCreate
+from app.schemas.model_crud.activities.sleep import SleepStage
 
 
 def overlap(start: datetime, end: datetime, other_start: datetime, other_end: datetime) -> timedelta:
@@ -133,3 +134,31 @@ def standing_deliveries(deliveries: Sequence[SleepDelivery]) -> list[SleepDelive
         if not any(delivery.is_same_sleep(other) for _, other in standing):
             standing.append((position, delivery))
     return [delivery for _, delivery in sorted(standing, key=lambda d: d[0])]
+
+
+# Stored stages further apart than this belong to different sessions of a merged night
+_SESSION_GAP = timedelta(minutes=1)
+
+
+def stages_outside_session(stages: list[SleepStage], start: datetime, end: datetime) -> list[SleepStage]:
+    """The stored stages of a merged night's other sessions, without the copies of the one at [start, end].
+
+    A stored session is a run of stages without a gap. It is the delivered one when they share at least half
+    of the shorter of the two. Repeated copies of a stage count once.
+    """
+    distinct = sorted({(s.start_time, s.end_time, s.stage): s for s in stages}.values(), key=lambda s: s.start_time)
+    runs: list[list[SleepStage]] = []
+    run_end: datetime | None = None
+    for stage in distinct:
+        if run_end is None or stage.start_time - run_end > _SESSION_GAP:
+            runs.append([])
+            run_end = stage.end_time
+        runs[-1].append(stage)
+        run_end = max(run_end, stage.end_time)
+    kept: list[SleepStage] = []
+    for run in runs:
+        run_start, run_end = run[0].start_time, max(s.end_time for s in run)
+        shared = min(run_end, end) - max(run_start, start)
+        if shared <= timedelta(0) or shared < min(run_end - run_start, end - start) / 2:
+            kept += run
+    return kept

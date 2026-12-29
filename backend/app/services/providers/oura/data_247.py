@@ -817,7 +817,7 @@ class Oura247Data(Base247DataTemplate):
             sleep_record_id = None
             try:
                 stored = event_record_service.create_or_merge_sleep(
-                    db, user_id, record, detail, settings.sleep_end_gap_minutes
+                    db, user_id, record, detail, settings.sleep_end_gap_minutes, replace_resent=True
                 )
                 sleep_record_id = stored.id
                 count += 1

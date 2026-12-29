@@ -107,6 +107,7 @@ from app.utils.sleep_overlap import (
     SleepReplacement,
     SleepSpan,
     counted_shares,
+    stages_outside_session,
     weighted_total,
 )
 from app.utils.sleep_stages import measured_stages
@@ -392,6 +393,7 @@ class EventRecordService(
         detail: EventRecordDetailCreate,
         threshold_minutes: int,
         merge_adjacent: bool = True,
+        replace_resent: bool = False,
     ) -> EventRecord:
         """Create a sleep record, merging with any adjacent session within threshold_minutes.
 
@@ -407,7 +409,7 @@ class EventRecordService(
         never loses the original data.
         """
         result, inserted, final_detail = self._create_or_merge_sleep_inner(
-            db_session, user_id, record, detail, threshold_minutes, merge_adjacent
+            db_session, user_id, record, detail, threshold_minutes, merge_adjacent, replace_resent
         )
         is_nap = final_detail.is_nap
         if self.reclassify_sleep_naps_after_write(db_session, user_id, result) and result.sleep_detail is not None:
@@ -466,6 +468,61 @@ class EventRecordService(
             )
         return result
 
+    @staticmethod
+    def _with_other_sessions(
+        stored: EventRecord, record: EventRecordCreate, detail: EventRecordDetailCreate
+    ) -> tuple[bool, EventRecordCreate, EventRecordDetailCreate]:
+        """Whether the stored night already holds this session, and the night with the delivery in its place.
+
+        The night's other sessions are rebuilt from their stages. Nothing changes without stages on both sides.
+        """
+        old = stored.sleep_detail
+        stages = [SleepStage.model_validate(s) for s in (old.sleep_stages if old else None) or []]
+        if old is None or not stages or not detail.sleep_stages:
+            return False, record, detail
+        kept = stages_outside_session(stages, record.start_datetime, record.end_datetime)
+        if not kept:
+            return True, record, detail
+        if len(kept) == len({(s.start_time, s.end_time, s.stage) for s in stages}):
+            return False, record, detail
+
+        def seconds(*names: str) -> float:
+            return sum((s.end_time - s.start_time).total_seconds() for s in kept if str(s.stage) in names)
+
+        has_phases, has_awake = measured_stages(kept)
+        asleep = sleep_seconds_to_minutes(seconds("deep", "light", "rem", "sleeping")) or 0
+        new_is_longer = (detail.sleep_total_duration_minutes or 0) >= asleep
+        first, last = min(s.start_time for s in stages), max(s.end_time for s in stages)
+        start = stored.start_datetime if kept[0].start_time == first else kept[0].start_time
+        kept_end = max(s.end_time for s in kept)
+        end = stored.end_datetime if kept_end == last else kept_end
+        start, end = min(start, record.start_datetime), max(end, record.end_datetime)
+
+        def phase(name: str, new: int | None) -> int | None:
+            return sum_optional(sleep_seconds_to_minutes(seconds(name)) if has_phases else None, new)
+
+        night = detail.model_copy(
+            update={
+                "sleep_total_duration_minutes": sum_optional(asleep, detail.sleep_total_duration_minutes),
+                "sleep_time_in_bed_minutes": sum_optional(
+                    sleep_seconds_to_minutes(seconds("deep", "light", "rem", "sleeping", "awake")),
+                    detail.sleep_time_in_bed_minutes,
+                ),
+                "sleep_deep_minutes": phase("deep", detail.sleep_deep_minutes),
+                "sleep_light_minutes": phase("light", detail.sleep_light_minutes),
+                "sleep_rem_minutes": phase("rem", detail.sleep_rem_minutes),
+                "sleep_awake_minutes": sum_optional(
+                    sleep_seconds_to_minutes(seconds("awake")) if has_awake else None, detail.sleep_awake_minutes
+                ),
+                "sleep_latency_seconds": detail.sleep_latency_seconds if new_is_longer else old.sleep_latency_seconds,
+                "sleep_efficiency_score": old.sleep_efficiency_score,
+                "is_nap": bool(old.is_nap) and bool(detail.is_nap),
+                "sleep_stages": sorted([*kept, *detail.sleep_stages], key=lambda s: s.start_time),
+            }
+        )
+        window = {"start_datetime": start, "end_datetime": end, "external_id": stored.external_id or record.external_id}
+        return True, record.model_copy(update=window), night
+
     def _create_or_merge_sleep_inner(
         self,
         db_session: DbSession,
@@ -474,6 +531,7 @@ class EventRecordService(
         detail: EventRecordDetailCreate,
         threshold_minutes: int,
         merge_adjacent: bool = True,
+        replace_resent: bool = False,
     ) -> tuple[EventRecord, bool, EventRecordDetailCreate]:
         adjacent = None
         if record.external_id is not None:
@@ -495,15 +553,19 @@ class EventRecordService(
                 provider=record.provider,
             )
 
+        resent = False
+        if replace_resent and adjacent is not None:
+            resent, record, detail = self._with_other_sessions(adjacent, record, detail)
+
         if adjacent is not None:
             # Same external_id → re-ingestion of the same session (e.g. webhook
             # retry, score update).  Replace the detail with fresh values instead
             # of accumulating them on top of the existing ones.
-            if record.external_id is not None and adjacent.external_id == record.external_id:
+            if resent or (record.external_id is not None and adjacent.external_id == record.external_id):
                 old_start, old_end, old_zone = adjacent.start_datetime, adjacent.end_datetime, adjacent.zone_offset
                 nested = db_session.begin_nested()
                 try:
-                    for field in ("start_datetime", "end_datetime", "zone_offset"):
+                    for field in ("start_datetime", "end_datetime", "zone_offset", "external_id"):
                         new_val = getattr(record, field, None)
                         if new_val is not None:
                             setattr(adjacent, field, new_val)
