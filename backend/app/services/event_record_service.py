@@ -402,13 +402,15 @@ class EventRecordService(
         threshold_minutes: int,
         merge_adjacent: bool = True,
         replace_resent: bool = False,
+        sent_with: Sequence[tuple[datetime, datetime]] = (),
     ) -> EventRecord:
         """Create a sleep record, merging with any adjacent session within threshold_minutes.
 
         A session already stored under the record's external_id is refreshed in place wherever it sits.
         Without merge_adjacent, no other session is merged into it.
         With replace_resent, a session replaces its stored copy in a merged night, under any external_id;
-        SleepCoveredError is raised for one that is only a part of a longer stored session.
+        SleepCoveredError is raised for one that is only a part of a longer stored session. sent_with holds
+        the start and end of the other sessions in the same response, whose stored time it leaves alone.
 
         When an adjacent session already exists in the database within the gap threshold,
         the two records are merged: the time window expands to cover both, stage minutes
@@ -419,7 +421,7 @@ class EventRecordService(
         never loses the original data.
         """
         result, inserted, final_detail = self._create_or_merge_sleep_inner(
-            db_session, user_id, record, detail, threshold_minutes, merge_adjacent, replace_resent
+            db_session, user_id, record, detail, threshold_minutes, merge_adjacent, replace_resent, sent_with
         )
         is_nap = final_detail.is_nap
         if self.reclassify_sleep_naps_after_write(db_session, user_id, result) and result.sleep_detail is not None:
@@ -480,7 +482,10 @@ class EventRecordService(
 
     @staticmethod
     def _with_other_sessions(
-        rows: list[EventRecord], record: EventRecordCreate, detail: EventRecordDetailCreate
+        rows: list[EventRecord],
+        record: EventRecordCreate,
+        detail: EventRecordDetailCreate,
+        sent_with: Sequence[tuple[datetime, datetime]],
     ) -> tuple[NightPlacement, EventRecordCreate, EventRecordDetailCreate]:
         """How the delivery relates to the stored night, and the night with the delivery in its place.
 
@@ -492,7 +497,7 @@ class EventRecordService(
         stages = [stage for row in rows for stage in _stored_stages(row)]
         if old is None or not stages or not detail.sleep_stages:
             return NightPlacement(), record, detail
-        placement = place_in_night(stages, record.start_datetime, record.end_datetime)
+        placement = place_in_night(stages, record.start_datetime, record.end_datetime, sent_with)
         if not placement.replaces or not placement.kept:
             return placement, record, detail
 
@@ -544,13 +549,18 @@ class EventRecordService(
         return placement, record.model_copy(update=window), night
 
     def _other_rows_of_night(
-        self, db_session: DbSession, user_id: str, record: EventRecordCreate, stored: EventRecord
+        self,
+        db_session: DbSession,
+        user_id: str,
+        record: EventRecordCreate,
+        stored: EventRecord,
+        sent_with: Sequence[tuple[datetime, datetime]],
     ) -> list[EventRecord]:
         """The other rows with a session the delivery replaces: one night can be stored as several rows."""
         return [
             row
             for row in self.crud.find_other_sleep_overlapping(db_session, user_id, record, stored.id)
-            if place_in_night(_stored_stages(row), record.start_datetime, record.end_datetime).replaces
+            if place_in_night(_stored_stages(row), record.start_datetime, record.end_datetime, sent_with).replaces
         ]
 
     def _create_or_merge_sleep_inner(
@@ -562,6 +572,7 @@ class EventRecordService(
         threshold_minutes: int,
         merge_adjacent: bool = True,
         replace_resent: bool = False,
+        sent_with: Sequence[tuple[datetime, datetime]] = (),
     ) -> tuple[EventRecord, bool, EventRecordDetailCreate]:
         adjacent = None
         if record.external_id is not None:
@@ -592,10 +603,11 @@ class EventRecordService(
             others = []
             stored_stages = _stored_stages(adjacent)
             # A session moved to another time under its id leaves nothing of its row to add to the night
-            moved = same_id and not place_in_night(stored_stages, record.start_datetime, record.end_datetime).replaces
+            window = (record.start_datetime, record.end_datetime)
+            moved = same_id and not place_in_night(stored_stages, *window, sent_with).replaces
             if detail.sleep_stages and stored_stages and not moved:
-                others = self._other_rows_of_night(db_session, user_id, record, adjacent)
-            placement, record, detail = self._with_other_sessions([adjacent, *others], record, detail)
+                others = self._other_rows_of_night(db_session, user_id, record, adjacent, sent_with)
+            placement, record, detail = self._with_other_sessions([adjacent, *others], record, detail, sent_with)
             if placement.covered and not same_id:
                 db_session.commit()  # Releases the row lock
                 raise SleepCoveredError

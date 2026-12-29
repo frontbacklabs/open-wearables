@@ -294,9 +294,12 @@ class TestOneSync:
             assert _stored(db, user) == [(0, 480, 480, 480, 1)]
             assert _ids(db, user) == ["night"]
 
-    def test_values_of_a_covered_part_stay_out_of_the_night(self, db: Session, user: User) -> None:
+    def test_values_of_a_covered_part_stay_out_of_the_night(
+        self, db: Session, user: User, caplog: pytest.LogCaptureFixture
+    ) -> None:
         _sync(db, user, [("night", 0, 480), ("part", 200, 230)])
         assert _lowest_heart_rates(db, user) == [480]
+        assert "Error saving sleep record" not in caplog.text
 
     @pytest.mark.parametrize("order", [(FIRST, SECOND), (SECOND, FIRST)])
     def test_night_split_in_two_is_right_after_one_sync(
@@ -345,6 +348,35 @@ class TestOneSync:
         for _ in range(2):
             _sync(db, user, [joined, kept] if kept_last else [kept, joined])
             assert _stored(db, user) == [(0, 600, 550, 550, 2)]
+
+    @pytest.mark.parametrize(
+        ("stored", "sent", "asleep"),
+        [
+            # Both overlap a little, and only the second was sent last
+            ([("b", 240, 480)], [("a", 0, 300), ("b", 240, 480)], 480),
+            # Cut at other times
+            ([("a", 0, 250), ("b", 260, 600)], [("c", 0, 270), ("d", 280, 600)], 590),
+            ([("a", 0, 107), ("b", 135, 189), ("c", 196, 274)], [("d", 0, 54), ("e", 59, 169), ("f", 174, 274)], 264),
+            # The first is only a part of what is stored until the second has replaced it
+            ([("a", 0, 600)], [("b", 0, 100), ("c", 250, 600)], 450),
+            # Every part is less than half of the stored night
+            ([("a", 0, 600)], [("b", 0, 200), ("c", 205, 400), ("d", 405, 600)], 590),
+            ([("a", 0, 185), ("b", 191, 369), ("c", 351, 523)], [("d", 0, 185), ("e", 191, 369), ("f", 351, 523)], 517),
+        ],
+    )
+    def test_sessions_sent_together_do_not_replace_each_other(
+        self, db: Session, user: User, stored: list[Session_], sent: list[Session_], asleep: int
+    ) -> None:
+        _sync(db, user, stored)
+        for sessions in (sent, sent, sent[::-1], sent):
+            _sync(db, user, sessions)
+            [row] = _stored(db, user)
+            assert row[:4] == (sent[0][1], sent[-1][2], asleep, asleep)
+
+    def test_time_stored_by_two_overlapping_sessions_counts_once(self, db: Session, user: User) -> None:
+        _sync(db, user, [("a", 0, 200), ("b", 180, 400), ("c", 430, 600)])
+        _sync(db, user, [("c", 430, 600)])
+        assert _stored(db, user)[0][:4] == (0, 600, 570, 570)
 
     def test_session_moved_under_its_id_leaves_no_copy(self, db: Session, user: User) -> None:
         _sync(db, user, [("other", 0, 100), ("moved", 800, 1000)])

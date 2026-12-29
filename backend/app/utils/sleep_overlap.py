@@ -160,36 +160,79 @@ class NightPlacement:
     shared: timedelta = timedelta(0)
 
 
-def place_in_night(stages: list[SleepStage], start: datetime, end: datetime) -> NightPlacement:
+def _separate(start: datetime, end: datetime, other_start: datetime, other_end: datetime) -> bool:
+    """Whether two sessions share less than half of the shorter one."""
+    shared = overlap(start, end, other_start, other_end)
+    return not shared or shared < min(end - start, other_end - other_start) / 2
+
+
+def _runs(stages: list[SleepStage]) -> list[tuple[list[SleepStage], datetime, datetime]]:
+    """Sorted stages as runs without a gap, each with its start and end."""
+    runs: list[tuple[list[SleepStage], datetime, datetime]] = []
+    for stage in stages:
+        if runs and stage.start_time - runs[-1][2] <= _SESSION_GAP:
+            run, run_start, run_end = runs.pop()
+            run.append(stage)
+            runs.append((run, run_start, max(run_end, stage.end_time)))
+        else:
+            runs.append(([stage], stage.start_time, stage.end_time))
+    return runs
+
+
+def place_in_night(
+    stages: list[SleepStage], start: datetime, end: datetime, sent_with: Sequence[tuple[datetime, datetime]] = ()
+) -> NightPlacement:
     """Compare a session at [start, end] with each session of a stored night, a run of stages without a gap.
 
     Two that share less than half of the shorter one are separate. Otherwise the delivery replaces the stored
-    one, unless it is only a part of it.
+    one, unless it is only a part of it. A run can hold several sessions that touch, so time of the separate
+    sessions the provider sent with this one (sent_with) is kept whatever run it is in.
     """
-    distinct = sorted({(s.start_time, s.end_time, s.stage): s for s in stages}.values(), key=lambda s: s.start_time)
-    runs: list[list[SleepStage]] = []
-    run_end: datetime | None = None
-    for stage in distinct:
-        if run_end is None or stage.start_time - run_end > _SESSION_GAP:
-            runs.append([])
-            run_end = stage.end_time
-        runs[-1].append(stage)
-        run_end = max(run_end, stage.end_time)
+    stages = _counted_once(stages)
     placement = NightPlacement()
-    for run in runs:
-        run_start, run_end = run[0].start_time, max(s.end_time for s in run)
-        shared = overlap(run_start, run_end, start, end)
-        placement.shared += shared
-        shorter, longer = sorted((run_end - run_start, end - start))
-        if not shared or shared < shorter / 2:
+    for _, run_start, run_end in _runs(stages):
+        placement.shared += overlap(run_start, run_end, start, end)
+    night_start = min((s.start_time for s in stages), default=start)
+    night_end = max((s.end_time for s in stages), default=end)
+    for other_start, other_end in sent_with:
+        if other_start >= night_end or other_end <= night_start or not _separate(start, end, other_start, other_end):
+            continue
+        theirs = _inside(stages, other_start, other_end)
+        if theirs:
+            placement.kept += theirs
+            stages = clip_stages(stages, other_start, other_end)
+    for run, run_start, run_end in _runs(stages):
+        if _separate(run_start, run_end, start, end):
             placement.kept += run
             continue
         placement.replaces = True
-        if shared >= longer / 2:
+        if overlap(run_start, run_end, start, end) >= max(run_end - run_start, end - start) / 2:
             placement.known = True
         elif run_end - run_start > end - start:
             placement.covered = True
+    placement.kept.sort(key=lambda s: s.start_time)
     return placement
+
+
+def _counted_once(stages: list[SleepStage]) -> list[SleepStage]:
+    """The stages in order, without the time an earlier one covers: sessions that overlap are stored with both."""
+    result: list[SleepStage] = []
+    last_end: datetime | None = None
+    for stage in sorted(stages, key=lambda s: s.start_time):
+        start = stage.start_time if last_end is None else max(stage.start_time, last_end)
+        if start < stage.end_time:
+            result.append(stage.model_copy(update={"start_time": start}))
+            last_end = stage.end_time
+    return result
+
+
+def _inside(stages: list[SleepStage], start: datetime, end: datetime) -> list[SleepStage]:
+    """The parts of the stages inside [start, end]."""
+    return [
+        s.model_copy(update={"start_time": max(s.start_time, start), "end_time": min(s.end_time, end)})
+        for s in stages
+        if s.start_time < end and s.end_time > start
+    ]
 
 
 def clip_stages(stages: list[SleepStage], start: datetime, end: datetime) -> list[SleepStage]:
