@@ -7,6 +7,8 @@ Supports both PUSH (inline records) and PING (callbackURL) per notification.
 import logging
 from typing import Any
 
+from sqlalchemy import text
+
 from app.database import DbSession
 from app.repositories import UserConnectionRepository
 from app.repositories.data_point_series_repository import WriteCounts
@@ -40,7 +42,10 @@ def process_wellness_items(
     (WEBHOOK source), any others are secondaries (LINKED_ACCOUNT source).
 
     Returns:
-        {"processed": int, "saved": int, "succeeded_users": list[str]}
+        {"processed": int, "saved": int, "succeeded_users": list[str], "failures": list[Exception]}
+
+    Each user's records commit on their own, so a failed write loses only its own, and a user is in
+    ``succeeded_users`` only once the records are stored.
     """
     user_items: dict[str, list[dict[str, Any]]] = {}
     # Maps secondary user_id → primary user_id for LINKED_ACCOUNT events.
@@ -85,6 +90,7 @@ def process_wellness_items(
     total_processed = sum(len(items) for items in user_items.values())
     total_saved = WriteCounts(0, 0)
     succeeded_users: list[str] = []
+    failures: list[Exception] = []
 
     for uid, items in user_items.items():
         trace_id = get_trace_id(uid) or request_trace_id
@@ -94,6 +100,9 @@ def process_wellness_items(
         try:
             with sync_run_context(SyncRunContext(run_id=run_id, source=sync_source, scope=SyncScope.LIVE)):
                 count = garmin_247.process_items_batch(db, uid, summary_type, items)
+                # COMMIT on a transaction that a caught error aborted rolls back without an error; this raises
+                db.execute(text("SELECT 1"))
+                db.commit()
             total_saved += count
             synced_user_ids.add(uid)
             succeeded_users.append(str(uid))
@@ -123,6 +132,8 @@ def process_wellness_items(
                 },
             )
         except Exception as e:
+            db.rollback()
+            failures.append(e)
             logger.error(
                 "Error processing wellness data",
                 provider="garmin",
@@ -133,4 +144,9 @@ def process_wellness_items(
             )
             errors.append(f"{summary_type} error: {e}")
 
-    return {"processed": total_processed, "saved": total_saved, "succeeded_users": succeeded_users}
+    return {
+        "processed": total_processed,
+        "saved": total_saved,
+        "succeeded_users": succeeded_users,
+        "failures": failures,
+    }

@@ -20,7 +20,6 @@ Authenticity
   ``GARMIN_ACCEPT_WEBHOOKS_WITHOUT_TOKEN`` is on.
 """
 
-import contextlib
 import json
 from typing import Any
 from uuid import uuid4
@@ -48,12 +47,40 @@ from app.services.providers.garmin.oauth import GarminOAuth
 from app.services.providers.garmin.workouts import GarminWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
-from app.utils.exceptions import InvalidInputError, WebhookVerificationError
+from app.utils.exceptions import (
+    InvalidInputError,
+    UnsavedDeliveryError,
+    WebhookVerificationError,
+    is_client_error,
+    is_constraint_violation,
+    is_database_error,
+)
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 from app.utils.webhook_callback import CALLBACK_TOKEN_PARAM, provider_webhook_url, redact_callback_url
 
 logger = get_logger(__name__)
+
+
+class _Unsaved:
+    """The part of a delivery that database errors kept from being stored."""
+
+    def __init__(self) -> None:
+        self.payload: dict[str, Any] = {}
+        self.cause: Exception | None = None
+
+    def add(self, data_type: str, items: Any, error: Exception) -> None:
+        """Keep ``items`` for the retry, unless no retry can store them (the user was deleted, a bad record)."""
+        if not is_database_error(error) or is_client_error(error):
+            return
+        if data_type == "activities":
+            self.payload.setdefault(data_type, []).extend(items)
+        else:
+            self.payload[data_type] = items
+        # A violation fails the task for good, so an error that a retry can clear goes first
+        if self.cause is None or (is_constraint_violation(self.cause) and not is_constraint_violation(error)):
+            self.cause = error
+
 
 WELLNESS_TYPES: list[str] = [
     "dailies",
@@ -274,7 +301,8 @@ class GarminWebhookHandler(BaseWebhookHandler):
         """Process a Garmin PUSH payload synchronously.
 
         Called by the ``process_webhook_push`` Celery task with its own DB session.
-        Raises on infrastructure errors so the task can retry.
+        A database error costs only the records it hit: the rest is saved and reported first, then
+        ``UnsavedDeliveryError`` hands the task the part to retry.
 
         An account import only saves records. It says nothing about what Garmin has delivered, so it leaves the
         backfill state and ``last_synced_at`` (where a reconnect starts its gap) alone.
@@ -283,23 +311,26 @@ class GarminWebhookHandler(BaseWebhookHandler):
         errors: list[str] = []
         synced_user_ids: set[str] = set()
         users_with_new_success: set[str] = set()
+        unsaved = _Unsaved()
 
         # --- data processing ---------------------------------------------
         act_result = self._process_activities(
-            db, payload, errors, synced_user_ids, users_with_new_success, trace_id, is_import=is_import
+            db, payload, errors, synced_user_ids, users_with_new_success, trace_id, unsaved, is_import=is_import
         )
         well_result = self._process_wellness(
-            db, payload, errors, synced_user_ids, users_with_new_success, trace_id, is_import=is_import
+            db, payload, errors, synced_user_ids, users_with_new_success, trace_id, unsaved, is_import=is_import
         )
 
         # --- commit + update last_synced_at ------------------------------
         db.commit()
 
         for uid in () if is_import else synced_user_ids:
-            with contextlib.suppress(Exception):
+            try:
                 connection = self.connection_repo.get_active_connection(db, uid, "garmin")
                 if connection:
                     self.connection_repo.update_last_synced_at(db, connection)
+            except Exception:
+                db.rollback()
 
         # --- build response ----------------------------------------------
         response: dict[str, Any] = {
@@ -311,9 +342,13 @@ class GarminWebhookHandler(BaseWebhookHandler):
             "backfill_chained": [],
         }
 
-        self._process_lifecycle_events(db, payload, response, trace_id)
+        self._process_lifecycle_events(db, payload, response, trace_id, unsaved)
         if not is_import:
             response["backfill_chained"] = self._chain_backfills(users_with_new_success, trace_id)
+        # Last: a type marked done above is not new to the retry, so only this run can chain the next one
+        if unsaved.cause is not None:
+            retry_payload = {**unsaved.payload, IMPORT_MARKER_KEY: True} if is_import else unsaved.payload
+            raise UnsavedDeliveryError(retry_payload, list(unsaved.payload), unsaved.cause) from unsaved.cause
         return response
 
     # ------------------------------------------------------------------
@@ -328,6 +363,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
         synced_user_ids: set[str],
         users_with_new_success: set[str],
         request_trace_id: str,
+        unsaved: _Unsaved,
         *,
         is_import: bool,
     ) -> dict[str, Any]:
@@ -336,9 +372,23 @@ class GarminWebhookHandler(BaseWebhookHandler):
         details: list[dict[str, Any]] = []
 
         for notification in payload.get("activities", []):
-            per_profile_results = process_activity_notification(
-                db, self.connection_repo, self.garmin_workouts, notification, request_trace_id
-            )
+            try:
+                per_profile_results = process_activity_notification(
+                    db, self.connection_repo, self.garmin_workouts, notification, request_trace_id
+                )
+            except Exception as e:
+                if not is_database_error(e):
+                    raise
+                db.rollback()
+                logger.error(
+                    "Error saving activity",
+                    provider="garmin",
+                    trace_id=request_trace_id,
+                    activity_id=notification.get("activityId"),
+                    error=describe_error(e),
+                )
+                unsaved.add("activities", [notification], e)
+                continue
             details.extend(per_profile_results)
             for result in per_profile_results:
                 status = result.get("status")
@@ -367,6 +417,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
         synced_user_ids: set[str],
         users_with_new_success: set[str],
         request_trace_id: str,
+        unsaved: _Unsaved,
         *,
         is_import: bool,
     ) -> dict[str, Any]:
@@ -385,9 +436,25 @@ class GarminWebhookHandler(BaseWebhookHandler):
                 count=len(items),
             )
 
-            result = process_wellness_items(
-                db, self.connection_repo, self.garmin_247, data_type, items, errors, synced_user_ids, request_trace_id
-            )
+            try:
+                result = process_wellness_items(
+                    db,
+                    self.connection_repo,
+                    self.garmin_247,
+                    data_type,
+                    items,
+                    errors,
+                    synced_user_ids,
+                    request_trace_id,
+                )
+            except Exception as e:  # the connection lookup; a failed save is in ``failures``
+                if not is_database_error(e):
+                    raise
+                db.rollback()
+                unsaved.add(data_type, items, e)
+                continue
+            for failure in result["failures"]:
+                unsaved.add(data_type, items, failure)
             wellness_results[data_type] = {"processed": result["processed"], "saved": result["saved"]}
 
             for uid_str in result.get("succeeded_users", []):
@@ -402,6 +469,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
         payload: dict[str, Any],
         response: dict[str, Any],
         request_trace_id: str,
+        unsaved: _Unsaved,
     ) -> None:
         if "userPermissionsChange" in payload:
             try:
@@ -415,6 +483,8 @@ class GarminWebhookHandler(BaseWebhookHandler):
                     trace_id=request_trace_id,
                     error=describe_error(e),
                 )
+                db.rollback()
+                unsaved.add("userPermissionsChange", payload["userPermissionsChange"], e)
                 response["userPermissionsChange"] = {"updated": 0, "errors": [str(e)]}
 
         if "deregistrations" in payload:
@@ -429,6 +499,8 @@ class GarminWebhookHandler(BaseWebhookHandler):
                     trace_id=request_trace_id,
                     error=describe_error(e),
                 )
+                db.rollback()
+                unsaved.add("deregistrations", payload["deregistrations"], e)
                 response["deregistrations"] = {"revoked": 0, "errors": [str(e)]}
 
     def _chain_backfills(self, users_with_new_success: set[str], request_trace_id: str) -> list[str]:

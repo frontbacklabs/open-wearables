@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from psycopg import Error as PsycopgError
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
 from psycopg.errors import IntegrityError as PsycopgIntegrityError
-from sqlalchemy.exc import IntegrityError, StatementError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 
 # ORM writes raise SQLAlchemy's wrapper; writes on the raw psycopg connection (COPY) raise psycopg's own
 INTEGRITY_ERRORS = (IntegrityError, PsycopgIntegrityError)
@@ -372,6 +372,34 @@ def describe_integrity_error(exc: IntegrityError | PsycopgIntegrityError) -> tup
 def is_unique_violation(exc: IntegrityError | PsycopgIntegrityError) -> bool:
     """A duplicate row, as opposed to a NOT NULL, CHECK or foreign key violation, which is our bug."""
     return isinstance(integrity_violation(exc), UniqueViolation)
+
+
+def is_client_error(exc: Exception) -> bool:
+    """A 4xx domain error or an FK violation from our own writes (the user was deleted meanwhile): the same
+    payload fails the same way on retry, so drop it like an upstream 4xx. A duplicate is a race that a retry
+    resolves; a NOT NULL or CHECK violation is our bug and fails the task."""
+    if isinstance(exc, INTEGRITY_ERRORS):
+        return isinstance(integrity_violation(exc), ForeignKeyViolation)
+    return isinstance(exc, AppError) and exc.is_client_error
+
+
+def is_database_error(exc: BaseException) -> bool:
+    """A failed statement, commit or connection, from SQLAlchemy or raw psycopg (a COPY)."""
+    return isinstance(exc, (SQLAlchemyError, PsycopgError))
+
+
+def is_constraint_violation(exc: BaseException) -> bool:
+    """A violation the same rows hit again on every retry; a duplicate is a race that a retry resolves."""
+    return isinstance(exc, INTEGRITY_ERRORS) and not is_unique_violation(exc)
+
+
+class UnsavedDeliveryError(Exception):
+    """Part of a webhook delivery was not saved: ``payload`` holds only that part, for the retry."""
+
+    def __init__(self, payload: dict[str, Any], failed: list[str], cause: Exception) -> None:
+        super().__init__(f"Not saved: {', '.join(failed)}")
+        self.payload = payload
+        self.cause = cause
 
 
 def public_error_text(exc: BaseException) -> str:

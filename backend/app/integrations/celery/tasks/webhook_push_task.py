@@ -13,7 +13,6 @@ from typing import Any
 
 from celery import Task, shared_task
 from kombu.exceptions import OperationalError
-from psycopg.errors import ForeignKeyViolation
 from redis import RedisError
 
 from app.config import settings
@@ -30,14 +29,14 @@ from app.services.providers.templates.base_webhook_handler import BaseWebhookHan
 from app.utils.exceptions import (
     INTEGRITY_ERRORS,
     REAUTH_REQUIRED,
-    AppError,
     ProviderError,
     ProviderRateLimitError,
     ReauthRequiredError,
+    UnsavedDeliveryError,
     describe_integrity_error,
-    integrity_violation,
+    is_client_error,
+    is_constraint_violation,
     is_provider_state_error,
-    is_unique_violation,
 )
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
@@ -183,15 +182,6 @@ def _emit_webhook_result(provider_name: str, result: Any) -> None:
         logger.debug("Failed to emit webhook sync status", provider=provider_name, exc_info=exc)
 
 
-def _is_client_error(exc: Exception) -> bool:
-    """A 4xx domain error or an FK violation from our own writes (the user was deleted meanwhile): the same
-    payload fails the same way on retry, so drop it like an upstream 4xx. A duplicate is a race that a retry
-    resolves; a NOT NULL or CHECK violation is our bug and fails the task."""
-    if isinstance(exc, INTEGRITY_ERRORS):
-        return isinstance(integrity_violation(exc), ForeignKeyViolation)
-    return isinstance(exc, AppError) and exc.is_client_error
-
-
 def _error_attributes(exc: Exception) -> dict[str, str]:
     """What failed, never str(exc) or a traceback: an IntegrityError's message carries the payload's values."""
     if isinstance(exc, INTEGRITY_ERRORS):
@@ -303,7 +293,12 @@ def process_webhook_push(
             )
         raise self.retry(exc=exc)
     except Exception as exc:
-        if _is_client_error(exc):
+        retry_args = None
+        if isinstance(exc, UnsavedDeliveryError):
+            # The rest of the delivery is stored: retry only what is not.
+            retry_args = (provider_name, exc.payload, request_trace_id)
+            exc = exc.cause
+        if is_client_error(exc):
             logger.warning(
                 "Webhook push task skipped — non-retriable error",
                 provider=provider_name,
@@ -313,7 +308,7 @@ def process_webhook_push(
             )
             _emit_final_failure(provider_name, handler, provider_user_id, exc)
             return {"status": "skipped", "reason": "non_retriable", "error_type": type(exc).__name__}
-        if isinstance(exc, INTEGRITY_ERRORS) and not is_unique_violation(exc):
+        if is_constraint_violation(exc):
             # Our bug, and the same payload violates the constraint again on every retry:
             # fail now, CeleryIntegration reports the raised exception to Sentry.
             logger.error(
@@ -336,7 +331,7 @@ def process_webhook_push(
         )
         if self.request.retries >= self.max_retries:
             _emit_final_failure(provider_name, handler, provider_user_id, exc)
-        raise self.retry(exc=exc)
+        raise self.retry(args=retry_args, exc=exc)
 
 
 def _google_retry_countdown(error: ProviderRateLimitError, attempt: int) -> int:
