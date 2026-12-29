@@ -1,19 +1,23 @@
 """A night Oura sends again, whole or split, under the same or a new id, is stored once."""
 
 from datetime import datetime, timedelta, timezone
+from itertools import pairwise
 from typing import Any, cast
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
+from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
-from app.models import DataSource, EventRecord, User
+from app.models import DataSource, EventRecord, EventRecordAggregate, User
 from app.schemas.enums import EventCategory, ProviderName
 from app.schemas.model_crud.activities import EventRecordCreate, EventRecordDetailCreate
 from app.schemas.model_crud.activities.sleep import SleepStage
 from app.services.event_record_service import event_record_service
 from app.services.providers.oura.data_247 import Oura247Data
 from app.services.providers.oura.strategy import OuraStrategy
+from app.utils.sleep_overlap import SleepCoveredError
 from tests.factories import DataSourceFactory, UserFactory
 
 BASE = datetime(2026, 3, 10, 22, 0, tzinfo=timezone.utc)
@@ -77,14 +81,46 @@ def _deliver(db: Session, user: User, session: Session_, **kwargs: Any) -> None:
     )
 
 
-def _stored(db: Session, user: User) -> list[tuple[int, int, int | None, int | None, int]]:
+def _sync(db: Session, user: User, sessions: list[Session_]) -> None:
+    """One Oura response, asleep throughout; the lowest heart rate is the length in minutes."""
+    raw = [
+        {
+            "id": external_id,
+            "type": "long_sleep",
+            "bedtime_start": _at(start).isoformat(),
+            "bedtime_end": _at(end).isoformat(),
+            "time_in_bed": (end - start) * 60,
+            "total_sleep_duration": (end - start) * 60,
+            "sleep_phase_30_sec": "2" * ((end - start) * 2),
+            "lowest_heart_rate": end - start,
+        }
+        for external_id, start, end in sessions
+    ]
+    data = cast(Oura247Data, OuraStrategy().data_247)
+    data.save_sleep_data(db, str(user.id), data.normalize_sleeps(raw, str(user.id)))
+
+
+def _rows(db: Session, user: User) -> list[EventRecord]:
     db.expire_all()
-    rows = (
+    return (
         db.query(EventRecord)
         .join(DataSource, EventRecord.data_source_id == DataSource.id)
         .filter(DataSource.user_id == user.id)
         .order_by(EventRecord.start_datetime)
+        .all()
     )
+
+
+def _ids(db: Session, user: User) -> list[str | None]:
+    return [row.external_id for row in _rows(db, user)]
+
+
+def _lowest_heart_rates(db: Session, user: User) -> list[int]:
+    ids = [row.id for row in _rows(db, user)]
+    return [int(row.avg) for row in db.query(EventRecordAggregate).filter(EventRecordAggregate.record_id.in_(ids))]
+
+
+def _stored(db: Session, user: User) -> list[tuple[int, int, int | None, int | None, int]]:
     return [
         (
             int((row.start_datetime - BASE).total_seconds() // 60),
@@ -93,7 +129,7 @@ def _stored(db: Session, user: User) -> list[tuple[int, int, int | None, int | N
             row.sleep_detail.sleep_time_in_bed_minutes,
             len(row.sleep_detail.sleep_stages or []),
         )
-        for row in rows
+        for row in _rows(db, user)
     ]
 
 
@@ -140,6 +176,7 @@ def test_half_under_a_new_id_replaces_only_that_half(db: Session, user: User) ->
 
 def test_whole_night_replaced_by_two_halves(db: Session, user: User) -> None:
     _deliver(db, user, ("whole", 0, 480))
+    _deliver(db, user, SECOND)
     for _ in range(3):
         _deliver(db, user, FIRST)
         _deliver(db, user, SECOND)
@@ -170,22 +207,107 @@ def test_other_providers_keep_merging(db: Session, user: User) -> None:
     assert _stored(db, user)[0][4] == 6
 
 
-@pytest.mark.parametrize("night_first", [True, False])
-def test_short_session_inside_a_night_does_not_replace_it(db: Session, user: User, night_first: bool) -> None:
-    def item(external_id: str, start: int, end: int) -> dict[str, Any]:
-        return {
-            "id": external_id,
-            "type": "long_sleep",
-            "bedtime_start": _at(start).isoformat(),
-            "bedtime_end": _at(end).isoformat(),
-            "time_in_bed": (end - start) * 60,
-            "total_sleep_duration": (end - start) * 60,
-            "sleep_phase_5_min": "2" * ((end - start) // 5),
-        }
+def test_part_of_a_stored_night_leaves_it_alone(db: Session, user: User) -> None:
+    _deliver(db, user, ("night", 0, 480))
+    with pytest.raises(SleepCoveredError):
+        _deliver(db, user, ("part", 200, 230))
+    assert _stored(db, user) == [(0, 480, 470, 480, 3)]
+    assert _ids(db, user) == ["night"]
 
-    data = cast(Oura247Data, OuraStrategy().data_247)
-    sessions = [item("night", 0, 480), item("short", 200, 230)]
-    for _ in range(3):
-        raw = sessions if night_first else sessions[::-1]
-        data.save_sleep_data(db, str(user.id), data.normalize_sleeps(raw, str(user.id)))
-        assert _stored(db, user) == [(0, 480, 480, 480, 1)]
+
+def test_same_id_may_shrink_a_night(db: Session, user: User) -> None:
+    _deliver(db, user, ("night", 0, 480))
+    _deliver(db, user, ("night", 0, 200))
+    assert _stored(db, user) == [(0, 200, 190, 200, 3)]
+
+
+def test_part_of_one_session_leaves_the_split_night_alone(db: Session, user: User) -> None:
+    _deliver(db, user, FIRST)
+    _deliver(db, user, SECOND)
+    with pytest.raises(SleepCoveredError):
+        _deliver(db, user, ("part", 300, 330))
+    assert _stored(db, user) == SPLIT_NIGHT
+
+
+@pytest.mark.parametrize("again", [("first", 0, 290), ("first-again", 0, 290)])
+def test_time_shared_with_a_kept_session_counts_once(db: Session, user: User, again: Session_) -> None:
+    _deliver(db, user, FIRST)
+    _deliver(db, user, SECOND)
+    _deliver(db, user, again)
+    # 290 minutes delivered, ten of them awake, and the 190 after them from the second session
+    assert _stored(db, user) == [(0, 480, 470, 480, 5)]
+    stages = _rows(db, user)[0].sleep_detail.sleep_stages
+    assert all(a["end_time"] <= b["start_time"] for a, b in pairwise(stages))
+
+
+def test_replaced_id_is_not_kept(db: Session, user: User) -> None:
+    _deliver(db, user, FIRST)
+    _deliver(db, user, SECOND)
+    _deliver(db, user, ("second-again", 232, 478))
+    assert _ids(db, user) == ["second-again"]
+
+
+class TestCreatedEvent:
+    @pytest.fixture
+    def announce(self, mocker: MockerFixture) -> MagicMock:
+        return mocker.patch("app.services.event_record_service.on_sleep_created", autospec=True)
+
+    def test_night_after_a_part_of_it_is_announced_under_its_own_id(
+        self, db: Session, user: User, announce: MagicMock
+    ) -> None:
+        _deliver(db, user, ("part", 200, 230))
+        _deliver(db, user, ("night", 0, 480))
+        assert _stored(db, user) == [(0, 480, 470, 480, 3)]
+        first, second = (call.kwargs for call in announce.call_args_list)
+        # The event is deduplicated by record id
+        assert first["record_id"] != second["record_id"] == _rows(db, user)[0].id
+        assert (second["start_time"], second["duration_seconds"]) == (_at(0).isoformat(), 480 * 60)
+        _deliver(db, user, ("night", 0, 480))
+        assert announce.call_count == 2
+
+    def test_resent_night_is_not_announced_again(self, db: Session, user: User, announce: MagicMock) -> None:
+        _deliver(db, user, ("old", 0, 480))
+        _deliver(db, user, ("new", 5, 470))
+        assert announce.call_count == 1
+
+    def test_longer_session_in_the_same_window_keeps_the_record(
+        self, db: Session, user: User, announce: MagicMock
+    ) -> None:
+        _deliver(db, user, ("part", 0, 40))
+        _deliver(db, user, ("other", 150, 300))
+        _deliver(db, user, ("whole", 0, 100))
+        assert _stored(db, user) == [(0, 300, 230, 250, 6)]
+        assert announce.call_count == 2
+
+    def test_session_values_move_to_the_night(self, db: Session, user: User) -> None:
+        _sync(db, user, [("part", 200, 230)])
+        _deliver(db, user, ("night", 0, 480))  # Carries no heart rate of its own
+        assert _lowest_heart_rates(db, user) == [30]
+
+
+class TestOneSync:
+    @pytest.mark.parametrize("night_first", [True, False])
+    def test_part_of_a_night_does_not_replace_it(self, db: Session, user: User, night_first: bool) -> None:
+        sessions = [("night", 0, 480), ("part", 200, 230)]
+        for _ in range(3):
+            _sync(db, user, sessions if night_first else sessions[::-1])
+            assert _stored(db, user) == [(0, 480, 480, 480, 1)]
+            assert _ids(db, user) == ["night"]
+
+    def test_values_of_a_covered_part_stay_out_of_the_night(self, db: Session, user: User) -> None:
+        _sync(db, user, [("night", 0, 480), ("part", 200, 230)])
+        assert _lowest_heart_rates(db, user) == [480]
+
+    @pytest.mark.parametrize("order", [(FIRST, SECOND), (SECOND, FIRST)])
+    def test_night_split_in_two_is_right_after_one_sync(
+        self, db: Session, user: User, order: tuple[Session_, Session_]
+    ) -> None:
+        _sync(db, user, [("whole", 0, 480)])
+        for _ in range(3):
+            _sync(db, user, list(order))
+            assert _stored(db, user) == [(0, 480, 430, 430, 2)]
+
+    def test_three_sessions_with_the_longest_between_are_one_night(self, db: Session, user: User) -> None:
+        for _ in range(3):
+            _sync(db, user, [("a", 0, 60), ("b", 100, 400), ("c", 450, 520)])
+            assert _stored(db, user) == [(0, 520, 430, 430, 3)]

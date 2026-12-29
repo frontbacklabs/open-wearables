@@ -1,5 +1,6 @@
 """Oura Ring 247 Data implementation for sleep, readiness, heart rate, activity, and SpO2."""
 
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
@@ -51,6 +52,7 @@ from app.services.timeseries_service import timeseries_service
 from app.utils.conversion import energy_difference, seconds_to_minutes, sleep_seconds_to_minutes
 from app.utils.dates import offset_of, offset_to_iso, parse_iso_datetime, to_rfc3339
 from app.utils.logging_setup import describe_error
+from app.utils.sleep_overlap import SleepCoveredError
 from app.utils.structured_logging import LogContext, get_logger
 
 logger = get_logger(__name__)
@@ -736,8 +738,9 @@ class Oura247Data(Base247DataTemplate):
         """Save normalized sleep data to database as EventRecord with SleepDetails."""
         provider_user_id, trace_id = log_ctx or LogContext()
         count = 0
-        # Longest last: a short session inside a night takes the stored night's place, so the night must follow it
-        for normalized_sleep in sorted(normalized_items, key=lambda item: item.get("duration_seconds") or 0):
+        waiting = deque((item, True) for item in normalized_items)
+        while waiting:
+            normalized_sleep, may_wait = waiting.popleft()
             sleep_id = normalized_sleep["id"]
 
             start_dt = None
@@ -822,6 +825,12 @@ class Oura247Data(Base247DataTemplate):
                 )
                 sleep_record_id = stored.id
                 count += 1
+            except SleepCoveredError:
+                if may_wait:
+                    # The longer session may be one Oura has split, and its other part replaces it: try again then
+                    waiting.append((normalized_sleep, False))
+                    continue
+                # Its readings are saved below, but not as values of the stored night
             except Exception as e:
                 db.rollback()
                 logger.error(

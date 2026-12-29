@@ -136,15 +136,33 @@ def standing_deliveries(deliveries: Sequence[SleepDelivery]) -> list[SleepDelive
     return [delivery for _, delivery in sorted(standing, key=lambda d: d[0])]
 
 
+class SleepCoveredError(Exception):
+    """A longer stored session covers the delivered one, so it is not stored."""
+
+
 # Stored stages further apart than this belong to different sessions of a merged night
 _SESSION_GAP = timedelta(minutes=1)
 
 
-def stages_outside_session(stages: list[SleepStage], start: datetime, end: datetime) -> list[SleepStage]:
-    """The stored stages of a merged night's other sessions, without the copies of the one at [start, end].
+@dataclass
+class NightPlacement:
+    """Where a delivered session belongs in a stored night of one or more sessions."""
 
-    A stored session is a run of stages without a gap. It is the delivered one when they share at least half
-    of the shorter of the two. Repeated copies of a stage count once.
+    # Stages of the sessions the delivery does not replace, each stored copy once
+    kept: list[SleepStage] = field(default_factory=list)
+    # The delivery replaces a stored session
+    replaces: bool = False
+    # One it replaces is the same session: they share at least half of the longer one
+    known: bool = False
+    # A stored session more than twice as long covers it
+    covered: bool = False
+
+
+def place_in_night(stages: list[SleepStage], start: datetime, end: datetime) -> NightPlacement:
+    """Compare a session at [start, end] with each session of a stored night, a run of stages without a gap.
+
+    Two that share less than half of the shorter one are separate. Otherwise the delivery replaces the stored
+    one, unless it is only a part of it.
     """
     distinct = sorted({(s.start_time, s.end_time, s.stage): s for s in stages}.values(), key=lambda s: s.start_time)
     runs: list[list[SleepStage]] = []
@@ -155,10 +173,31 @@ def stages_outside_session(stages: list[SleepStage], start: datetime, end: datet
             run_end = stage.end_time
         runs[-1].append(stage)
         run_end = max(run_end, stage.end_time)
-    kept: list[SleepStage] = []
+    placement = NightPlacement()
     for run in runs:
         run_start, run_end = run[0].start_time, max(s.end_time for s in run)
-        shared = min(run_end, end) - max(run_start, start)
-        if shared <= timedelta(0) or shared < min(run_end - run_start, end - start) / 2:
-            kept += run
-    return kept
+        shared = overlap(run_start, run_end, start, end)
+        shorter, longer = sorted((run_end - run_start, end - start))
+        if not shared or shared < shorter / 2:
+            placement.kept += run
+            continue
+        placement.replaces = True
+        if shared >= longer / 2:
+            placement.known = True
+        elif run_end - run_start > end - start:
+            placement.covered = True
+    return placement
+
+
+def clip_stages(stages: list[SleepStage], start: datetime, end: datetime) -> list[SleepStage]:
+    """The parts of the stages outside [start, end]."""
+    parts = [
+        stage.model_copy(update={"start_time": part_start, "end_time": part_end})
+        for stage in stages
+        for part_start, part_end in (
+            (stage.start_time, min(stage.end_time, start)),
+            (max(stage.start_time, end), stage.end_time),
+        )
+        if part_start < part_end
+    ]
+    return sorted(parts, key=lambda s: s.start_time)
