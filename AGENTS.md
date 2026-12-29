@@ -557,7 +557,8 @@ fork divergence.
     same when they share at least half of the longer one: the delivery replaces it. If they
     share half of the shorter one only, the longer one stands: a night replaces a stored part
     of it, and `SleepCoveredError` keeps a part from replacing a stored night. The night's
-    other sessions stay. Without this every sync appends the stages again, or drops the other
+    other sessions stay. `most_overlap_first` picks the row that holds the session when a
+    night is stored as two. Without this every sync appends the stages again, or drops the other
     half of the night. Off for other providers. Candidate for upstreaming.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
