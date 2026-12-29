@@ -63,7 +63,9 @@ _MESSAGE_LIST_PAGE_SIZE = 250
 _PAYLOAD_DELETE_BATCH_SIZE = 100
 
 # Listing one user's messages can make Svix scan its whole message table, which takes
-# far longer than the SDK's default 15 s.
+# far longer than the SDK's default 15 s. The limit is per request: one purge makes several
+# and can hold its worker thread for longer. There is no overall deadline, because nothing is
+# deleted until every page is listed, so a purge cut short would start again from the first page.
 _PAYLOAD_DELETION_TIMEOUT_SECONDS = 180.0
 
 
