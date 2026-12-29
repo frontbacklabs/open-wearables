@@ -10,7 +10,7 @@ version: 0.2
 #   downgrade: aws codebuild start-build --project-name open-wearables-migrate \
 #     --environment-variables-override \
 #       name=MIGRATION_DIRECTION,value=downgrade \
-#       name=MIGRATION_TARGET,value=-1
+#       name=MIGRATION_TARGET,value=<rev-id>
 #
 # Roll back to an image from before the provider token encryption (AGENTS.md rule 52):
 #   aws codebuild start-build --project-name open-wearables-migrate \
@@ -22,11 +22,12 @@ version: 0.2
 # The target is <branch>@<revision>: it undoes only the upstream branch that holds the
 # encryption migration 7045b6620672. The other targets do not work here: f11911aa1228
 # undoes only the merge revision f11911bb1228 and leaves the tokens encrypted, and -1
-# (also the default) fails with "Ambiguous walk" while the head is a merge revision.
+# fails with "Ambiguous walk" while the head is a merge revision.
 #
 # MIGRATION_DIRECTION (upgrade|downgrade) and MIGRATION_TARGET (any alembic
-# revision: head, -1, -2, <rev-id>, base; empty = head/-1 by direction) are
-# project environment variables — change them per build or on the project.
+# revision: head, <rev-id>, <branch>@<rev-id>, base) are project environment
+# variables — change them per build or on the project. An upgrade without a target
+# goes to head. A downgrade without one fails before it touches the database.
 #
 # Auth is passwordless: the project runs in the ren-vpc private subnets wearing
 # ren-app-sg (which ren-db-sg already trusts on 5432), mints an RDS IAM auth
@@ -78,7 +79,7 @@ phases:
           --region "$DEPLOY_REGION")"
         case "$MIGRATION_DIRECTION" in
           upgrade)   target="${MIGRATION_TARGET:-head}" ;;
-          downgrade) target="${MIGRATION_TARGET:--1}" ;;
+          downgrade) target="${MIGRATION_TARGET:?a downgrade needs a revision, see the top of buildspec.migrate.yml}" ;;
           *) echo "MIGRATION_DIRECTION must be upgrade or downgrade" >&2; exit 1 ;;
         esac
         echo "=== alembic current (before) ==="

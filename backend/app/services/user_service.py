@@ -8,7 +8,7 @@ from app.database import DbSession
 from app.integrations.celery.tasks.release_app_seat_task import release_app_seat
 from app.models import User
 from app.repositories.data_source_repository import DataSourceRepository
-from app.repositories.detached_sources import deletion_lock_timeout
+from app.repositories.detached_sources import deletion_lock_timeout, request_lock_timeout
 from app.repositories.user_repository import UserRepository
 from app.schemas.model_crud.user_management import (
     UserConnectionSummary,
@@ -88,7 +88,9 @@ class UserService(AppService[UserRepository, User, UserCreateInternal, UserUpdat
         self._ensure_external_user_id_free(db_session, updater.external_user_id, current=user)
         update_data = updater.model_dump(exclude_unset=True)
         internal_updater = UserUpdateInternal(**update_data)
-        return self.crud.update(db_session, user, internal_updater)
+        # Fork (AGENTS.md rule 14): a sync that created a data source holds the user's row until it commits
+        with request_lock_timeout(db_session, "A sync is writing this user's data. Nothing was changed, try again."):
+            return self.crud.update(db_session, user, internal_updater)
 
     def delete(self, db_session: DbSession, object_id: UUID | str | int, raise_404: bool = False) -> User | None:
         """Delete a user by ID.

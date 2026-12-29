@@ -304,7 +304,8 @@ fork divergence.
     waits for another provider's sync while later batches of its own provider wait for its locks.
     At 15 s they were cancelled and their samples lost. Every writer that resolves a source or
     takes `lock_users` before saving needs it; the rollup doesn't, because it is retried, and a
-    deletion has its own `lock_timeout`. `_reset_session` also recovers savepoint steps whose
+    deletion has its own `lock_timeout`. A user update gives up after 5 s with a retryable 503
+    (`request_lock_timeout`), so a request never waits for a whole sync. `_reset_session` also recovers savepoint steps whose
     handlers commit internally. Upstream's `step` only calls `rollback()`; taking
     it drops the recovery. Keep all four through merges; if the global timeout is
     ever dropped the three compensations go with it.
