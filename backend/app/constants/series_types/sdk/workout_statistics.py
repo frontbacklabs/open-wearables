@@ -1,3 +1,4 @@
+from decimal import Decimal
 from enum import StrEnum
 
 from app.schemas.enums import SeriesType
@@ -192,3 +193,17 @@ def get_series_type_from_workout_statistic_type(workout_statistic_type: str) -> 
     Returns None when the metric type is not supported.
     """
     return WORKOUT_STATISTIC_TYPE_TO_SERIES_TYPE.get(workout_statistic_type)
+
+
+def normalize_weather_humidity(value: Decimal) -> Decimal | None:
+    """
+    Workout humidity as a percentage from 0 to 100, or None when it can't be one.
+
+    The iOS SDK multiplies HealthKit's percentage by 100 (66% arrives as 6600). A value already in range is kept,
+    so an SDK that sends the plain percentage needs no change here.
+    """
+    if not value.is_finite():
+        return None
+    if value > 100:
+        value /= 100
+    return value if 0 <= value <= 100 else None

@@ -23,7 +23,11 @@ from app.constants.series_types.sdk import (
 )
 from app.constants.series_types.sdk.metric_types import METRIC_TYPE_TO_SERIES_TYPE
 from app.constants.series_types.sdk.workout_samples import WORKOUT_ROUTE_FIELD_TO_SERIES_TYPE, WORKOUT_SAMPLE_TYPES
-from app.constants.series_types.sdk.workout_statistics import WORKOUT_ENERGY_SERIES, WORKOUT_STATISTIC_STAT
+from app.constants.series_types.sdk.workout_statistics import (
+    WORKOUT_ENERGY_SERIES,
+    WORKOUT_STATISTIC_STAT,
+    normalize_weather_humidity,
+)
 from app.constants.series_types.workout_detail_stats import UNDECIDED_WORKOUT_SERIES
 from app.constants.workout_types import get_unified_sdk_workout_type
 from app.database import DbSession
@@ -588,6 +592,11 @@ class ImportService:
                 continue
 
             series_type = get_series_type_from_workout_statistic_type(stat.type)
+            if series_type == SeriesType.weather_humidity:
+                value = normalize_weather_humidity(value)
+                if value is None:
+                    logger.warning("Skipped workout humidity outside 0-100%", provider=provider)
+                    continue
             if series_type:
                 time_series_samples.append(
                     TimeSeriesSampleCreate(
