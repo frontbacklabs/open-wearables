@@ -8,7 +8,7 @@ Covers:
 """
 
 import re
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import DEFAULT, MagicMock, create_autospec, patch
@@ -34,6 +34,7 @@ from svix.api import (
 )
 from svix.api.errors.http_error import HttpError
 
+from app.config import Settings
 from app.integrations.celery.tasks.emit_webhook_event_task import emit_webhook_event
 from app.models import Developer
 from app.schemas.enums import SeriesType
@@ -46,6 +47,7 @@ from app.services.outgoing_webhooks.events import (
     _dispatch,
     on_connection_created,
     on_connection_revoked,
+    on_extension_event,
     on_sleep_created,
     on_sync_completed,
     on_sync_data_type_finished,
@@ -1123,6 +1125,67 @@ class TestIterEndpoints:
             list(svix_service.iter_endpoints("app_1"))
 
 
+class TestAllowedEventTypes:
+    @pytest.fixture(autouse=True)
+    def _webhooks_enabled(self) -> Generator[None, None, None]:
+        with patch("app.services.outgoing_webhooks.svix.is_enabled", autospec=True, return_value=True):
+            yield
+
+    @pytest.fixture
+    def queued(self, mocker: MockerFixture) -> Callable[[], list[str]]:
+        app = mocker.patch("app.services.outgoing_webhooks.events.celery_app", autospec=True)
+        return lambda: [call.kwargs["args"][0] for call in app.send_task.call_args_list]
+
+    @pytest.mark.parametrize("setting", ["", " ", " , "])
+    def test_every_type_is_queued_without_a_list(
+        self, setting: str, queued: Callable[[], list[str]], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(svix_service.settings, "outgoing_webhook_event_types", setting)
+
+        for event_type in WebhookEventType:
+            _dispatch(event_type, {})
+
+        assert queued() == list(WebhookEventType)
+
+    def test_every_type_is_queued_by_default(self) -> None:
+        assert Settings.model_fields["outgoing_webhook_event_types"].default == ""
+
+    @pytest.mark.parametrize(
+        ("setting", "expected"),
+        [
+            ("sync.completed", ["sync.completed"]),
+            (" sync.completed , workout.created,", ["sync.completed", "workout.created"]),
+        ],
+    )
+    def test_only_listed_types_are_queued(
+        self,
+        setting: str,
+        expected: list[str],
+        queued: Callable[[], list[str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(svix_service.settings, "outgoing_webhook_event_types", setting)
+
+        for event_type in WebhookEventType:
+            _dispatch(event_type, {})
+
+        # sync.data_type.completed and sync.started look alike but are other types
+        assert queued() == expected
+
+    def test_readings_are_dropped_and_the_finished_sync_is_queued(
+        self, queued: Callable[[], list[str]], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(svix_service.settings, "outgoing_webhook_event_types", "sync.completed")
+        user_id = uuid4()
+
+        on_timeseries_batch_saved(user_id=str(user_id), provider="garmin", series_type="heart_rate", sample_count=1)
+        on_extension_event("my_extension.thing.created", {}, user_id=str(user_id), idempotency_key=None)
+        assert queued() == []
+
+        on_sync_completed(user_id=str(user_id), provider="garmin", source="sdk", run_id="sdk_abc", status="success")
+        assert queued() == ["sync.completed"]
+
+
 # conftest replaces register_event_types for every test; this is the real one.
 _register_event_types = svix_service.register_event_types
 
@@ -1176,6 +1239,39 @@ def test_event_type_sync_registers_the_extensions_types() -> None:
     client.event_type.patch.assert_not_called()
     [created] = [c.args[0] for c in client.event_type.create.call_args_list]
     assert (created.name, created.description) == ("my_extension.thing.created", "A thing was created.")
+
+
+@pytest.mark.parametrize(
+    ("setting", "unknown"),
+    [
+        ("", None),
+        ("sync.completed,my_extension.thing.created", None),
+        ("sync.complete,sync.completed,Workout.created", ["Workout.created", "sync.complete"]),
+    ],
+)
+def test_unknown_names_in_the_event_type_list_are_logged_at_startup(
+    setting: str, unknown: list[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(svix_service.settings, "outgoing_webhook_event_types", setting)
+    client = _svix_client()
+    client.event_type.list.side_effect = httpx.ConnectError("down")
+
+    with (
+        patch("app.services.outgoing_webhooks.svix._client", client),
+        patch(
+            "app.services.outgoing_webhooks.svix.collect_webhook_event_types",
+            autospec=True,
+            return_value={"my_extension.thing.created": "A thing was created."},
+        ),
+        patch("app.services.outgoing_webhooks.svix.logger", autospec=True) as logger,
+    ):
+        _register_event_types()
+
+    if unknown is None:
+        logger.error.assert_not_called()
+    else:
+        logger.error.assert_called_once()
+        assert logger.error.call_args.kwargs["unknown_event_types"] == unknown
 
 
 def test_dispatch_logs_an_unserializable_payload_as_an_error_and_does_not_raise() -> None:

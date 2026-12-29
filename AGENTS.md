@@ -649,6 +649,11 @@ fork divergence.
     `SeriesAggregateRepository.stale_edge_day` in `_period_timeseries`: a day that holds none
     of the requested series must not be a page edge, or paging stops at it with no cursor.
     Candidate for upstreaming.
+54. **Webhook event types (FRO-12039).** Keep `OUTGOING_WEBHOOK_EVENT_TYPES` in
+    `buildspec.yml`'s `SHARED_ENVIRONMENT`, and the `is_event_type_allowed` check in
+    `_dispatch` (`backend/app/services/outgoing_webhooks/events.py`). Every core and
+    extension event goes through `_dispatch`; a new emitter must too. Add a type to the
+    list before a receiver needs it. The check is a candidate for upstreaming.
 49. **Garmin export import route (FRO-11976).** Keep `POST /api/v1/providers/garmin/import`
     (`import_garmin_export` in `backend/app/api/routes/v1/garmin_import.py`, included in
     `v1/__init__.py`). It lets a server with an API key queue a user's own Garmin export
