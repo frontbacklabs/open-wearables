@@ -258,7 +258,9 @@ An earlier release's `app` container stops at startup when the database has migr
 docker compose run --rm app uv run alembic downgrade <revision>
 ```
 
-**Within 7 days of the upgrade** the tokens are still plaintext: downgrade and switch the images in the usual way, in any order.
+A downgrade to a release from before the short ids of series samples also drops columns the newer containers query. Stop `app`, `celery-worker` and `celery-beat` before it, whenever you run it, and don't use the variant below that keeps them running.
+
+**Within 7 days of the upgrade** the tokens are still plaintext, so the downgrade has nothing to decrypt.
 
 **After 7 days** the downgrade also decrypts every stored token, so the earlier release can read them:
 
@@ -273,7 +275,7 @@ docker compose run --rm app uv run alembic downgrade <revision>
 
 4. Start the earlier images only when it returns `0`.
 
-If you can't keep the containers stopped for the whole downgrade, run it while they run and keep the newer `celery-beat` and `celery-worker` up afterwards: newer containers can still write an encrypted token for a while, and the job they run decrypts it within 5 minutes. Then switch the images:
+If you can't keep the containers stopped for the whole downgrade, and the earlier release already has the short ids, run it while they run and keep the newer `celery-beat` and `celery-worker` up afterwards: newer containers can still write an encrypted token for a while, and the job they run decrypts it within 5 minutes. Then switch the images:
 
 1. Wait at least 2 minutes after the downgrade finishes and run the query until it returns `0`.
 2. Stop the newer `app`, `celery-worker` and `celery-beat`. A token write still in progress either completes before they stop or is discarded.

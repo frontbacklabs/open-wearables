@@ -395,8 +395,15 @@ _LOCK_MOVING_DAYS = text(f"""
     )
     SELECT DISTINCT data_source_id, series_type_definition_id, day FROM locked WHERE day != new_day
 """)
+# Fork (AGENTS.md rule 53): fills the short ids like the merge does. The rewrite misses a sample updated between its
+# snapshot and its lock, so every statement that updates one has to leave it filled.
 _RESTORE_REPLACED = text("""
-    UPDATE series_sample s SET value = k.value, window_seconds = NULL
+    UPDATE series_sample s SET value = k.value, window_seconds = NULL,
+        user_short_id = (
+            SELECT u.short_id FROM data_source d JOIN "user" u ON u.id = d.user_id WHERE d.id = s.data_source_id
+        ),
+        source_short_id = (SELECT d.short_id FROM data_source d WHERE d.id = s.data_source_id),
+        type_short_id = s.series_type_definition_id
     FROM unnest(CAST(:type_ids AS int[]), CAST(:times AS timestamptz[]), CAST(:values AS numeric[]))
         AS k(type_id, recorded_at, value)
     WHERE s.data_source_id = :source_id AND s.series_type_definition_id = k.type_id AND s.recorded_at = k.recorded_at

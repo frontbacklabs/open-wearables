@@ -290,7 +290,7 @@ fork divergence.
     then keep both guards through merges.
 14. **Statement timeout and cancelled-statement recovery.** `db_statement_timeout_ms`
     (15 s) in `config.py` and the `connect_args` `-c statement_timeout` in
-    `database.py` are fork-only — upstream sets no global timeout. Two compensations
+    `database.py` are fork-only — upstream sets no global timeout. Three compensations
     hang off it: `_BULK_STATEMENT_TIMEOUT_MS` + `SET LOCAL` in
     `DataPointSeriesRepository._insert_data_points` (the pull-lookback merge
     rewrites tens of thousands of rows and needs minutes, not 15 s), and
@@ -298,10 +298,13 @@ fork divergence.
     inside a savepoint's release leaves a transaction context registered over a
     closed transaction that neither `rollback()` nor `close()` clears — unwind it
     via `__exit__` or every later statement raises "closed transaction inside
-    context manager"). `_reset_session` also recovers savepoint steps whose
+    context manager"). A third, `_SOURCE_INSERT_TIMEOUT_MS` in `DataSourceRepository._resolve_many`,
+    lets a new source wait for another provider's first sync of the same user: upstream's short
+    id trigger (#2230) locks the user's row until commit, and at 15 s the second sync was
+    cancelled and its samples lost. `_reset_session` also recovers savepoint steps whose
     handlers commit internally. Upstream's `step` only calls `rollback()`; taking
-    it drops the recovery. Keep all three through merges; if the global timeout is
-    ever dropped the two compensations go with it.
+    it drops the recovery. Keep all four through merges; if the global timeout is
+    ever dropped the three compensations go with it.
 15. **Live-sync mode switcher stays hidden.** This deployment runs a hybrid
     upstream cannot express — `pull` mode plus manually registered provider
     subscriptions, i.e. webhook push freshness *and* pull reconciliation
@@ -645,7 +648,8 @@ fork divergence.
     older code sends ciphertext to the providers, they reject it and the connections are
     revoked. Use `buildspec.migrate.yml` with the target `bc7919069555@67de921ac7cd`:
     `f11911aa1228` only undoes `f11911bb1228` and leaves the tokens encrypted, and `-1`
-    fails on a merge revision.
+    fails on a merge revision. Stop every container before this downgrade, also in the first 7
+    days: it drops the short id columns, which the code being rolled back still queries.
     Keep that job loading `SECRET_KEY`, or it cannot decrypt them. A changed `SECRET_KEY` needs
     `backend/scripts/change_secret_key.py`. Never compare these columns with a value in SQL or
     write them in raw SQL, because every write gives a different ciphertext: load them through
@@ -662,7 +666,9 @@ fork divergence.
     With `NOWAIT` a busy batch fails at once and `rewrite_series_short_ids` tries it again,
     then parks the source and finishes it later. Upstream #2254, not merged yet, adds a
     statement of the same shape (`_FILL_EMPTY` in `series_short_key_repository.py`): give it
-    `NOWAIT` too when taking it. `tests/tasks/test_rewrite_short_ids_locks.py` covers this.
+    `NOWAIT` too when taking it. The rewrite skips a sample that is updated between its snapshot
+    and its lock, so every statement that updates a sample must also fill its short ids, as the
+    merge and `_RESTORE_REPLACED` do. `tests/tasks/test_rewrite_short_ids_locks.py` covers this.
 47. **Rollup retries (FRO-10920).** Keep failed rollup days held for a later run in
     `backend/app/integrations/rollup_queue.py` (`HELD_DAYS_KEY`, `FAILED_ATTEMPTS_KEY`,
     `RETRY_WAITS_SECONDS`, `hold_failed_days`, `queue_due_days` and the held-day handling in

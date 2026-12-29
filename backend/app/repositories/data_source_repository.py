@@ -87,6 +87,11 @@ _INSERT_FIELDS = (
 )
 
 
+# Fork (AGENTS.md rule 14): how long creating a source may wait. The short id trigger locks the user's row until commit,
+# so it waits for a first sync of the user's other provider, whose merge may take this long.
+_SOURCE_INSERT_TIMEOUT_MS = 300_000
+
+
 def _version_key(version: str) -> tuple[int, ...] | None:
     """Dotted ASCII numbers, else None; never raises, so an odd version only skips the update."""
     parts = version.split(".")
@@ -349,7 +354,11 @@ class DataSourceRepository(
         # The short id trigger locks each user's row; one order keeps concurrent batches from deadlocking
         pending.sort(key=lambda row: row.user_id or "")
         values = [{field: getattr(row, field) for field in _INSERT_FIELDS} for row in pending]
+        default_timeout = db_session.execute(text("SELECT current_setting('statement_timeout')")).scalar_one()
+        set_timeout = text("SELECT set_config('statement_timeout', :timeout, true)")
+        db_session.execute(set_timeout, {"timeout": str(_SOURCE_INSERT_TIMEOUT_MS)})
         db_session.execute(insert(self.model).values(values).on_conflict_do_nothing())
+        db_session.execute(set_timeout, {"timeout": default_timeout})
         # Re-read so a row a concurrent sync inserted first is returned instead of the transient one
         stored = self._load(db_session, provider, {row.user_id for row in pending if row.user_id is not None})
         pending_ids = {id(row) for row in pending}
