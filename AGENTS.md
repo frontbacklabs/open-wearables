@@ -653,8 +653,10 @@ fork divergence.
     this sync must first run the migration downgrade with the same `SECRET_KEY`. Otherwise the
     older code sends ciphertext to the providers, they reject it and the connections are
     revoked. Use `buildspec.migrate.yml` with the target `bc7919069555@67de921ac7cd`:
-    `f11911aa1228` only undoes `f11911bb1228` and leaves the tokens encrypted, and `-1`
-    fails on a merge revision. Stop every container before this downgrade, also in the first 7
+    `f11911aa1228` leaves the tokens encrypted, and so does `-1`, which undoes only the newest
+    migration or fails on a merge revision. The downgrade also drops `series_aggregate_repair`,
+    the only copies that can undo the daily total repair (rule 51): to undo it, run its `--restore`
+    before the containers stop. Stop every container before this downgrade, also in the first 7
     days: it drops the short id columns, which the code being rolled back still queries.
     Keep that job loading `SECRET_KEY`, or it cannot decrypt them. A changed `SECRET_KEY` needs
     `backend/scripts/change_secret_key.py`. Never compare these columns with a value in SQL or
@@ -737,7 +739,8 @@ fork divergence.
     ("blocked"). Keep emptied rows in one attempt with the days their samples moved to (`moved_to`, `_groups`),
     and keep the row if such a day is closed to the repair (`_open_days`): deleted alone, their samples would be in
     no total. Keep ranges short and the retry a day at a time after a statement timeout, or busy sources
-    fail and the pass repeats forever. Remove the task, script, beat entry and startup step after about
+    fail and the pass repeats forever. A downgrade below `f10924aa1228`, the one in rule 52 too, drops the
+    copies: run `--restore` first if the repair has to be undone. Remove the task, script, beat entry and startup step after about
     2027-05-01, once the marker is set and the copies are past their 30 days; the table then goes with a new
     migration.
 48. **Sleep minute rounding (FRO-11760).** Convert sleep durations from seconds with
