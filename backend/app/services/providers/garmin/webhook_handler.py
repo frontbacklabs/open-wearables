@@ -70,7 +70,7 @@ class _Unsaved:
         self.cause: Exception | None = None
 
     def add(self, data_type: str, items: Any, error: Exception) -> None:
-        """Keep ``items`` for the retry, unless no retry can store them (the user was deleted, a bad record)."""
+        """Keep ``items`` for the retry, unless no retry can store them (a bug, or the user was deleted)."""
         if not is_database_error(error) or is_client_error(error):
             return
         if data_type == "activities":

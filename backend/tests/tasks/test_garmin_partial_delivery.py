@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.constants.celery_tasks import CeleryTask
 from app.integrations.celery.tasks.webhook_push_task import process_webhook_push
+from app.integrations.redis_client import get_redis_client
 from app.models import DataSource, EventRecord, ProviderPriority, SeriesSample, User, UserConnection
 from app.repositories import UserConnectionRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository, WriteCounts
@@ -29,6 +30,7 @@ from app.services.providers.garmin.workouts import GarminWorkouts
 
 TASK_MODULE = "app.integrations.celery.tasks.webhook_push_task"
 HANDLER_MODULE = "app.services.providers.garmin.webhook_handler"
+DATA_MODULE = "app.services.providers.garmin.data_247"
 NOW = datetime(2026, 1, 13, tzinfo=timezone.utc)
 
 # In the order the handler saves them.
@@ -359,3 +361,83 @@ def test_a_constraint_violation_fails_the_task_after_the_rest_is_saved(garmin: G
 
     assert failure.value.__cause__ is violation
     assert garmin.stored() == {"hrv", "pulseox"}
+
+
+def test_a_night_that_was_not_stored_is_not_announced(garmin: Garmin) -> None:
+    """Its scores fail after the night was written: the next type's commit must not send its event."""
+    payload = _delivery(garmin.garmin_user_id, "hrv")
+    payload["sleeps"] = [
+        {
+            "userId": garmin.garmin_user_id,
+            "summaryId": "sleep-1",
+            "calendarDate": "2026-01-13",
+            "startTimeInSeconds": 1768260000,
+            "durationInSeconds": 28800,
+            "startTimeOffsetInSeconds": 0,
+            "validation": "ENHANCED_FINAL",
+            "overallSleepScore": {"value": 80, "qualifierKey": "GOOD"},
+        }
+    ]
+
+    def fail(db: Session, _scores: list[Any]) -> int:
+        _statement_timeout(db)
+        return 0
+
+    with (
+        patch("app.services.event_record_service.svix_service.is_enabled", return_value=True),
+        patch("app.services.event_record_service.on_sleep_created") as announced,
+    ):
+        with patch(f"{DATA_MODULE}.health_score_service.bulk_create", side_effect=fail) as scores:
+            garmin.run(payload)
+
+        scores.assert_called_once()
+        assert garmin.stored() == {"hrv"}
+        assert garmin.activities() == set()
+        assert garmin.retried == {"sleeps": payload["sleeps"]}
+        announced.assert_not_called()
+
+        garmin.run(garmin.retried)
+
+    assert len(garmin.activities()) == 1
+    announced.assert_called_once()
+
+
+def test_the_retry_of_a_full_epoch_slot_keeps_the_earlier_epochs(garmin: Garmin) -> None:
+    """The epochs of an earlier request are only in Redis: a slot is dropped there once it is stored."""
+
+    def epoch(activity_type: str, steps: int, active: int) -> dict[str, Any]:
+        return {
+            "epochs": [
+                {
+                    "userId": garmin.garmin_user_id,
+                    "summaryId": f"epoch-{activity_type}",
+                    "activityType": activity_type,
+                    "startTimeInSeconds": 1768290000,
+                    "startTimeOffsetInSeconds": 0,
+                    "durationInSeconds": 900,
+                    "activeTimeInSeconds": active,
+                    "steps": steps,
+                }
+            ]
+        }
+
+    def steps() -> list[int]:
+        with garmin.sessions() as db:
+            query = (
+                select(SeriesSample.value)
+                .join(DataSource, SeriesSample.data_source_id == DataSource.id)
+                .where(DataSource.user_id == str(garmin.user_id))
+                .where(SeriesSample.series_type_definition_id == get_series_type_id(SeriesType.steps))
+            )
+            return [int(value) for value in db.scalars(query)]
+
+    garmin.run(epoch("WALKING", 420, 600))
+    with patch.dict(SERIES, {"epochs": SeriesType.steps}):
+        garmin.run(epoch("RUNNING", 300, 300), "epochs")
+    assert garmin.retried is not None
+    assert steps() == [420]
+
+    garmin.run(garmin.retried)
+
+    assert steps() == [720]
+    assert get_redis_client().keys(f"garmin:epochs:{garmin.user_id}:*") == []
