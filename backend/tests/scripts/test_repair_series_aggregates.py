@@ -30,6 +30,7 @@ from app.integrations.celery.tasks import repair_series_aggregates_task
 from app.integrations.celery.tasks.repair_series_aggregates_task import (
     LOCK_KEY,
     MIGRATION,
+    POSITION_KEY,
     bound_statements,
     repair_series_aggregates,
 )
@@ -43,10 +44,11 @@ from app.models import (
     SeriesSample,
 )
 from app.models.archival_setting import ArchivalSetting
+from app.models.data_point_series_archive import DataPointSeriesArchive
 from app.repositories.data_migration_repository import DataMigrationRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
 from app.repositories.series_rollup_repository import SeriesRollupRepository
-from app.schemas.enums import ComputedBy, PeriodKind, ProviderName, SeriesType, get_series_type_id
+from app.schemas.enums import AggregationMethod, ComputedBy, PeriodKind, ProviderName, SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import CalendarPeriod, TimeSeriesSampleCreate
 from app.services import series_aggregate_repair
 from app.services.archival_service import archival_service
@@ -221,6 +223,12 @@ def is_done(sessions: Sessions) -> bool:
         return DataMigrationRepository().is_completed(db, MIGRATION)
 
 
+def stored_position() -> list[Any]:
+    stored = get_redis_client().get(POSITION_KEY)
+    assert isinstance(stored, str)
+    return json.loads(stored)
+
+
 def copies(sessions: Sessions) -> dict[tuple[int, date], tuple[bool, bool, bool]]:
     """Per (type, day): whether its copy has a before and an after, and was restored."""
     with sessions() as db:
@@ -324,7 +332,7 @@ class TestRepair:
 
         assert snapshot(sessions, "event_record_aggregate") == before
 
-    def test_tells_consumers_and_queues_recent_days_for_the_merge(
+    def test_tells_consumers_and_queues_every_changed_day_for_the_merge(
         self, sessions: Sessions, seeding: Session, mocker: MockerFixture
     ) -> None:
         emit = mocker.patch.object(series_aggregate_repair, "emit_data_changed")
@@ -343,16 +351,21 @@ class TestRepair:
             ((user_id, 2), options),
             ((user_id, 1), options),
         ]
-        assert rollup_queue.pop_reconcile_days(10) == [(user_id, recent)]
+        assert rollup_queue.pop_reconcile_days(10) == [(user_id, day) for day in (recent, DAY, BEFORE)]
 
 
-def seed_shared_key(db: Session, source_id: UUID, day: date = DAY) -> None:
+def seed_shared_key(db: Session, source_id: UUID, day: date = DAY, series_type: SeriesType = STEPS) -> None:
     """``day`` is too high and, recalculated at +14:00, starts at the same instant as the right row of the day before
     at -10:00: the two would share a key."""
-    add_samples(db, source_id, {at(12, day - timedelta(days=1)): 5}, "-10:00")
-    add_samples(db, source_id, {at(1, day): 7}, "+14:00")
-    add_row(db, source_id, day - timedelta(days=1), [5], "-10:00")
-    add_row(db, source_id, day, [7, 7], "+13:00")
+    add_samples(db, source_id, {at(12, day - timedelta(days=1)): 5}, "-10:00", series_type)
+    add_samples(db, source_id, {at(1, day): 7}, "+14:00", series_type)
+    add_row(db, source_id, day - timedelta(days=1), [5], "-10:00", series_type)
+    add_row(db, source_id, day, [7, 7], "+13:00", series_type)
+
+
+def seed_right_day(db: Session, source_id: UUID, day: date) -> None:
+    add_samples(db, source_id, {at(14, day): 9})
+    add_row(db, source_id, day, [9], WEST)
 
 
 class TestSharedKey:
@@ -433,6 +446,49 @@ class TestSharedKey:
         assert _script.restore(dry_run=False)["skipped"] == 0
         assert snapshot(sessions) == before
 
+    @pytest.mark.parametrize("beside", [False, True], ids=["one range", "two ranges"])
+    def test_an_emptied_row_and_the_day_that_needs_its_key_go_together(
+        self, sessions: Sessions, seeding: Session, source_id: UUID, beside: bool
+    ) -> None:
+        # The samples left DAY for the day before, and another day of the range stays blocked.
+        add_samples(seeding, source_id, {at(11, BEFORE): 5, at(12, BEFORE): 6}, "-10:00")
+        add_row(seeding, source_id, DAY, [5, 6], "+14:00")
+        add_row(seeding, source_id, BEFORE, [5], WEST)
+        blocked = DAY + timedelta(days=4)
+        seed_shared_key(seeding, source_id, blocked)
+        if beside:
+            seed_right_day(seeding, source_id, BEFORE - timedelta(days=6))
+
+        result = repair_series_aggregates()
+
+        assert (result["low"], result["emptied"], result["failed"]) == (1, 1, 0)
+        with sessions() as db:
+            stored, actual = rows_of(db, source_id), samples_of(db, source_id)
+            assert stored.keys() == actual.keys()
+            assert {day for (type_id, day), row in stored.items() if row != actual[(type_id, day)]} == {blocked}
+
+    @pytest.mark.parametrize("holder", [BEFORE, AFTER], ids=["moved back", "moved on"])
+    @pytest.mark.parametrize("beside", [False, True], ids=["one range", "two ranges"])
+    def test_an_emptied_row_stays_while_the_day_with_its_samples_is_blocked(
+        self, sessions: Sessions, seeding: Session, source_id: UUID, holder: date, beside: bool
+    ) -> None:
+        """Deleted alone, its samples would be in no total."""
+        seed_shared_key(seeding, source_id, holder, HEART_RATE)
+        moved = {at(1): 5, at(2): 6} if holder == BEFORE else {at(21): 5, at(22): 6}
+        add_samples(seeding, source_id, moved, WEST if holder == BEFORE else "+05:00")
+        add_row(seeding, source_id, DAY, [5, 6])
+        add_row(seeding, source_id, holder, [5], WEST)
+        if beside:
+            seed_right_day(seeding, source_id, min(DAY, holder) - timedelta(days=6))
+        before = snapshot(sessions)
+
+        result = repair_series_aggregates()
+
+        assert (counts(result), result["blocked"], result["failed"]) == ({"sources": 1}, 2, 0)
+        assert snapshot(sessions) == before
+        assert copies(sessions) == {}
+        assert is_done(sessions)
+
     def test_restore_undoes_a_day_that_took_the_key_another_gave_up(
         self, sessions: Sessions, seeding: Session, source_id: UUID
     ) -> None:
@@ -511,6 +567,32 @@ class TestSlowRanges:
             stored.pop((get_series_type_id(STEPS), AFTER + timedelta(days=1)))
             assert stored == samples_of(db, source_id)
 
+    def test_a_recalculation_that_times_out_is_done_a_day_at_a_time(
+        self, sessions: Sessions, seeding: Session, mocker: MockerFixture
+    ) -> None:
+        source_id = DataSourceFactory().id
+        seeding.commit()
+        for day in (BEFORE, DAY):
+            add_samples(seeding, source_id, {at(14, day): 9})
+            add_row(seeding, source_id, day, [9, 9], WEST)
+        recalculate_days = series_aggregate_repair._rollup_repo.recalculate_days
+
+        def slow(db: Session, source_id: UUID, days: set[date]) -> Any:
+            if len(days) > 1:
+                db.execute(text("SET LOCAL statement_timeout = '5ms'"))
+                db.execute(text("SELECT pg_sleep(5)"))
+            return recalculate_days(db, source_id, days)
+
+        recalculate = mocker.patch.object(series_aggregate_repair._rollup_repo, "recalculate_days", side_effect=slow)
+
+        result = repair_series_aggregates()
+
+        assert (counts(result), result["days"], result["failed"]) == ({"high": 2, "sources": 1}, 2, 0)
+        assert recalculate.call_count == 3
+        assert is_done(sessions)
+        with sessions() as db:
+            assert rows_of(db, source_id) == samples_of(db, source_id)
+
     def test_a_day_that_always_times_out_fails_its_source_only(
         self, sessions: Sessions, seeding: Session, time_out: Callable[..., Any], mocker: MockerFixture
     ) -> None:
@@ -547,7 +629,6 @@ class TestSlowRanges:
         seeding: Session,
         time_out: Callable[..., Any],
         mocker: MockerFixture,
-        next_run: Any,
     ) -> None:
         mocker.patch.object(repair_series_aggregates_task, "_BUDGET_SECONDS", 0)
         source_id = seed_wrong_days(seeding)
@@ -557,9 +638,8 @@ class TestSlowRanges:
         positions = []
         while not results[-1]["finished"]:
             assert len(results) < 7
-            position = next_run.call_args.kwargs["kwargs"]
-            positions.append((position["source_id"], position["day"]))
-            results.append(repair_series_aggregates(**position))
+            positions.append(tuple(stored_position()[1:3]))
+            results.append(repair_series_aggregates())
 
         # The first run did one day; each later one the next.
         days = [BEFORE, DAY, AFTER]
@@ -597,7 +677,9 @@ class TestLeftAlone:
         assert snapshot(sessions) == before
         assert copies(sessions) == {}
 
-    @pytest.mark.parametrize("case", ["provider", "reconciled", "global cutoff", "source mark", "detached"])
+    @pytest.mark.parametrize(
+        "case", ["provider", "reconciled", "global cutoff", "source mark", "old archive", "detached"]
+    )
     def test_rows_the_repair_never_touches(self, sessions: Sessions, seeding: Session, case: str) -> None:
         source_id = seed_wrong_days(seeding)
         source = seeding.query(DataSource).filter_by(id=source_id)
@@ -611,6 +693,19 @@ class TestLeftAlone:
                 seeding.merge(ArchivalSetting(id=1, rollup_enabled=True, deleted_before=AFTER))
             case "source mark":
                 rollup_queue.mark_source_deleted_before(source_id, AFTER)
+            case "old archive":
+                seeding.add_all(
+                    DataPointSeriesArchive(
+                        id=uuid4(),
+                        data_source_id=source_id,
+                        series_type_definition_id=row.series_type_definition_id,
+                        bucket_start_at=row.period_start,
+                        aggregation_type=AggregationMethod.SUM,
+                        value=1,
+                        sample_count=row.count,
+                    )
+                    for row in seeding.query(SeriesAggregate).filter_by(data_source_id=source_id)
+                )
             case "detached":
                 source.update({"user_id": None})
         seeding.commit()
@@ -671,7 +766,7 @@ class TestRuns:
         assert rollup_queue.take_lock() is not None
 
     def test_a_source_too_large_for_one_run_gets_done(
-        self, sessions: Sessions, seeding: Session, mocker: MockerFixture, next_run: Any
+        self, sessions: Sessions, seeding: Session, mocker: MockerFixture
     ) -> None:
         """Without time for more, each run still does the next range of days, right ones included."""
         mocker.patch.object(repair_series_aggregates_task, "_BUDGET_SECONDS", 0)
@@ -685,14 +780,14 @@ class TestRuns:
         while not result["finished"]:
             assert runs < 7
             assert not is_done(sessions)
-            result, runs = repair_series_aggregates(**next_run.call_args.kwargs["kwargs"]), runs + 1
+            result, runs = repair_series_aggregates(), runs + 1
 
         assert is_done(sessions)
         with sessions() as db:
             assert rows_of(db, source_id) == samples_of(db, source_id)
 
     def test_a_busy_rollup_ends_the_run_and_a_later_one_finishes(
-        self, sessions: Sessions, seeding: Session, mocker: MockerFixture, next_run: Any
+        self, sessions: Sessions, seeding: Session, mocker: MockerFixture
     ) -> None:
         mocker.patch.object(series_aggregate_repair, "LOCK_WAIT_SECONDS", 0.2)
         mocker.patch.object(series_aggregate_repair, "_LOCK_POLL_SECONDS", 0.05)
@@ -706,13 +801,58 @@ class TestRuns:
         assert snapshot(sessions) == before
         assert copies(sessions) == {}
         assert not is_done(sessions)
-        position = next_run.call_args.kwargs["kwargs"]
-        assert position["source_id"] == str(source_id)
+        assert stored_position()[1] == str(source_id)
 
         rollup_queue.release_lock(token)
-        assert repair_series_aggregates(**position)["finished"]
+        assert repair_series_aggregates()["finished"]
         with sessions() as db:
             assert rows_of(db, source_id) == samples_of(db, source_id)
+
+    def test_a_failure_early_in_the_pass_leaves_it_unfinished(
+        self, sessions: Sessions, seeding: Session, mocker: MockerFixture
+    ) -> None:
+        """Whichever run ends the pass knows of it, and the next pass starts from the first source again."""
+        mocker.patch.object(repair_series_aggregates_task, "_BUDGET_SECONDS", 0)
+        first, second = sorted([seed_wrong_days(seeding), seed_wrong_days(seeding)])
+        fix = series_aggregate_repair._fix
+
+        def failing(db: Session, source_id: UUID, days: list[date]) -> Any:
+            if source_id == first:
+                raise RuntimeError
+            return fix(db, source_id, days)
+
+        patched = mocker.patch.object(series_aggregate_repair, "_fix", side_effect=failing)
+        for expected in (False, True):
+            result = repair_series_aggregates()
+            runs = 1
+            while not result["finished"]:
+                assert runs < 12
+                result, runs = repair_series_aggregates(), runs + 1
+            assert result["failed"] == (0 if expected else 1)
+            assert is_done(sessions) == expected
+            assert get_redis_client().get(POSITION_KEY) is None
+            patched.side_effect = fix
+        with sessions() as db:
+            assert rows_of(db, first) == samples_of(db, first)
+
+    def test_a_run_that_lost_its_lock_leaves_the_position_alone(
+        self, sessions: Sessions, seeding: Session, mocker: MockerFixture
+    ) -> None:
+        mocker.patch.object(repair_series_aggregates_task, "_BUDGET_SECONDS", 0)
+        source_id = seed_wrong_days(seeding)
+        theirs = json.dumps([None, str(source_id), DAY.isoformat(), 1])
+        wrong_rows = series_aggregate_repair._repo.wrong_rows
+
+        def taken_over(*args: Any) -> Any:
+            get_redis_client().set(LOCK_KEY, "another run")
+            get_redis_client().set(POSITION_KEY, theirs)
+            return wrong_rows(*args)
+
+        mocker.patch.object(series_aggregate_repair._repo, "wrong_rows", side_effect=taken_over)
+
+        repair_series_aggregates()
+
+        assert get_redis_client().get(POSITION_KEY) == theirs
 
     def test_one_run_at_a_time(self) -> None:
         get_redis_client().set(LOCK_KEY, "1")

@@ -7,7 +7,7 @@ only read, and every changed row is copied to series_aggregate_repair in the sam
 
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import date, timedelta
 from itertools import batched
 from typing import NamedTuple
@@ -40,6 +40,8 @@ _SOURCES_PER_QUERY = 100
 # Saved copies put back per transaction: each reads a day of samples.
 _RESTORES_PER_COMMIT = 50
 COPY_AGE = timedelta(days=30)
+# How many days away a new offset can move a sample: offsets span 26 hours.
+_MOVE_REACH = 2
 _OLD_COPIES_PER_COMMIT = 1000
 
 _repo = SeriesAggregateRepairRepository()
@@ -48,10 +50,6 @@ _rollup_repo = SeriesRollupRepository()
 
 class RollupBusyError(Exception):
     """Another rollup held the lock for longer than a fix waits."""
-
-
-class RangeTooSlowError(Exception):
-    """Finding the wrong rows of several days hit the statement timeout: they have to be read one at a time."""
 
 
 class Position(NamedTuple):
@@ -105,7 +103,11 @@ def repair_sources(
                         break
                     try:
                         counts += _repair_range(db, source_id, days, dry_run)
-                    except RangeTooSlowError:
+                    except DBAPIError as exc:
+                        # The statement timeout, in any step: a day at a time reads less.
+                        if len(days) == 1 or not isinstance(exc.orig, QueryCanceled):
+                            raise
+                        db.rollback()
                         ranges.extendleft([day] for day in reversed(days))
                         continue
                     stepped = True
@@ -172,19 +174,15 @@ def _find(db: DbSession, source_id: UUID, days: list[date]) -> list[FoundRow]:
     mark = rollup_queue.source_deleted_before(source_id) or date.min
     frozen_before = max(mark, ArchivalSettingRepository().deleted_before(db) or date.min)
     fresh = [day for day in days if day >= frozen_before]
-    if not fresh:
-        return []
-    try:
-        return _repo.wrong_rows(db, source_id, fresh)
-    except DBAPIError as exc:
-        if len(days) > 1 and isinstance(exc.orig, QueryCanceled):
-            db.rollback()
-            raise RangeTooSlowError from exc
-        raise
+    return _repo.wrong_rows(db, source_id, fresh) if fresh else []
 
 
 def _fix(db: DbSession, source_id: UUID, days: list[date]) -> Counter[str]:
-    """Correct the rows of these days in one transaction; returns them by kind and the days changed."""
+    """Correct the rows of these days in one transaction; returns them by kind and the days changed.
+
+    An emptied row goes only together with the wrong days that may hold its samples now, in this range or beside it:
+    deleted alone, while such a day stays blocked, those samples would be in no total at all.
+    """
     token = _take_rollup_lock()
     try:
         # An SDK or COROS upload that moves samples holds this lock until it commits.
@@ -198,11 +196,13 @@ def _fix(db: DbSession, source_id: UUID, days: list[date]) -> Counter[str]:
         if not wrong:
             db.rollback()
             return Counter()
+        beside = _days_around(row.day for row in wrong if row.kind is Kind.EMPTIED) - set(days)
+        # A day per statement, so this can't time out where the range itself didn't.
+        found_beside = [row for day in sorted(beside) for row in _find(db, source_id, [day])]
+        wrong += [row for row in found_beside if row.kind in (Kind.HIGH, Kind.LOW)]
         attempts = [(wrong, _correct(db, source_id, wrong))]
-        wrong_days = sorted({row.day for row in wrong})
-        if attempts[0][1] is None and len(wrong_days) > 1:
-            by_day = [[row for row in wrong if row.day == day] for day in wrong_days]
-            attempts = [(rows, _correct(db, source_id, rows)) for rows in by_day]
+        if attempts[0][1] is None and len(groups := _groups(wrong)) > 1:
+            attempts = [(rows, _correct(db, source_id, rows)) for rows in groups]
         db.commit()
     except BaseException:
         db.rollback()
@@ -210,12 +210,12 @@ def _fix(db: DbSession, source_id: UUID, days: list[date]) -> Counter[str]:
     finally:
         rollup_queue.release_lock(token)
     changed = {day for _, days_changed in attempts for day in days_changed or ()}
-    blocked = [rows[0].day for rows, days_changed in attempts if days_changed is None]
+    # A day beside the range is counted with its own.
+    blocked = sorted({row.day for rows, days_changed in attempts if days_changed is None for row in rows} & set(days))
     if changed:
         if settings.reconcile_enabled:
-            # As after a rollup: older days are merged only when a read asks for them.
-            stored_since = date.today() - timedelta(days=settings.reconcile_stored_days)
-            rollup_queue.queue_reconcile_days((user_id, day) for day in sorted(changed) if day >= stored_since)
+            # Older days too, unlike after a rollup: a merged total already stored for one would stay wrong.
+            rollup_queue.queue_reconcile_days((user_id, day) for day in sorted(changed))
         emit_data_changed(user_id, len(changed), source="rollup", operation="repair_series_aggregates")
     for day in blocked:
         logger.warning(
@@ -225,6 +225,20 @@ def _fix(db: DbSession, source_id: UUID, days: list[date]) -> Counter[str]:
         )
     corrected = Counter(str(row.kind) for rows, days_changed in attempts if days_changed is not None for row in rows)
     return corrected + Counter({"days": len(changed), str(Kind.BLOCKED): len(blocked)})
+
+
+def _days_around(days: Iterable[date]) -> set[date]:
+    return {day + timedelta(days=step) for day in days for step in range(-_MOVE_REACH, _MOVE_REACH + 1)}
+
+
+def _groups(wrong: list[FoundRow]) -> list[list[FoundRow]]:
+    """The rows by day, with the days around an emptied row in one group."""
+    groups: list[set[date]] = [{day} for day in sorted({row.day for row in wrong})]
+    for emptied in {row.day for row in wrong if row.kind is Kind.EMPTIED}:
+        around = _days_around([emptied])
+        near = [group for group in groups if group & around]
+        groups = [group for group in groups if not group & around] + [set().union(*near)]
+    return [[row for row in wrong if row.day in group] for group in sorted(groups, key=min)]
 
 
 def _correct(db: DbSession, source_id: UUID, wrong: list[FoundRow]) -> set[date] | None:

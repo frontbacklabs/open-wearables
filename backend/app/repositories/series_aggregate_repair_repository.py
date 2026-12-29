@@ -26,6 +26,7 @@ _COMPUTED_DAY = "a.data_source_id = :source_id AND a.computed_by = 'open_wearabl
 
 _ROW_DAYS = text(f"SELECT DISTINCT {_ROW_DAY} AS day FROM series_aggregate a WHERE {_COMPUTED_DAY} ORDER BY day")
 
+# stored: without the rows built from the old archive, whose samples were deleted on purpose.
 # moved: the samples of an emptied row's own period, all of which belong to another local day by now.
 _WRONG_ROWS = text(f"""
     WITH stored AS MATERIALIZED (
@@ -33,6 +34,11 @@ _WRONG_ROWS = text(f"""
             a.count, a.avg
         FROM series_aggregate a
         WHERE {_COMPUTED_DAY} AND a.period_start >= :lo AND a.period_start < :hi AND {_ROW_DAY} = ANY(:days)
+            AND NOT EXISTS (
+                SELECT 1 FROM data_point_series_archive o
+                WHERE o.data_source_id = a.data_source_id AND o.bucket_start_at = a.period_start
+                    AND o.series_type_definition_id = a.series_type_definition_id
+            )
     ), actual AS (
         SELECT s.series_type_definition_id AS type_id, {_SAMPLE_DAY} AS day, count(*) AS count, avg(s.value) AS avg
         FROM series_sample s
