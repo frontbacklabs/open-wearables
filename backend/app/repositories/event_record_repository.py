@@ -2133,6 +2133,33 @@ class EventRecordRepository(
             .first()
         )
 
+    def find_other_sleep_overlapping(
+        self, db_session: DbSession, user_id: str, record: EventRecordCreate, stored_id: UUID
+    ) -> list[EventRecord]:
+        """Sleep of the record's source that overlaps it, besides the stored_id row.
+
+        A row another save has locked is left out: waiting for a second lock could deadlock two saves of one night.
+        """
+        filters = [
+            DataSource.user_id == user_id,
+            DataSource.source == record.source,
+            self.model.category == EventCategory.SLEEP,
+            self.model.type == "sleep_session",
+            self.model.start_datetime < record.end_datetime,
+            self.model.end_datetime > record.start_datetime,
+            self.model.id != stored_id,
+        ]
+        if record.provider is not None:
+            filters.append(DataSource.provider == record.provider)
+        return (
+            db_session.query(self.model)
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .options(selectinload(self.model.sleep_detail))
+            .filter(*filters)
+            .with_for_update(of=self.model, skip_locked=True)
+            .all()
+        )
+
     def claim_sleep_stored_without_id(self, db_session: DbSession, user_id: str, record: EventRecordCreate) -> None:
         """Give the record's external_id to the overlapping night of its provider stored without one.
 

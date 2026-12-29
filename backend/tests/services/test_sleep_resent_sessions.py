@@ -317,6 +317,52 @@ class TestOneSync:
             _sync(db, user, sessions)
             assert _stored(db, user) == stored
 
+    @pytest.mark.parametrize("new_id", ["new", "b"])
+    @pytest.mark.parametrize(
+        "stored",
+        [
+            [("a", 0, 200), ("b", 330, 600)],
+            [("a", 0, 60), ("b", 200, 600)],
+            [("b", 0, 400), ("a", 540, 600)],
+            [("a", 0, 200), ("b", 210, 340), ("d", 500, 600), ("c", 400, 480)],
+        ],
+    )
+    def test_night_stored_as_two_rows_and_sent_as_one_is_one_row(
+        self, db: Session, user: User, stored: list[Session_], new_id: str
+    ) -> None:
+        _sync(db, user, stored)
+        assert len(_rows(db, user)) == 2
+        for _ in range(2):
+            _sync(db, user, [(new_id, 0, 600)])
+            assert _stored(db, user) == [(0, 600, 600, 600, 1)]
+        assert _lowest_heart_rates(db, user) == [600]
+
+    @pytest.mark.parametrize("kept_last", [True, False])
+    def test_session_kept_from_a_second_row_joins_the_night(self, db: Session, user: User, kept_last: bool) -> None:
+        kept, joined = ("d", 450, 600), ("new", 0, 400)
+        _sync(db, user, [("a", 0, 200), ("c", 330, 400), kept])
+        assert len(_rows(db, user)) == 2
+        for _ in range(2):
+            _sync(db, user, [joined, kept] if kept_last else [kept, joined])
+            assert _stored(db, user) == [(0, 600, 550, 550, 2)]
+
+    def test_session_moved_under_its_id_leaves_no_copy(self, db: Session, user: User) -> None:
+        _sync(db, user, [("other", 0, 100), ("moved", 800, 1000)])
+        _sync(db, user, [("moved", 0, 300)])
+        assert all(end <= 300 for _, end, *_ in _stored(db, user))
+
+    def test_rows_come_back_when_the_delivery_is_not_stored(self, db: Session, user: User) -> None:
+        _deliver(db, user, ("no stages", 0, 600), merge_adjacent=False)
+        [row] = _rows(db, user)
+        row.sleep_detail.sleep_stages = None
+        db.commit()
+        _deliver(db, user, ("part", 100, 200), merge_adjacent=False)
+        _deliver(db, user, ("night", 300, 580), merge_adjacent=False)
+        before = _stored(db, user)
+        _deliver(db, user, ("night", 0, 600))
+        db.commit()
+        assert _stored(db, user) == before
+
     def test_session_in_a_gap_of_the_night_adds_its_time_in_bed(self, db: Session, user: User) -> None:
         for _ in range(3):
             _sync(db, user, [("a", 0, 90), ("c", 190, 480), ("b", 140, 180)])
