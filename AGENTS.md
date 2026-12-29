@@ -552,13 +552,13 @@ fork divergence.
 40. Upstream anonymous telemetry is off in our deployment (TELEMETRY_ENABLED=false in buildspec SHARED_ENVIRONMENT): it sends usage data to openwearables.io and its exact series_sample count exceeds our statement_timeout (Backend Engineer, FRO-8646).
 55. **A re-sent Oura session replaces its copy (FRO-12124).** Keep `replace_resent=True` in
     Oura's `save_sleep_data`, `_with_other_sessions` in `event_record_service.py` and
-    `stages_outside_session` in `utils/sleep_overlap.py`. A merged night is one row holding
-    several Oura sessions, and Oura can re-send any of them, also under a new id. The
-    delivery takes the place of the stored session it shares at least half of the shorter
-    one with; the night's other sessions stay. Without this every sync appends the stages
-    again, or drops the other half of the night. `save_sleep_data` saves the longest session
-    last, so a short one inside a night can't replace it. Off for other providers. Candidate
-    for upstreaming.
+    `place_in_night` in `utils/sleep_overlap.py`. A merged night is one row holding several
+    Oura sessions, and Oura can re-send any of them, also under a new id. Two sessions are the
+    same when they share at least half of the longer one: the delivery replaces it. If they
+    share half of the shorter one only, the longer one stands: a night replaces a stored part
+    of it, and `SleepCoveredError` keeps a part from replacing a stored night. The night's
+    other sessions stay. Without this every sync appends the stages again, or drops the other
+    half of the night. Off for other providers. Candidate for upstreaming.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
     `f09130aa1201`. Its composite FK follows sample rekeys and cascades all
