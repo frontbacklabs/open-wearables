@@ -1,6 +1,6 @@
 import contextlib
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from typing import NamedTuple, cast
 from uuid import UUID, uuid4
 
@@ -10,7 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.constants.devices_map import infer_device_type, is_host_model
 from app.constants.devices_map.device_types import APPLE_SOURCE_APP_PREFIX
 from app.constants.sdk_providers import SDK_PROVIDERS
-from app.database import DbSession
+from app.database import REQUEST_SESSION, DbSession
 from app.models import DataSource, EventRecord, HealthScore, ProviderPriority, UserConnection
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.detached_sources import deletion_lock_timeout
@@ -85,6 +85,29 @@ _INSERT_FIELDS = (
     "source_app_id",
     "device_manufacturer",
 )
+
+
+# Fork (AGENTS.md rule 14): how long a sync may wait for another one, whose merge has the same budget.
+_SYNC_WAIT_TIMEOUT_MS = 300_000
+
+
+@contextlib.contextmanager
+def waiting_for_syncs(db_session: DbSession) -> Generator[None]:
+    """Let the block's statements outwait another sync of the user, then put the statement timeout back.
+
+    The short id trigger locks the user's row until commit, so a sync that creates a source waits for one of another
+    provider. Meanwhile it holds its own locks, which later batches of its provider wait for. On an error the
+    transaction's rollback restores the timeout. A request keeps the default timeout: waiting would hold an API
+    thread and a pooled connection.
+    """
+    if db_session.info.get(REQUEST_SESSION):
+        yield
+        return
+    set_timeout = text("SELECT set_config('statement_timeout', :timeout, true)")
+    default = db_session.execute(text("SELECT current_setting('statement_timeout')")).scalar_one()
+    db_session.execute(set_timeout, {"timeout": str(_SYNC_WAIT_TIMEOUT_MS)})
+    yield
+    db_session.execute(set_timeout, {"timeout": default})
 
 
 def _version_key(version: str) -> tuple[int, ...] | None:
@@ -260,7 +283,8 @@ class DataSourceRepository(
     ) -> DataSource:
         identity = DataSourceIdentity(user_id, device_model, source, device_id, source_app_id).with_clean_ids()
         details = SourceDetails(software_version, original_source_name, reported_type, device_manufacturer)
-        return self._resolve_many(db_session, provider, [(identity, details)], user_connection_id)[identity]
+        with waiting_for_syncs(db_session):
+            return self._resolve_many(db_session, provider, [(identity, details)], user_connection_id)[identity]
 
     @staticmethod
     def provider_of(creator: SourceCreator) -> ProviderName:
@@ -346,6 +370,8 @@ class DataSourceRepository(
             return resolved
 
         ProviderPriorityRepository(ProviderPriority).ensure_provider_exists(db_session, provider)
+        # The short id trigger locks each user's row; one order keeps concurrent batches from deadlocking
+        pending.sort(key=lambda row: row.user_id or "")
         values = [{field: getattr(row, field) for field in _INSERT_FIELDS} for row in pending]
         db_session.execute(insert(self.model).values(values).on_conflict_do_nothing())
         # Re-read so a row a concurrent sync inserted first is returned instead of the transient one
@@ -466,7 +492,8 @@ class DataSourceRepository(
         requests = [(normalized[identity], details) for identity, details in sources.items()]
         if not requests:
             return {}
-        resolved = self._resolve_many(db_session, provider, requests, user_connection_id)
+        with waiting_for_syncs(db_session):
+            resolved = self._resolve_many(db_session, provider, requests, user_connection_id)
         return {identity: resolved[key].id for identity, key in normalized.items()}
 
     def sleep_sources(

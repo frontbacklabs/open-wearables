@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from urllib.parse import parse_qs
 from uuid import uuid4
 
@@ -38,7 +39,13 @@ from app.services.providers.coros.strategy import CorosStrategy
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.mcp_common.client import MCPClient
 from app.services.user_connection_service import user_connection_service
-from app.utils.exceptions import ProviderError, ProviderTokenUnavailableError, ReauthRequiredError
+from app.utils.exceptions import (
+    ProviderError,
+    ProviderTokenUnavailableError,
+    ReauthRequiredError,
+    TokenDecryptionError,
+)
+from app.utils.token_encryption import encrypt_token
 from tests.factories import (
     ApiKeyFactory,
     DataPointSeriesFactory,
@@ -51,6 +58,7 @@ from tests.factories import (
     WorkoutDetailsFactory,
 )
 from tests.utils import api_key_headers
+from tests.utils.provider_tokens import AFTER_ENCRYPTION, OTHER_SECRET_KEY, raw_tokens, store_raw_tokens, upgraded_ago
 
 INTROSPECT = "https://mcpus.coros.com/oauth2/introspect"
 TOKEN = "https://mcpus.coros.com/oauth2/token"
@@ -394,6 +402,27 @@ def test_missing_refresh_token_is_not_revocation(db: Session) -> None:
     with pytest.raises(ProviderTokenUnavailableError):
         api_client.get_valid_token(db, conn.user_id, "coros", strategy.connection_repo, strategy.oauth)
     assert_kept(db, conn)
+
+
+def test_undecryptable_tokens_are_not_revocation(db: Session, respx_mock: respx.MockRouter) -> None:
+    """Another SECRET_KEY is our own fault, so neither the sweep nor a sync may revoke or purge for it."""
+    connection = seed()
+    upgraded_ago(db, AFTER_ENCRYPTION)
+    with patch.object(settings, "secret_key", OTHER_SECRET_KEY):
+        foreign = encrypt_token("original")
+    connection.token_expires_at = datetime.now(UTC) - timedelta(hours=1)
+    db.commit()
+    store_raw_tokens(db, connection.id, foreign, foreign)
+    db.commit()
+
+    sweep(db)
+    oauth = CorosStrategy().oauth
+    with pytest.raises(TokenDecryptionError):
+        api_client.get_valid_token(db, connection.user_id, "coros", oauth.connection_repo, oauth)
+
+    assert not respx_mock.calls
+    assert_kept(db, connection)
+    assert raw_tokens(db, connection.id) == (foreign, foreign)
 
 
 def test_endpoint_failures_are_not_revocation(db: Session, mocker: MockerFixture) -> None:

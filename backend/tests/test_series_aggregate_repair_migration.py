@@ -8,7 +8,7 @@ from tests.test_workout_jsonb_index_migration import migration_database_url as m
 
 pytestmark = pytest.mark.timeout(90)
 
-BASE = "f11911aa1228"
+BASE = "f11911bb1228"
 REPAIR = "f10924aa1228"
 TABLE = "series_aggregate_repair"
 

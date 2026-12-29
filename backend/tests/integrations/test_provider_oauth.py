@@ -143,6 +143,9 @@ class TestPolarOAuth:
         def mock_get(key: str) -> Any:
             return redis_store.get(key)
 
+        def mock_getdel(key: str) -> Any:
+            return redis_store.pop(key, None)
+
         def mock_delete(key: str) -> bool:
             redis_store.pop(key, None)
             return True
@@ -151,6 +154,7 @@ class TestPolarOAuth:
         redis_client = get_redis_client()
         redis_client.setex = mock_setex
         redis_client.get = mock_get
+        redis_client.getdel = mock_getdel
         redis_client.delete = mock_delete
 
         factory = ProviderFactory()

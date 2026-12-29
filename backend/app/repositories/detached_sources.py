@@ -1,7 +1,7 @@
 """Data sources whose owner asked for deletion: detached in the request, purged in the background (fork)."""
 
 from collections.abc import Generator, Iterable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from typing import NamedTuple, cast
 from uuid import UUID
 
@@ -60,10 +60,11 @@ _DETACHED = text("""
 
 
 @contextmanager
-def deletion_lock_timeout(db: DbSession) -> Generator[None]:
-    """Bound every lock wait of a deletion's transaction, which the block has to commit.
+def request_lock_timeout(db: DbSession, detail: str) -> Generator[None]:
+    """Bound every lock wait of a request's transaction, which the block has to commit.
 
-    A sync writing the same sources can hold their locks. Giving up changes nothing, so the caller can retry.
+    A sync can hold the user's row and sources until it commits. Giving up changes nothing, so the caller gets a
+    503 with ``detail`` and can retry.
     """
     db.execute(text("SELECT set_config('lock_timeout', :timeout, true)"), {"timeout": LOCK_TIMEOUT})
     try:
@@ -71,8 +72,12 @@ def deletion_lock_timeout(db: DbSession) -> Generator[None]:
     except OperationalError as exc:
         db.rollback()
         if isinstance(exc.orig, LockNotAvailable | DeadlockDetected):
-            raise ServiceUnavailableError("A sync is writing this data. No data was deleted, try again.") from exc
+            raise ServiceUnavailableError(detail) from exc
         raise
+
+
+def deletion_lock_timeout(db: DbSession) -> AbstractContextManager[None]:
+    return request_lock_timeout(db, "A sync is writing this data. No data was deleted, try again.")
 
 
 class PurgedBatch(NamedTuple):
