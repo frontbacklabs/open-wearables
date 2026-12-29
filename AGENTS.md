@@ -622,6 +622,11 @@ fork divergence.
       `_summary_group` keeps the COROS grouping out of the helper.
     Candidate for upstreaming, apart from the COROS lines.
 43. **Intensity-minute reads (Backend Engineer, FRO-9520).** Keep `get_daily_intensity_minutes` in `backend/app/repositories/data_point_series_repository.py` running one statement per bounded slice of local days. One statement over a whole page of raw heart rate can exceed the 15 s statement timeout. Keep the partial covering index `ix_series_sample_heart_rate_covering` for index-only scans and the literal heart-rate type in `_intensity_minutes_slice` so generic plans can prove the index predicate. Candidate for upstreaming.
+57. **Workout humidity scale (FRO-12452).** Keep `normalize_weather_humidity` in
+    `backend/app/constants/series_types/sdk/workout_statistics.py` and its call in
+    `_extract_metrics_from_workout_stats`. The iOS SDK sends workout humidity 100 times too
+    high (66% as 6600), and upstream stores it as sent. Values from 0 to 100 are kept, so an
+    SDK that sends the plain percentage needs no change here. Candidate for upstreaming.
 44. **COROS summary isolation (Backend Engineer, FRO-9708).**
     <!-- fork-provider: coros -->
     Keep `UNSHARED_PROVIDERS` in `backend/app/repositories/unshared_sources.py`
