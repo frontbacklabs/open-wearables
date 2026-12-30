@@ -663,8 +663,10 @@ fork divergence.
     which limits that retry to the profiles that failed: saving a stored full epoch slot
     again would lower its sum. For the same reason keep `EPOCH_SLOT_FILLED_SUFFIX` in
     `providers/garmin/data_247.py`: it makes a retry skip a slot that another push filled
-    meanwhile. An `activityFiles` entry waits only for the profiles whose workout is not
-    stored and will be retried; holding more loses laps when the retries run out.
+    meanwhile. `RETRY_RECEIVED_AT_KEY` and `EPOCH_RECEIVED_AT` tell a retry which epochs in
+    Redis are newer than its own. An `activityFiles` entry waits only for the profiles whose
+    workout has no details row yet and will be retried: the laps go on that row, and holding
+    more loses laps when the retries run out.
     Upstream commits once at the end: one database error then rolls back the types saved
     before it, reports them as saved and marks them done in the backfill, and Garmin has no
     pull sync to fetch them again.
