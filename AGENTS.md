@@ -660,13 +660,9 @@ fork divergence.
     `providers/garmin/webhook_handler.py`. Keep `UnsavedDeliveryError` in
     `backend/app/utils/exceptions.py` and its handling in `process_webhook_push`, which
     retries only the part of a delivery that was not stored. Keep `RETRY_PROFILES_KEY`,
-    which limits that retry to the profiles that failed: saving a stored full epoch slot
-    again would lower its sum. For the same reason keep `EPOCH_SLOT_FILLED_SUFFIX` in
-    `providers/garmin/data_247.py`: it makes a retry skip a slot that another push filled
-    meanwhile. `RETRY_RECEIVED_AT_KEY` and `EPOCH_RECEIVED_AT` tell a retry which epochs in
-    Redis are newer than its own. An `activityFiles` entry waits only for the profiles whose
-    workout has no details row yet and will be retried: the laps go on that row, and holding
-    more loses laps when the retries run out.
+    which limits that retry to the profiles that failed. An `activityFiles` entry waits only
+    for the profiles whose workout has no details row yet and will be retried: the laps go on
+    that row, and holding more loses laps when the retries run out.
     Upstream commits once at the end: one database error then rolls back the types saved
     before it, reports them as saved and marks them done in the backfill, and Garmin has no
     pull sync to fetch them again.
@@ -674,8 +670,11 @@ fork divergence.
     the `SELECT 1` is what makes it fail. Queue what must wait for the commit with
     `run_after_commit` (`backend/app/utils/after_commit.py`), not a one-time `after_commit`
     listener: that one survives a rollback and announces rows that were never stored.
-    A full epoch slot leaves Redis under its lock and `run_after_rollback` puts it back:
-    dropping it after the commit would let the next push read it, or lose its epochs.
+    Keep a stored epoch slot in Redis until it expires (`_merge_pushed_epochs` in
+    `providers/garmin/data_247.py`), each epoch with the time it was received
+    (`EPOCH_RECEIVED_AT`; a retry keeps its first one in `RETRY_RECEIVED_AT_KEY`). Upstream
+    drops a full slot, so a retry or a part sent again would replace the full sum with its
+    own part.
     Candidate for upstreaming.
 45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
     Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
