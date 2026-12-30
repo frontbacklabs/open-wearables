@@ -79,7 +79,7 @@ EPOCH_SLOT_SECONDS = 900
 # Garmin sends one epoch per activity type in a slot: a per-type epoch field becomes a series only through this map,
 # so it is summed over the slot's types and merged across pushes.
 EPOCH_SUMMED_FIELDS = {"steps": "steps", "energy": "activeKilocalories"}
-EPOCH_STORED_FIELDS = (*EPOCH_SUMMED_FIELDS.values(), "activeTimeInSeconds")
+EPOCH_STORED_FIELDS = (*EPOCH_SUMMED_FIELDS.values(), "activeTimeInSeconds", "durationInSeconds")
 #: Stored with them: when the delivery that sent the epoch was received (epoch seconds).
 EPOCH_RECEIVED_AT = "receivedAt"
 
@@ -774,6 +774,9 @@ class Garmin247Data(Base247DataTemplate):
             pipe.execute()
             for start, epochs in merged.items():
                 slots[start]["epochs"] = self._latest_epochs(epochs)
+                # A retry can be older than what it is merged with: the stored length is that of the newest epoch.
+                newest = next(iter(slots[start]["epochs"].values()))
+                slots[start]["window_seconds"] = newest.get("durationInSeconds") or slots[start]["window_seconds"]
         except (RedisError, ValueError) as e:
             logger.warning(
                 "Could not merge Garmin epochs with earlier pushes", provider="garmin", user_id=str(user_id), exc_info=e
@@ -781,15 +784,18 @@ class Garmin247Data(Base247DataTemplate):
 
     @staticmethod
     def _latest_epochs(epochs: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        """The epochs of the latest requests that together fill the slot.
+        """The epochs of the latest requests that together fill the slot, newest first.
 
         A later push replaces the slot and may no longer have a type that an earlier one had, so older epochs count
-        only while the newer ones leave part of the slot open.
+        only while the newer ones leave part of the slot open. The active times of a whole slot add up to its duration,
+        which is below 900 seconds when the user synced in the middle of it (§7.2).
         """
         latest: dict[str, dict[str, Any]] = {}
         active = Decimal(0)
+        newest = max(epochs.values(), key=lambda epoch: epoch.get(EPOCH_RECEIVED_AT, 0))
+        duration = to_decimal(newest.get("durationInSeconds")) or EPOCH_SLOT_SECONDS
         for received_at in sorted({epoch.get(EPOCH_RECEIVED_AT, 0) for epoch in epochs.values()}, reverse=True):
-            if active >= EPOCH_SLOT_SECONDS:
+            if active >= duration:
                 break
             for activity_type, epoch in epochs.items():
                 if epoch.get(EPOCH_RECEIVED_AT, 0) == received_at:
