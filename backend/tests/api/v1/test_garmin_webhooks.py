@@ -8,6 +8,7 @@ process_push Celery task. Processing logic is tested in tests/tasks/test_garmin_
 """
 
 from collections.abc import Generator
+from typing import Any
 from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
@@ -17,7 +18,12 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.constants.celery_tasks import CeleryTask
-from app.services.providers.garmin.webhook_handler import DOCS_URL, IMPORT_MARKER_KEY, webhook_url_hint
+from app.services.providers.garmin.webhook_handler import (
+    DOCS_URL,
+    IMPORT_MARKER_KEY,
+    RETRY_PROFILES_KEY,
+    webhook_url_hint,
+)
 from app.utils.webhook_callback import callback_token
 
 TOKEN = callback_token("garmin").get_secret_value()
@@ -189,12 +195,15 @@ class TestGarminWebhookTaskEnqueue:
         assert sent_args[0] == "garmin"
         assert sent_args[1] == payload
 
-    def test_import_marker_in_a_push_is_dropped(self, client: TestClient, celery: MagicMock) -> None:
-        """Only our import route may mark a payload as an import."""
+    @pytest.mark.parametrize(
+        "marker", [{IMPORT_MARKER_KEY: True}, {RETRY_PROFILES_KEY: {"hrv": {"u1": []}}}], ids=["import", "retry"]
+    )
+    def test_a_marker_in_a_push_is_dropped(self, client: TestClient, celery: MagicMock, marker: dict[str, Any]) -> None:
+        """Only our import route may mark a payload as an import, and only our retry may limit its profiles."""
         payload = {"hrv": [{"userId": "u1", "summaryId": "s1"}]}
 
         with patch(f"{WEBHOOK_HANDLER}.logger", autospec=True) as logger:
-            response = client.post(PUSH_ENDPOINT, headers=HEADERS, json={**payload, IMPORT_MARKER_KEY: True})
+            response = client.post(PUSH_ENDPOINT, headers=HEADERS, json={**payload, **marker})
 
         assert response.status_code == 200
         assert celery.send_task.call_args.kwargs["args"][1] == payload

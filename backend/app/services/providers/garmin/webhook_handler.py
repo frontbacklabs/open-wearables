@@ -67,16 +67,34 @@ class _Unsaved:
 
     def __init__(self) -> None:
         self.payload: dict[str, Any] = {}
+        #: ``RETRY_PROFILES_KEY``: per type and Garmin account, the profiles that are not stored
+        self.profiles: dict[str, dict[str, list[str]]] = {}
+        #: Garmin accounts with a workout that the retry stores
+        self.workout_accounts: set[str] = set()
         self.cause: Exception | None = None
 
-    def add(self, data_type: str, items: Any, error: Exception) -> None:
+    def keep(self, data_type: str, items: list[dict[str, Any]], profiles: dict[str, list[str]] | None = None) -> None:
+        """Put ``items`` in the retry, for ``profiles`` of their Garmin accounts (default: all of them)."""
+        kept = self.payload.setdefault(data_type, [])
+        known = {id(item) for item in kept}  # profiles linked to one account share its notifications
+        kept.extend(item for item in items if id(item) not in known)
+        for account in {item.get("userId") for item in items}:
+            if profiles and account in profiles:
+                self.profiles.setdefault(data_type, {}).setdefault(account, []).extend(profiles[account])
+
+    def add(
+        self,
+        data_type: str,
+        items: list[dict[str, Any]],
+        error: Exception,
+        profiles: dict[str, list[str]] | None = None,
+    ) -> None:
         """Keep ``items`` for the retry, unless no retry can store them (a bug, or the user was deleted)."""
         if not is_database_error(error) or is_client_error(error):
             return
-        if data_type == "activities":
-            self.payload.setdefault(data_type, []).extend(items)
-        else:
-            self.payload[data_type] = items
+        self.keep(data_type, items, profiles)
+        if data_type in ("activities", "activityDetails") and not is_constraint_violation(error):
+            self.workout_accounts.update(item["userId"] for item in items if item.get("userId"))
         # A violation fails the task for good, so an error that a retry can clear goes first
         if self.cause is None or (is_constraint_violation(self.cause) and not is_constraint_violation(error)):
             self.cause = error
@@ -128,6 +146,11 @@ EXPORT_IMPORT_TYPES: frozenset[str] = frozenset(
 #: ``dispatch(is_import=True)`` sets it. It is not a task argument because API and worker deploy separately:
 #: an old worker ignores an unknown payload key but fails on an extra argument.
 IMPORT_MARKER_KEY = "_openWearablesImport"
+
+#: Top-level payload key of a retry: per type and Garmin account, the profiles it saves for. The others are
+#: stored, and storing them again could undo it: a full epoch slot is gone from Redis by then, so its sum would
+#: be that of this delivery alone. Only ``process_payload`` sets it.
+RETRY_PROFILES_KEY = "_openWearablesRetryProfiles"
 
 
 #: Prints the full callback URL, token included. Run it in the backend directory or container.
@@ -251,14 +274,14 @@ class GarminWebhookHandler(BaseWebhookHandler):
         """Accept the webhook and enqueue async processing.
 
         ``is_import`` marks the queued records as an account import (see ``process_payload``). A marker that
-        arrives in ``payload`` itself is dropped, so a push cannot pass for an import.
+        arrives in ``payload`` itself is dropped, so a push cannot pass for an import or a retry.
 
         Returns ``{"status": "accepted"}`` immediately so Garmin's 30-second
         timeout is never exceeded. Actual processing runs in ``process_webhook_push``
         Celery task.
         """
         request_trace_id = str(uuid4())[:8]
-        payload = {k: v for k, v in payload.items() if k != IMPORT_MARKER_KEY}
+        payload = {k: v for k, v in payload.items() if k not in (IMPORT_MARKER_KEY, RETRY_PROFILES_KEY)}
 
         item_counts = {k: len(v) if isinstance(v, list) else 1 for k, v in payload.items()}
         garmin_user_ids = list(
@@ -347,7 +370,11 @@ class GarminWebhookHandler(BaseWebhookHandler):
             response["backfill_chained"] = self._chain_backfills(users_with_new_success, trace_id)
         # Last: a type marked done above is not new to the retry, so only this run can chain the next one
         if unsaved.cause is not None:
-            retry_payload = {**unsaved.payload, IMPORT_MARKER_KEY: True} if is_import else unsaved.payload
+            retry_payload = dict(unsaved.payload)
+            if unsaved.profiles:
+                retry_payload[RETRY_PROFILES_KEY] = unsaved.profiles
+            if is_import:
+                retry_payload[IMPORT_MARKER_KEY] = True
             raise UnsavedDeliveryError(retry_payload, list(unsaved.payload), unsaved.cause) from unsaved.cause
         return response
 
@@ -428,6 +455,14 @@ class GarminWebhookHandler(BaseWebhookHandler):
                 continue
 
             items = payload[data_type]
+            only_profiles = payload.get(RETRY_PROFILES_KEY, {}).get(data_type)
+            if data_type == "activityFiles" and unsaved.workout_accounts:
+                # A file's laps and zones go on its stored workout, so the file waits for the workout's retry
+                held = [item for item in items if item.get("userId") in unsaved.workout_accounts]
+                unsaved.keep(data_type, held, only_profiles)
+                items = [item for item in items if item.get("userId") not in unsaved.workout_accounts]
+                if not items:
+                    continue
             logger.info(
                 "Processing wellness notifications",
                 provider="garmin",
@@ -446,15 +481,16 @@ class GarminWebhookHandler(BaseWebhookHandler):
                     errors,
                     synced_user_ids,
                     request_trace_id,
+                    only_profiles,
                 )
             except Exception as e:  # the connection lookup; a failed save is in ``failures``
                 if not is_database_error(e):
                     raise
                 db.rollback()
-                unsaved.add(data_type, items, e)
+                unsaved.add(data_type, items, e, only_profiles)
                 continue
-            for failure in result["failures"]:
-                unsaved.add(data_type, items, failure)
+            for user_id, user_items, error in result["failures"]:
+                unsaved.add(data_type, user_items, error, {item["userId"]: [user_id] for item in user_items})
             wellness_results[data_type] = {"processed": result["processed"], "saved": result["saved"]}
 
             for uid_str in result.get("succeeded_users", []):
