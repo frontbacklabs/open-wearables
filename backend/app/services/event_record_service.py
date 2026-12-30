@@ -384,6 +384,28 @@ class EventRecordService(
             self.event_record_detail_repo.bulk_create(db_session, refreshed, detail_type=detail_type, replace=replace)
         return len(inserted)
 
+    def replace_night(
+        self, db_session: DbSession, user_id: str, record: EventRecordCreate, detail: EventRecordDetailCreate
+    ) -> EventRecord:
+        """Store a whole night in place of every stored sleep of its provider that it shares time with.
+
+        Only for a provider that is the one writer of its sleep, and only for a night built from all its sessions.
+        A night already stored under its id is refreshed in place.
+        """
+        provider = self.data_source_repo.provider_of(record).value
+        stored = self.crud.lock_sleep_in_window(
+            db_session, user_id, provider, record.start_datetime, record.end_datetime
+        )
+        old = [row for row in stored if row.external_id is None or row.external_id != record.external_id]
+        for row in old:
+            if row.end_datetime != record.end_datetime:
+                self.health_score_repo.drop_provider_sleep_score(db_session, row.data_source_id, row.end_datetime)
+            mark_dirty_days(
+                db_session, local_days(row.data_source_id, row.start_datetime, row.end_datetime, row.zone_offset)
+            )
+            self.crud.delete_flush(db_session, row)
+        return self.create_or_merge_sleep(db_session, user_id, record, detail, 0, merge_adjacent=False)
+
     def create_or_merge_sleep(
         self,
         db_session: DbSession,

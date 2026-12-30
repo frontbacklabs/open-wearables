@@ -2174,6 +2174,33 @@ class EventRecordRepository(
             .first()
         )
 
+    def lock_sleep_in_window(
+        self, db_session: DbSession, user_id: str, provider: str, start: datetime, end: datetime
+    ) -> list[EventRecord]:
+        """The user's sleeps and naps from this provider that share time with the window.
+
+        The user's sleep from the provider stays locked until commit, so two workers cannot both store the night.
+        """
+        db_session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"sleep-overlap:{user_id}:{provider}"},
+        )
+        return (
+            db_session.query(self.model)
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .filter(
+                DataSource.user_id == user_id,
+                DataSource.provider == provider,
+                self.model.category == EventCategory.SLEEP,
+                self.model.start_datetime < end,
+                self.model.end_datetime > start,
+            )
+            .order_by(self.model.created_at)
+            .populate_existing()
+            .with_for_update(of=self.model)
+            .all()
+        )
+
     def replace_overlapping_sleep(self, db_session: DbSession, deliveries: list[SleepDelivery]) -> SleepReplacement:
         """Let each delivery take the place of the stored copies of its sleep; the caller stores what is new.
 

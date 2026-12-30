@@ -1,0 +1,230 @@
+"""Fork (FRO-12124): an Oura night is stored from all its sessions, in place of its stored copies."""
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from pytest_mock import MockerFixture
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import EventRecord, SleepDetails, User
+from app.schemas.enums import EventCategory
+from app.schemas.providers.oura import OuraWebhookNotification
+from app.services.providers.oura.data_247 import Oura247Data
+from app.services.providers.oura.strategy import OuraStrategy
+from tests.factories import UserFactory
+
+EVENING = datetime(2026, 3, 2, 22, tzinfo=timezone.utc)
+Row = tuple[str | None, int, int, int | None, int | None, bool | None]
+
+
+def at(minute: int) -> datetime:
+    return EVENING + timedelta(minutes=minute)
+
+
+def sent(sleep_id: str, start: int, end: int, *, kind: str = "long_sleep", latency: int = 60) -> dict[str, Any]:
+    """An Oura session asleep all the time, half of it deep."""
+    epochs = (end - start) // 5
+    return {
+        "id": sleep_id,
+        "day": at(end).date().isoformat(),
+        "type": kind,
+        "bedtime_start": at(start).isoformat(),
+        "bedtime_end": at(end).isoformat(),
+        "time_in_bed": (end - start) * 60,
+        "total_sleep_duration": (end - start) * 60,
+        "latency": latency,
+        "sleep_phase_5_min": "1" * (epochs // 2) + "2" * (epochs - epochs // 2),
+    }
+
+
+@pytest.fixture
+def oura() -> Oura247Data:
+    return OuraStrategy().data_247  # ty: ignore[invalid-explicit-return]
+
+
+@pytest.fixture
+def user(db: Session) -> User:
+    created = UserFactory()
+    db.commit()
+    return created  # ty: ignore[invalid-explicit-return]
+
+
+def store(db: Session, oura: Oura247Data, user: User, *sessions: dict[str, Any]) -> list[Row]:
+    oura.save_sleep_data(db, str(user.id), oura.normalize_sleeps(list(sessions), str(user.id)))
+    return nights(db)
+
+
+def nights(db: Session) -> list[Row]:
+    """Id, start, end, minutes asleep, minutes in bed and nap flag of every stored night."""
+    db.expire_all()
+    rows = db.execute(
+        select(EventRecord, SleepDetails)
+        .join(SleepDetails, SleepDetails.record_id == EventRecord.id)
+        .where(EventRecord.category == EventCategory.SLEEP)
+        .order_by(EventRecord.start_datetime)
+    )
+    return [
+        (
+            record.external_id,
+            int((record.start_datetime - EVENING).total_seconds() // 60),
+            int((record.end_datetime - EVENING).total_seconds() // 60),
+            details.sleep_total_duration_minutes,
+            details.sleep_time_in_bed_minutes,
+            details.is_nap,
+        )
+        for record, details in rows
+    ]
+
+
+def stage_minutes(db: Session) -> float:
+    stages = [s for details in db.scalars(select(SleepDetails)) for s in details.sleep_stages or []]
+    spans = [(datetime.fromisoformat(s["start_time"]), datetime.fromisoformat(s["end_time"])) for s in stages]
+    return sum((end - start).total_seconds() for start, end in spans) / 60
+
+
+class TestSentAgain:
+    def test_a_night_under_a_new_id_leaves_one_copy(self, db: Session, oura: Oura247Data, user: User) -> None:
+        store(db, oura, user, sent("a", 0, 400))
+        for _ in range(3):
+            assert store(db, oura, user, sent("b", 0, 380)) == [("b", 0, 380, 380, 380, False)]
+        assert stage_minutes(db) == 380
+
+    def test_the_same_night_twice_changes_nothing(self, db: Session, oura: Oura247Data, user: User) -> None:
+        night = (sent("a", 0, 200), sent("b", 230, 480))
+        first = store(db, oura, user, *night)
+        assert first == [("b", 0, 480, 450, 450, False)]
+        assert store(db, oura, user, *reversed(night)) == first
+        assert stage_minutes(db) == 450
+
+    def test_one_part_of_a_night_under_a_new_id(self, db: Session, oura: Oura247Data, user: User) -> None:
+        store(db, oura, user, sent("a", 0, 200), sent("b", 230, 480))
+        assert store(db, oura, user, sent("c", 0, 150), sent("b", 230, 480)) == [("b", 0, 480, 400, 400, False)]
+
+    def test_a_part_oura_removed_is_gone(self, db: Session, oura: Oura247Data, user: User) -> None:
+        store(db, oura, user, sent("a", 0, 200), sent("b", 230, 480))
+        assert store(db, oura, user, sent("b", 230, 480)) == [("b", 230, 480, 250, 250, False)]
+
+    def test_a_night_takes_in_the_nap_stored_before_it(self, db: Session, oura: Oura247Data, user: User) -> None:
+        nap = sent("n", 0, 30, kind="sleep")
+        assert store(db, oura, user, nap) == [("n", 0, 30, 30, 30, True)]
+        assert store(db, oura, user, nap, sent("m", 60, 400)) == [("m", 0, 400, 370, 370, False)]
+
+    def test_a_failed_save_keeps_the_stored_night(
+        self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
+    ) -> None:
+        before = store(db, oura, user, sent("a", 0, 400))
+        mocker.patch(
+            "app.services.event_record_service.event_record_service.create_or_merge_sleep", side_effect=RuntimeError
+        )
+        assert store(db, oura, user, sent("b", 0, 380)) == before
+
+
+class TestOneNight:
+    def test_sleeps_further_apart_than_the_gap_stay_apart(self, db: Session, oura: Oura247Data, user: User) -> None:
+        assert store(db, oura, user, sent("a", 0, 200), sent("b", 320, 400)) == [("a", 0, 400, 280, 280, False)]
+        rows = store(db, oura, user, sent("a", 0, 200), sent("b", 325, 400))
+        assert rows == [("a", 0, 200, 200, 200, False), ("b", 325, 400, 75, 75, False)]
+
+    def test_time_two_sessions_share_counts_once(self, db: Session, oura: Oura247Data, user: User) -> None:
+        assert store(db, oura, user, sent("a", 0, 300), sent("b", 240, 480)) == [("a", 0, 480, 480, 480, False)]
+        assert stage_minutes(db) == 480
+
+    @pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 2, 0)])
+    def test_latency_is_the_longest_sessions(
+        self, db: Session, oura: Oura247Data, user: User, order: tuple[int, ...]
+    ) -> None:
+        parts = [sent("a", 0, 150, latency=1), sent("b", 160, 300, latency=2), sent("c", 310, 550, latency=3)]
+        store(db, oura, user, *(parts[i] for i in order))
+        assert db.scalars(select(SleepDetails.sleep_latency_seconds)).all() == [3]
+
+    def test_a_main_sleep_names_the_night_before_a_longer_nap(self, db: Session, oura: Oura247Data, user: User) -> None:
+        rows = store(db, oura, user, sent("nap", 0, 150, kind="sleep"), sent("main", 160, 260))
+        assert rows == [("main", 0, 260, 250, 250, False)]
+
+    def test_efficiency_is_weighted_by_time_in_bed(self, db: Session, oura: Oura247Data, user: User) -> None:
+        store(db, oura, user, sent("a", 0, 100) | {"efficiency": 60}, sent("b", 110, 410) | {"efficiency": 90})
+        assert db.scalars(select(SleepDetails.sleep_efficiency_score)).all() == [82.5]
+
+    def test_an_unreadable_time_leaves_only_that_session_out(self, db: Session, oura: Oura247Data, user: User) -> None:
+        broken = sent("x", 0, 100) | {"bedtime_end": "nonsense"}
+        assert store(db, oura, user, broken, sent("a", 0, 400)) == [("a", 0, 400, 400, 400, False)]
+
+
+class TestFetch:
+    """A night is fetched whole: its first part can be on the day before."""
+
+    @pytest.fixture
+    def listed(self, oura: Oura247Data, mocker: MockerFixture) -> list[dict[str, Any]]:
+        docs = [
+            sent("yesterday", -900, -600),
+            sent("evening", 0, 60, kind="sleep"),
+            sent("night", 150, 500),
+            sent("false alarm", 510, 590, kind="rest"),
+            sent("next", 700, 900),
+        ]
+
+        def answer(*args: Any, params: dict[str, Any] | None = None, **_: Any) -> dict[str, Any]:
+            endpoint = args[2]
+            if endpoint.endswith("/night"):
+                return next(doc for doc in docs if doc["id"] == "night")
+            assert params is not None
+            return {"data": [d for d in docs if params["start_date"] <= d["day"] <= params["end_date"][:10]]}
+
+        mocker.patch.object(oura, "_make_api_request", side_effect=answer)
+        return docs
+
+    def test_a_day_brings_whole_nights_and_no_others(
+        self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]]
+    ) -> None:
+        day = datetime(2026, 3, 3, tzinfo=timezone.utc)
+        assert [d["id"] for d in oura.get_sleep_data(db, str(user.id), day, day)] == ["evening", "night", "next"]
+
+    def test_a_day_brings_the_part_of_its_night_on_the_next_day(
+        self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]]
+    ) -> None:
+        day = datetime(2026, 3, 2, tzinfo=timezone.utc)
+        found = oura.get_sleep_data(db, str(user.id), day, day)
+        assert [d["id"] for d in found] == ["yesterday", "evening", "night"]
+
+    def test_a_webhook_for_one_session_keeps_the_rest_of_its_night(
+        self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]]
+    ) -> None:
+        before = store(db, oura, user, *listed[1:3])
+        handler = OuraStrategy().webhooks
+        assert handler is not None
+        handler.data_247 = oura  # ty: ignore[missing-attribute]
+        notification = MagicMock(spec=OuraWebhookNotification, data_type="sleep", user_id="oura-user")
+        handler._dispatch_data_type(db, "night", notification, str(user.id), "trace")  # ty: ignore[missing-attribute]
+        assert nights(db)[0] == before[0] == ("night", 0, 500, 410, 410, False)
+
+    def test_a_webhook_session_missing_from_the_list_is_stored(
+        self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
+    ) -> None:
+        mocker.patch.object(oura, "_make_api_request", side_effect=[sent("night", 150, 500), {"data": []}])
+        handler = OuraStrategy().webhooks
+        assert handler is not None
+        handler.data_247 = oura  # ty: ignore[missing-attribute]
+        notification = MagicMock(spec=OuraWebhookNotification, data_type="sleep", user_id="oura-user")
+        handler._dispatch_data_type(db, "night", notification, str(user.id), "trace")  # ty: ignore[missing-attribute]
+        assert nights(db) == [("night", 150, 500, 350, 350, False)]
+
+    def test_a_list_that_breaks_off_is_an_error(
+        self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
+    ) -> None:
+        page = {"data": [sent("a", 0, 60)], "next_token": "more"}
+        mocker.patch.object(oura, "_make_api_request", side_effect=[page, RuntimeError("no second page")])
+        with pytest.raises(RuntimeError):
+            oura.get_sleep_data(db, str(user.id), EVENING, EVENING)
+
+
+def test_a_new_night_is_announced_once(db: Session, oura: Oura247Data, user: User, mocker: MockerFixture) -> None:
+    announced = mocker.patch("app.services.event_record_service.on_sleep_created")
+    store(db, oura, user, sent("a", 0, 400))
+    store(db, oura, user, sent("a", 0, 400))
+    assert announced.call_count == 1
+    store(db, oura, user, sent("b", 0, 380))
+    store(db, oura, user, sent("b", 0, 380))
+    assert announced.call_count == 2
