@@ -659,13 +659,18 @@ fork divergence.
     `process_wellness_items`, with its `SELECT 1` before the commit, and `_Unsaved` in
     `providers/garmin/webhook_handler.py`. Keep `UnsavedDeliveryError` in
     `backend/app/utils/exceptions.py` and its handling in `process_webhook_push`, which
-    retries only the part of a delivery that was not stored. Upstream commits once at the
-    end: one database error then rolls back the types saved before it, reports them as saved
-    and marks them done in the backfill, and Garmin has no pull sync to fetch them again.
+    retries only the part of a delivery that was not stored. Keep `RETRY_PROFILES_KEY`,
+    which limits that retry to the profiles that failed: saving a stored full epoch slot
+    again would lower its sum. `activityFiles` wait for the retry of their workout.
+    Upstream commits once at the end: one database error then rolls back the types saved
+    before it, reports them as saved and marks them done in the backfill, and Garmin has no
+    pull sync to fetch them again.
     PostgreSQL turns COMMIT on an aborted transaction into a rollback without an error, so
     the `SELECT 1` is what makes it fail. Queue what must wait for the commit with
     `run_after_commit` (`backend/app/utils/after_commit.py`), not a one-time `after_commit`
     listener: that one survives a rollback and announces rows that were never stored.
+    A full epoch slot leaves Redis under its lock and `run_after_rollback` puts it back:
+    dropping it after the commit would let the next push read it, or lose its epochs.
     Candidate for upstreaming.
 45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
     Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
