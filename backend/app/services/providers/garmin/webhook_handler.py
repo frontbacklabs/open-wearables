@@ -21,6 +21,7 @@ Authenticity
 """
 
 import json
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -161,6 +162,11 @@ IMPORT_MARKER_KEY = "_openWearablesImport"
 #: be that of this delivery alone. Its presence marks a retry. Only ``process_payload`` sets it.
 RETRY_PROFILES_KEY = "_openWearablesRetryProfiles"
 
+#: Top-level payload key of a retry: when its first attempt started, so it can tell older epochs from newer ones.
+RETRY_RECEIVED_AT_KEY = "_openWearablesRetryReceivedAt"
+#: Keys only this handler may set; ``dispatch`` drops them from what arrives.
+INTERNAL_KEYS = frozenset({IMPORT_MARKER_KEY, RETRY_PROFILES_KEY, RETRY_RECEIVED_AT_KEY})
+
 
 #: Prints the full callback URL, token included. Run it in the backend directory or container.
 WEBHOOK_URL_COMMAND = "uv run python scripts/garmin_webhook_url.py"
@@ -290,7 +296,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
         Celery task.
         """
         request_trace_id = str(uuid4())[:8]
-        payload = {k: v for k, v in payload.items() if k not in (IMPORT_MARKER_KEY, RETRY_PROFILES_KEY)}
+        payload = {k: v for k, v in payload.items() if k not in INTERNAL_KEYS}
 
         item_counts = {k: len(v) if isinstance(v, list) else 1 for k, v in payload.items()}
         garmin_user_ids = list(
@@ -344,13 +350,22 @@ class GarminWebhookHandler(BaseWebhookHandler):
         synced_user_ids: set[str] = set()
         users_with_new_success: set[str] = set()
         unsaved = _Unsaved()
+        received_at: float = payload.get(RETRY_RECEIVED_AT_KEY) or time.time()
 
         # --- data processing ---------------------------------------------
         act_result = self._process_activities(
             db, payload, errors, synced_user_ids, users_with_new_success, trace_id, unsaved, is_import=is_import
         )
         well_result = self._process_wellness(
-            db, payload, errors, synced_user_ids, users_with_new_success, trace_id, unsaved, is_import=is_import
+            db,
+            payload,
+            errors,
+            synced_user_ids,
+            users_with_new_success,
+            trace_id,
+            unsaved,
+            is_import=is_import,
+            received_at=received_at,
         )
 
         # --- commit + update last_synced_at ------------------------------
@@ -381,6 +396,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
         if unsaved.cause is not None:
             retry_payload = dict(unsaved.payload)
             retry_payload[RETRY_PROFILES_KEY] = unsaved.profiles
+            retry_payload[RETRY_RECEIVED_AT_KEY] = received_at
             if is_import:
                 retry_payload[IMPORT_MARKER_KEY] = True
             raise UnsavedDeliveryError(retry_payload, list(unsaved.payload), unsaved.cause) from unsaved.cause
@@ -467,6 +483,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
         unsaved: _Unsaved,
         *,
         is_import: bool,
+        received_at: float,
     ) -> dict[str, Any]:
         wellness_results: dict[str, Any] = {}
 
@@ -478,8 +495,8 @@ class GarminWebhookHandler(BaseWebhookHandler):
             only_profiles = payload[RETRY_PROFILES_KEY].get(data_type, {}) if RETRY_PROFILES_KEY in payload else None
 
             def must_wait(user_id: str, item: dict[str, Any]) -> bool:
-                """A file's laps and zones go on its stored workout, so it waits for the retry of that workout."""
-                return unsaved.has_workout(user_id, item) and not self.garmin_247.has_workout(
+                """A file's laps and zones go on its workout's details, so it waits for the retry that stores them."""
+                return unsaved.has_workout(user_id, item) and not self.garmin_247.has_workout_details(
                     db, user_id, str(item.get("activityId"))
                 )
 
@@ -503,6 +520,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
                     request_trace_id,
                     only_profiles,
                     must_wait if data_type == "activityFiles" else None,
+                    received_at,
                 )
             except Exception as e:  # the connection lookup; a failed save is in ``failures``
                 if not is_database_error(e):
