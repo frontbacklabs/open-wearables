@@ -596,9 +596,13 @@ fork divergence.
     Upstream drops events during Svix restarts. Preserve `emit_webhook_event` and
     `EMIT_RETRY_DELAYS_SECONDS` in `backend/app/integrations/celery/tasks/emit_webhook_event_task.py`
     so retries reuse the queued event ID across developers and mixed failures.
-    Keep `_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS` in `backend/app/services/user_service.py`
+    Keep `_WEBHOOK_PAYLOAD_DELETION_COUNTDOWN_SECONDS` in `backend/app/services/outgoing_webhooks/events.py`
     longer than the retry window so late deliveries cannot repopulate purged health
     data during normal retries. Candidate for upstreaming.
+    Keep `delete_user_message_payloads` on `_payload_deletion_client` (FRO-12108): 180 s per
+    request and no SDK retries. Finding a user's messages can scan Svix's whole message
+    table, so the SDK's 15 s default fails the purge, and its instant retries start more
+    scans while the first still runs. The Celery task does the retrying.
 50. **Overlapping sleep counts once (FRO-11978).** On upstream sync, keep both halves:
     - Writes: `EventRecordRepository.replace_overlapping_sleep`, called through
       `event_record_service` by Garmin's `process_items_batch` and `save_sleep_data` before
@@ -622,6 +626,11 @@ fork divergence.
       `_summary_group` keeps the COROS grouping out of the helper.
     Candidate for upstreaming, apart from the COROS lines.
 43. **Intensity-minute reads (Backend Engineer, FRO-9520).** Keep `get_daily_intensity_minutes` in `backend/app/repositories/data_point_series_repository.py` running one statement per bounded slice of local days. One statement over a whole page of raw heart rate can exceed the 15 s statement timeout. Keep the partial covering index `ix_series_sample_heart_rate_covering` for index-only scans and the literal heart-rate type in `_intensity_minutes_slice` so generic plans can prove the index predicate. Candidate for upstreaming.
+57. **Workout humidity scale (FRO-12452).** Keep `normalize_weather_humidity` in
+    `backend/app/constants/series_types/sdk/workout_statistics.py` and its call in
+    `_extract_metrics_from_workout_stats`. The iOS SDK sends workout humidity 100 times too
+    high (66% as 6600), and upstream stores it as sent. Values from 0 to 100 are kept, so an
+    SDK that sends the plain percentage needs no change here. Candidate for upstreaming.
 44. **COROS summary isolation (Backend Engineer, FRO-9708).**
     <!-- fork-provider: coros -->
     Keep `UNSHARED_PROVIDERS` in `backend/app/repositories/unshared_sources.py`
@@ -644,6 +653,11 @@ fork divergence.
     `SeriesAggregateRepository.stale_edge_day` in `_period_timeseries`: a day that holds none
     of the requested series must not be a page edge, or paging stops at it with no cursor.
     Candidate for upstreaming.
+54. **Webhook event types (FRO-12039).** Keep `OUTGOING_WEBHOOK_EVENT_TYPES` in
+    `buildspec.yml`'s `SHARED_ENVIRONMENT`, and the `is_event_type_allowed` check in
+    `_dispatch` (`backend/app/services/outgoing_webhooks/events.py`). Every core and
+    extension event goes through `_dispatch`; a new emitter must too. Add a type to the
+    list before a receiver needs it. The check is a candidate for upstreaming.
 49. **Garmin export import route (FRO-11976).** Keep `POST /api/v1/providers/garmin/import`
     (`import_garmin_export` in `backend/app/api/routes/v1/garmin_import.py`, included in
     `v1/__init__.py`). It lets a server with an API key queue a user's own Garmin export
