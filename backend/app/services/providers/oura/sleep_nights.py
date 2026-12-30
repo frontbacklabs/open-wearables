@@ -39,11 +39,16 @@ def sessions_of_nights_on(
     gap = timedelta(minutes=gap_minutes)
     nights: list[tuple[datetime, datetime, list[dict[str, Any]]]] = []
     timed = []
+    dropped = []
     for item in raw:
         start, end = as_datetime(item.get("bedtime_start")), as_datetime(item.get("bedtime_end"))
+        if not start or not end:
+            continue
         # A false detection or deleted session must not join two nights
-        if start and end and item.get("type") not in {"rest", "deleted"}:
+        if item.get("type") not in {"rest", "deleted"}:
             timed.append((start, end, item))
+        elif first <= (item.get("day") or first) <= last:
+            dropped.append((start, end))
     for start, end, item in sorted(timed, key=lambda t: t[:2]):
         if nights and start <= nights[-1][1] + gap:
             nights[-1] = (nights[-1][0], max(nights[-1][1], end), [*nights[-1][2], item])
@@ -54,6 +59,10 @@ def sessions_of_nights_on(
         n for n, (_, _, items) in enumerate(nights) if any(not i.get("day") or first <= i["day"] <= last for i in items)
     }
     touching = [{n for n, (a, b, _) in enumerate(nights) if a < end and b > start} for start, end in stored]
+    # A stored sleep can still hold a session that was deleted since, so what is left of it is stored again
+    for (start, end), group in zip(stored, touching):
+        if any(a < end and b > start for a, b in dropped):
+            chosen |= group
     while more := {n for group in touching if group & chosen for n in group} - chosen:
         chosen |= more
     return [item for n in sorted(chosen) for item in nights[n][2]]
