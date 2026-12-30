@@ -5,6 +5,7 @@ Supports both PUSH (inline records) and PING (callbackURL) per notification.
 """
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import text
@@ -33,6 +34,7 @@ def process_wellness_items(
     synced_user_ids: set[str],
     request_trace_id: str,
     only_profiles: dict[str, list[str]] | None = None,
+    must_wait: Callable[[str, dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """Process wellness notifications for a single data type.
 
@@ -42,12 +44,14 @@ def process_wellness_items(
     receive the data; the first connection per garmin_user_id is primary
     (WEBHOOK source), any others are secondaries (LINKED_ACCOUNT source).
 
-    ``only_profiles`` lists, per Garmin account, the user ids a retry saves for; an account that is not
-    in it goes to all of its profiles.
+    ``only_profiles`` is given for a retry. It lists, per Garmin account, the user ids to save for; an
+    account that is not in it goes to all of its profiles.
+    ``must_wait`` tells for a user id and a notification whether to leave it for the retry.
 
     Returns:
         {"processed": int, "saved": int, "succeeded_users": list[str],
-        "failures": list[tuple[str, list[dict], Exception]]} (user id, its notifications, the error)
+        "failures": list[tuple[str, list[dict], Exception]], (user id, its notifications, the error)
+        "waiting": list[tuple[str, dict]]} (user id, notification)
 
     Each user's records commit on their own, so a failed write loses only its own, and a user is in
     ``succeeded_users`` only once the records are stored.
@@ -55,6 +59,7 @@ def process_wellness_items(
     user_items: dict[str, list[dict[str, Any]]] = {}
     # Maps secondary user_id → primary user_id for LINKED_ACCOUNT events.
     secondary_primary: dict[str, str] = {}
+    waiting: list[tuple[str, dict[str, Any]]] = []
 
     for notification in notifications:
         garmin_user_id: str | None = notification.get("userId")
@@ -90,6 +95,9 @@ def process_wellness_items(
             user_id = connection.user_id
             if only_profiles and str(user_id) not in only_profiles.get(garmin_user_id, [str(user_id)]):
                 continue  # stored by an earlier attempt
+            if must_wait and must_wait(str(user_id), notification):
+                waiting.append((str(user_id), notification))
+                continue
             user_items.setdefault(user_id, []).append(notification)
             if i > 0:
                 secondary_primary.setdefault(user_id, primary_user_id)
@@ -106,7 +114,7 @@ def process_wellness_items(
         run_id = new_run_id(prefix=f"garmin_webhook_{summary_type}")
         try:
             with sync_run_context(SyncRunContext(run_id=run_id, source=sync_source, scope=SyncScope.LIVE)):
-                count = garmin_247.process_items_batch(db, uid, summary_type, items)
+                count = garmin_247.process_items_batch(db, uid, summary_type, items, is_retry=only_profiles is not None)
                 # COMMIT on a transaction that a caught error aborted rolls back without an error; this raises
                 db.execute(text("SELECT 1"))
                 db.commit()
@@ -156,4 +164,5 @@ def process_wellness_items(
         "saved": total_saved,
         "succeeded_users": succeeded_users,
         "failures": failures,
+        "waiting": waiting,
     }

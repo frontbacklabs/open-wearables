@@ -69,8 +69,8 @@ class _Unsaved:
         self.payload: dict[str, Any] = {}
         #: ``RETRY_PROFILES_KEY``: per type and Garmin account, the profiles that are not stored
         self.profiles: dict[str, dict[str, list[str]]] = {}
-        #: Garmin accounts with a workout that the retry stores
-        self.workout_accounts: set[str] = set()
+        #: Workouts that the retry stores: Garmin account, activity id, user id (None: all of its profiles)
+        self.workouts: set[tuple[str | None, str, str | None]] = set()
         self.cause: Exception | None = None
 
     def keep(self, data_type: str, items: list[dict[str, Any]], profiles: dict[str, list[str]] | None = None) -> None:
@@ -92,12 +92,21 @@ class _Unsaved:
         """Keep ``items`` for the retry, unless no retry can store them (a bug, or the user was deleted)."""
         if not is_database_error(error) or is_client_error(error):
             return
-        self.keep(data_type, items, profiles)
+        # Storing an activity again is harmless, so its retry goes to all profiles
+        self.keep(data_type, items, None if data_type == "activities" else profiles)
         if data_type in ("activities", "activityDetails") and not is_constraint_violation(error):
-            self.workout_accounts.update(item["userId"] for item in items if item.get("userId"))
+            for item in items:
+                account, activity = item.get("userId"), item.get("summary") or item
+                for user_id in (profiles or {}).get(account or "") or [None]:
+                    self.workouts.add((account, str(activity.get("activityId")), user_id))
         # A violation fails the task for good, so an error that a retry can clear goes first
         if self.cause is None or (is_constraint_violation(self.cause) and not is_constraint_violation(error)):
             self.cause = error
+
+    def has_workout(self, user_id: str, file: dict[str, Any]) -> bool:
+        """Whether the retry stores the workout of this ``activityFiles`` notification."""
+        account, activity_id = file.get("userId"), str(file.get("activityId"))
+        return not self.workouts.isdisjoint({(account, activity_id, user_id), (account, activity_id, None)})
 
 
 WELLNESS_TYPES: list[str] = [
@@ -149,7 +158,7 @@ IMPORT_MARKER_KEY = "_openWearablesImport"
 
 #: Top-level payload key of a retry: per type and Garmin account, the profiles it saves for. The others are
 #: stored, and storing them again could undo it: a full epoch slot is gone from Redis by then, so its sum would
-#: be that of this delivery alone. Only ``process_payload`` sets it.
+#: be that of this delivery alone. Its presence marks a retry. Only ``process_payload`` sets it.
 RETRY_PROFILES_KEY = "_openWearablesRetryProfiles"
 
 
@@ -371,8 +380,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
         # Last: a type marked done above is not new to the retry, so only this run can chain the next one
         if unsaved.cause is not None:
             retry_payload = dict(unsaved.payload)
-            if unsaved.profiles:
-                retry_payload[RETRY_PROFILES_KEY] = unsaved.profiles
+            retry_payload[RETRY_PROFILES_KEY] = unsaved.profiles
             if is_import:
                 retry_payload[IMPORT_MARKER_KEY] = True
             raise UnsavedDeliveryError(retry_payload, list(unsaved.payload), unsaved.cause) from unsaved.cause
@@ -416,6 +424,18 @@ class GarminWebhookHandler(BaseWebhookHandler):
                 )
                 unsaved.add("activities", [notification], e)
                 continue
+            for result in per_profile_results:
+                if error := result.pop("exception", None):
+                    uid_str = result["internal_user_id"]
+                    logger.error(
+                        "Error saving activity",
+                        provider="garmin",
+                        trace_id=request_trace_id,
+                        activity_id=notification.get("activityId"),
+                        user_id=uid_str,
+                        error=describe_error(error),
+                    )
+                    unsaved.add("activities", [notification], error, {notification["userId"]: [uid_str]})
             details.extend(per_profile_results)
             for result in per_profile_results:
                 status = result.get("status")
@@ -455,14 +475,14 @@ class GarminWebhookHandler(BaseWebhookHandler):
                 continue
 
             items = payload[data_type]
-            only_profiles = payload.get(RETRY_PROFILES_KEY, {}).get(data_type)
-            if data_type == "activityFiles" and unsaved.workout_accounts:
-                # A file's laps and zones go on its stored workout, so the file waits for the workout's retry
-                held = [item for item in items if item.get("userId") in unsaved.workout_accounts]
-                unsaved.keep(data_type, held, only_profiles)
-                items = [item for item in items if item.get("userId") not in unsaved.workout_accounts]
-                if not items:
-                    continue
+            only_profiles = payload[RETRY_PROFILES_KEY].get(data_type, {}) if RETRY_PROFILES_KEY in payload else None
+
+            def must_wait(user_id: str, item: dict[str, Any]) -> bool:
+                """A file's laps and zones go on its stored workout, so it waits for the retry of that workout."""
+                return unsaved.has_workout(user_id, item) and not self.garmin_247.has_workout(
+                    db, user_id, str(item.get("activityId"))
+                )
+
             logger.info(
                 "Processing wellness notifications",
                 provider="garmin",
@@ -482,6 +502,7 @@ class GarminWebhookHandler(BaseWebhookHandler):
                     synced_user_ids,
                     request_trace_id,
                     only_profiles,
+                    must_wait if data_type == "activityFiles" else None,
                 )
             except Exception as e:  # the connection lookup; a failed save is in ``failures``
                 if not is_database_error(e):
@@ -491,6 +512,8 @@ class GarminWebhookHandler(BaseWebhookHandler):
                 continue
             for user_id, user_items, error in result["failures"]:
                 unsaved.add(data_type, user_items, error, {item["userId"]: [user_id] for item in user_items})
+            for user_id, item in result["waiting"]:
+                unsaved.keep(data_type, [item], {item["userId"]: [user_id]})
             wellness_results[data_type] = {"processed": result["processed"], "saved": result["saved"]}
 
             for uid_str in result.get("succeeded_users", []):
