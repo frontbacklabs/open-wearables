@@ -4,6 +4,7 @@ These tests commit for real: inside the ``db`` fixture's savepoints a COMMIT on 
 while PostgreSQL turns the real one into a rollback without an error.
 """
 
+import random
 from collections.abc import Callable, Generator
 from datetime import datetime, timezone
 from typing import Any
@@ -13,13 +14,13 @@ from uuid import UUID, uuid4
 import pytest
 from celery.exceptions import Retry
 from psycopg.errors import ForeignKeyViolation, NotNullViolation
-from sqlalchemy import Engine, delete, event, select, text
+from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy import Engine, delete, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.constants.celery_tasks import CeleryTask
 from app.integrations.celery.tasks.webhook_push_task import process_webhook_push
-from app.integrations.redis_client import get_redis_client
 from app.models import DataSource, EventRecord, ProviderPriority, SeriesSample, User, UserConnection, WorkoutDetails
 from app.repositories import UserConnectionRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository, WriteCounts
@@ -27,7 +28,6 @@ from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ProviderName, SeriesType, get_series_type_id
 from app.services.event_record_service import event_record_service
 from app.services.fit_parser import FitParseResult
-from app.services.providers.garmin.data_247 import Garmin247Data
 from app.services.providers.garmin.webhook_handler import IMPORT_MARKER_KEY, RETRY_PROFILES_KEY, RETRY_RECEIVED_AT_KEY
 from app.services.providers.garmin.workouts import GarminWorkouts
 
@@ -491,7 +491,7 @@ def _epoch(garmin_user_id: str, activity_type: str, steps: int, active: int) -> 
 def test_the_retry_of_a_full_epoch_slot_keeps_the_earlier_epochs(
     garmin: Garmin, fail: Callable[[Session], None]
 ) -> None:
-    """The epochs of an earlier request are only in Redis: a full slot goes back there if its save fails."""
+    """The epochs of an earlier request are only in Redis, so they must outlive a failed save."""
     garmin.run({"epochs": [_epoch(garmin.garmin_user_id, "WALKING", 420, 600)]})
     with patch.dict(SERIES, {"epochs": SeriesType.steps}):
         garmin.run({"epochs": [_epoch(garmin.garmin_user_id, "RUNNING", 300, 300)]}, "epochs", fail)
@@ -500,48 +500,11 @@ def test_the_retry_of_a_full_epoch_slot_keeps_the_earlier_epochs(
     garmin.retry()
 
     assert garmin.steps() == [720]
-    assert get_redis_client().exists(f"garmin:epochs:{garmin.user_id}:1768290000") == 0
-
-
-def test_a_push_right_after_the_commit_starts_the_slot_afresh(garmin: Garmin) -> None:
-    """The commit releases the slot's lock, so the next push can run before anything queued for after it."""
-    account = garmin.garmin_user_id
-    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600)]})
-    pushes = [{"epochs": [_epoch(account, "WALKING", 100, 600)]}]
-
-    def next_push(_session: Session) -> None:
-        if garmin.steps() == [720] and pushes:
-            process_webhook_push.run("garmin", pushes.pop(), "trace-2")
-
-    event.listen(Session, "after_commit", next_push, insert=True)
-    try:
-        garmin.run({"epochs": [_epoch(account, "RUNNING", 300, 300)]})
-    finally:
-        event.remove(Session, "after_commit", next_push)
-    assert pushes == []
-    assert garmin.steps() == [100]
-
-    garmin.run({"epochs": [_epoch(account, "RUNNING", 50, 300)]})
-
-    assert garmin.steps() == [150]
-
-
-def test_a_restored_epoch_slot_keeps_what_a_newer_push_wrote(garmin: Garmin) -> None:
-    key = f"garmin:epochs:{garmin.user_id}:1768290000"
-    get_redis_client().hset(key, "WALKING", "newer")
-    get_redis_client().set(f"{key}:filled", 1)
-
-    Garmin247Data._restore_epoch_slots({key: {"WALKING": "older", "RUNNING": "older"}})
-
-    stored = get_redis_client().hgetall(key)
-    get_redis_client().delete(key)
-    assert stored == {"WALKING": "newer", "RUNNING": "older"}
-    assert get_redis_client().exists(f"{key}:filled") == 0
 
 
 @pytest.mark.parametrize("same_account", [True, False], ids=["linked-profile", "other-account"])
 def test_the_retry_leaves_the_profiles_that_were_saved_alone(garmin: Garmin, same_account: bool) -> None:
-    """A full epoch slot is gone from Redis once stored: saving it again from one request would lower its sum."""
+    """They would announce the same data again."""
     other_account = garmin.garmin_user_id if same_account else f"garmin-{uuid4()}"
     other = garmin.connect(other_account)
     accounts = dict.fromkeys([garmin.garmin_user_id, other_account])
@@ -718,7 +681,6 @@ def test_a_retry_does_not_lower_an_epoch_slot_that_was_filled_meanwhile(garmin: 
     assert garmin.retry() is not None
 
     assert garmin.steps() == [720]
-    assert get_redis_client().exists(f"garmin:epochs:{garmin.user_id}:1768290000") == 0
 
 
 def test_a_retry_that_fills_an_epoch_slot_alone_is_stored(garmin: Garmin) -> None:
@@ -753,7 +715,7 @@ def test_a_retry_keeps_the_newer_epoch_of_a_slot_that_is_not_full(garmin: Garmin
 
 
 def test_a_retry_after_a_failed_lookup_does_not_lower_a_filled_epoch_slot(garmin: Garmin) -> None:
-    """No profile was read yet, so the retry names none, but it is still a retry."""
+    """No profile was read yet, so the retry names none."""
     account = garmin.garmin_user_id
     garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600), _epoch(account, "RUNNING", 300, 300)]})
     with patch.object(
@@ -853,3 +815,91 @@ def test_an_activity_with_a_constraint_violation_fails_the_task(garmin: Garmin) 
         garmin.run({"activities": [_activity(garmin.garmin_user_id, 1001)]})
 
     assert failure.value.__cause__ is violation
+
+
+def test_a_part_of_a_stored_epoch_slot_sent_again_keeps_the_other_types(garmin: Garmin) -> None:
+    account = garmin.garmin_user_id
+    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600), _epoch(account, "RUNNING", 300, 300)]})
+
+    garmin.run({"epochs": [_epoch(account, "WALKING", 450, 600)]})
+
+    assert garmin.steps() == [750]
+
+
+def test_a_failed_correction_of_a_part_of_a_stored_epoch_slot_is_retried(garmin: Garmin) -> None:
+    account = garmin.garmin_user_id
+    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600), _epoch(account, "RUNNING", 300, 300)]})
+    with patch.dict(SERIES, {"epochs": SeriesType.steps}):
+        garmin.run({"epochs": [_epoch(account, "WALKING", 450, 600)]}, "epochs")
+    assert garmin.steps() == [720]
+
+    garmin.retry()
+
+    assert garmin.steps() == [750]
+
+
+def test_an_epoch_type_that_a_newer_full_slot_no_longer_has_is_not_counted(garmin: Garmin) -> None:
+    account = garmin.garmin_user_id
+    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600), _epoch(account, "RUNNING", 300, 300)]})
+
+    garmin.run({"epochs": [_epoch(account, "WALKING", 500, 500)]})
+    garmin.run({"epochs": [_epoch(account, "CYCLING", 10, 400)]})
+
+    assert garmin.steps() == [510]
+
+
+def test_a_redis_error_after_the_save_does_not_lower_the_epoch_sum(garmin: Garmin) -> None:
+    """It is not a database error, so the whole delivery runs again although it is stored."""
+    account = garmin.garmin_user_id
+    running = {"epochs": [_epoch(account, "RUNNING", 300, 300)]}
+    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600)]})
+    with (
+        patch(f"{HANDLER_MODULE}.mark_type_success", side_effect=RedisConnectionError("gone")),
+        pytest.raises(AssertionError, match="the whole delivery would be retried"),
+    ):
+        garmin.run(running)
+
+    garmin.run(running)
+
+    assert garmin.steps() == [720]
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_the_last_version_of_an_epoch_slot_wins_in_any_order_of_failures_and_retries(garmin: Garmin, seed: int) -> None:
+    rng = random.Random(seed)
+    account = garmin.garmin_user_id
+    waiting: list[dict[str, Any]] = []
+    total = 0
+
+    def attempt(payload: dict[str, Any]) -> None:
+        failure = rng.choice(["none", "save", "lookup"])
+        if failure != "lookup":
+            with patch.dict(SERIES, {"epochs": SeriesType.steps}):
+                garmin.run(payload, "epochs" if failure == "save" else None)
+        else:
+            with patch.object(
+                UserConnectionRepository,
+                "get_all_by_provider_user_id",
+                autospec=True,
+                side_effect=lambda _repo, db, *_: _statement_timeout(db),
+            ):
+                garmin.run(payload)
+        if garmin.retried is not None:
+            markers = {RETRY_PROFILES_KEY: garmin.retried_profiles, RETRY_RECEIVED_AT_KEY: garmin.received_at}
+            waiting.append({**garmin.retried, **markers})
+
+    for _ in range(3):
+        types = rng.sample(["WALKING", "RUNNING", "CYCLING", "SEDENTARY"], rng.randint(1, 3))
+        cuts = sorted(rng.sample(range(100, 900, 100), len(types) - 1))
+        active = [end - start for start, end in zip([0, *cuts], [*cuts, 900])]
+        epochs = [_epoch(account, kind, rng.randint(1, 500), seconds) for kind, seconds in zip(types, active)]
+        total = sum(epoch["steps"] for epoch in epochs)
+        split = rng.randint(1, len(epochs))
+        for part in filter(None, (epochs[:split], epochs[split:])):
+            attempt({"epochs": part})
+            if waiting and rng.random() < 0.5:
+                attempt(waiting.pop(rng.randrange(len(waiting))))
+    while waiting:
+        attempt(waiting.pop(rng.randrange(len(waiting))))
+
+    assert garmin.steps() == [total]
