@@ -1,6 +1,7 @@
 """Garmin 247 Data implementation for sleep, dailies, epochs, and body composition."""
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -71,14 +72,16 @@ _ACTIVITY_DETAILS_SERIES_TYPES: frozenset[SeriesType] = frozenset(st for _, st i
     SeriesType.air_temperature
 }
 
-# Garmin splits a large push into requests seconds apart, so a slot's types are joined within this window; a later
-# push of the slot replaces it, as the Health API requires (§7.2), and starts afresh.
+# Garmin splits a large push into requests seconds apart, so a slot's types are joined within this window, which also
+# covers the retries of a failed save. A later push of the slot replaces it, as the Health API requires (§7.2).
 EPOCH_SLOT_TTL_SECONDS = 15 * 60
 EPOCH_SLOT_SECONDS = 900
 # Garmin sends one epoch per activity type in a slot: a per-type epoch field becomes a series only through this map,
 # so it is summed over the slot's types and merged across pushes.
 EPOCH_SUMMED_FIELDS = {"steps": "steps", "energy": "activeKilocalories"}
-EPOCH_STORED_FIELDS = (*EPOCH_SUMMED_FIELDS.values(), "activeTimeInSeconds")
+EPOCH_STORED_FIELDS = (*EPOCH_SUMMED_FIELDS.values(), "activeTimeInSeconds", "durationInSeconds")
+#: Stored with them: when the delivery that sent the epoch was received (epoch seconds).
+EPOCH_RECEIVED_AT = "receivedAt"
 
 
 class Garmin247Data(Base247DataTemplate):
@@ -685,6 +688,7 @@ class Garmin247Data(Base247DataTemplate):
         raw_epochs: list[dict[str, Any]],
         user_id: str,
         db: DbSession | None = None,
+        received_at: float | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Normalize epoch data into categorized samples.
 
@@ -692,6 +696,7 @@ class Garmin247Data(Base247DataTemplate):
             raw_epochs: List of raw epoch data from API
             user_id: User ID
             db: Given for a push, whose slots may be split across requests and are joined in its transaction
+            received_at: When the first attempt at the push started (default: now)
 
         Returns:
             Dict with keys like 'heart_rate', 'steps', etc.
@@ -717,7 +722,7 @@ class Garmin247Data(Base247DataTemplate):
             )
 
         if db is not None:
-            self._merge_pushed_epochs(db, user_id, slots)
+            self._merge_pushed_epochs(db, user_id, slots, received_at or time.time())
 
         summed: dict[str, list[dict[str, Any]]] = {key: [] for key in EPOCH_SUMMED_FIELDS}
         for slot in slots.values():
@@ -729,12 +734,15 @@ class Garmin247Data(Base247DataTemplate):
 
         return {"heart_rate": heart_rate_samples, **summed}
 
-    def _merge_pushed_epochs(self, db: DbSession, user_id: str, slots: dict[int, dict[str, Any]]) -> None:
-        """Join each slot with the activity types the requests of the same push stored before it.
+    def _merge_pushed_epochs(
+        self, db: DbSession, user_id: str, slots: dict[int, dict[str, Any]], received_at: float
+    ) -> None:
+        """Join each slot with the epochs that other requests sent for it.
 
-        A transaction lock per slot, held to the commit, makes requests of one push write in turn, so the last one
-        stores the full sum and a plain upsert is enough. A slot whose active time fills it is dropped from Redis;
-        without Redis each request sums only its own epochs.
+        Redis keeps the epoch received last per activity type, also once the slot is stored, so the sum doesn't
+        depend on which request is saved, retried or sent again, or in what order. A transaction lock per slot, held
+        to the commit, makes the requests write in turn, so the last one stores the full sum and a plain upsert is
+        enough. Without Redis each request sums only its own epochs.
         """
         if not slots:
             return
@@ -745,30 +753,55 @@ class Garmin247Data(Base247DataTemplate):
         try:
             redis_client = get_redis_client()
             pipe = redis_client.pipeline()
-            for start, slot in slots.items():
-                pipe.hset(
-                    keys[start],
-                    mapping={
-                        str(activity_type): json.dumps({field: epoch.get(field) for field in EPOCH_STORED_FIELDS})
-                        for activity_type, epoch in slot["epochs"].items()
-                    },
-                )
-                pipe.expire(keys[start], EPOCH_SLOT_TTL_SECONDS)
+            for start in slots:
                 pipe.hgetall(keys[start])
-            stored = pipe.execute()[2::3]
+            merged: dict[int, dict[str, dict[str, Any]]] = {}
+            for (start, slot), fields in zip(slots.items(), pipe.execute()):
+                epochs = {activity_type: json.loads(value) for activity_type, value in fields.items()}
+                for activity_type, epoch in slot["epochs"].items():
+                    stored = epochs.get(str(activity_type))
+                    if stored is None or stored.get(EPOCH_RECEIVED_AT, 0) <= received_at:
+                        epochs[str(activity_type)] = {
+                            **{field: epoch.get(field) for field in EPOCH_STORED_FIELDS},
+                            EPOCH_RECEIVED_AT: received_at,
+                        }
+                merged[start] = epochs
 
-            complete = []
-            for (start, slot), fields in zip(slots.items(), stored):
-                slot["epochs"] = {activity_type: json.loads(value) for activity_type, value in fields.items()}
-                active = sum(to_decimal(e.get("activeTimeInSeconds")) or 0 for e in slot["epochs"].values())
-                if active >= EPOCH_SLOT_SECONDS:
-                    complete.append(keys[start])
-            if complete:
-                redis_client.delete(*complete)
+            pipe = redis_client.pipeline()
+            for start, epochs in merged.items():
+                pipe.hset(keys[start], mapping={kind: json.dumps(epoch) for kind, epoch in epochs.items()})
+                pipe.expire(keys[start], EPOCH_SLOT_TTL_SECONDS)
+            pipe.execute()
+            for start, epochs in merged.items():
+                slots[start]["epochs"] = self._latest_epochs(epochs)
+                # A retry can be older than what it is merged with: the stored length is that of the newest epoch.
+                newest = next(iter(slots[start]["epochs"].values()))
+                slots[start]["window_seconds"] = newest.get("durationInSeconds") or slots[start]["window_seconds"]
         except (RedisError, ValueError) as e:
             logger.warning(
                 "Could not merge Garmin epochs with earlier pushes", provider="garmin", user_id=str(user_id), exc_info=e
             )
+
+    @staticmethod
+    def _latest_epochs(epochs: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """The epochs of the latest requests that together fill the slot, newest first.
+
+        A later push replaces the slot and may no longer have a type that an earlier one had, so older epochs count
+        only while the newer ones leave part of the slot open. The active times of a whole slot add up to its duration,
+        which is below 900 seconds when the user synced in the middle of it (§7.2).
+        """
+        latest: dict[str, dict[str, Any]] = {}
+        active = Decimal(0)
+        newest = max(epochs.values(), key=lambda epoch: epoch.get(EPOCH_RECEIVED_AT, 0))
+        duration = to_decimal(newest.get("durationInSeconds")) or EPOCH_SLOT_SECONDS
+        for received_at in sorted({epoch.get(EPOCH_RECEIVED_AT, 0) for epoch in epochs.values()}, reverse=True):
+            if active >= duration:
+                break
+            for activity_type, epoch in epochs.items():
+                if epoch.get(EPOCH_RECEIVED_AT, 0) == received_at:
+                    latest[activity_type] = epoch
+                    active += to_decimal(epoch.get("activeTimeInSeconds")) or 0
+        return latest
 
     def _collect_epoch(
         self,
@@ -1700,6 +1733,11 @@ class Garmin247Data(Base247DataTemplate):
 
         return record, detail
 
+    def has_workout_details(self, db: DbSession, user_id: str, activity_id: str) -> bool:
+        """Whether the workout has its details row, which commits after the workout itself and takes the laps."""
+        record = self.event_record_repo.get_by_external_id(db, user_id, activity_id, source=self.provider_name)
+        return record is not None and self.event_record_detail_repo.get_by_record_id(db, record.id) is not None
+
     def _save_fit_workout_fields(
         self,
         db: DbSession,
@@ -1713,7 +1751,8 @@ class Garmin247Data(Base247DataTemplate):
 
         No-op if the event_record doesn't exist yet (activityFiles arrived before
         activityDetails). activityDetails is always processed first within the same
-        webhook because WELLNESS_TYPES orders it before activityFiles.
+        webhook because WELLNESS_TYPES orders it before activityFiles, and a file whose
+        workout was not stored waits for the retry (GarminWebhookHandler).
         """
         record = self.event_record_repo.get_by_external_id(db, user_id, activity_id, source=self.provider_name)
         if record is None:
@@ -1742,6 +1781,8 @@ class Garmin247Data(Base247DataTemplate):
         user_id: str,
         summary_type: str,
         items: list[dict[str, Any]],
+        *,
+        received_at: float | None = None,
     ) -> WriteCounts:
         """Process a batch of webhook items with minimal DB round-trips.
 
@@ -1753,6 +1794,7 @@ class Garmin247Data(Base247DataTemplate):
             user_id: User ID
             summary_type: Garmin data type (e.g. "dailies", "sleeps")
             items: List of raw items from webhook payload
+            received_at: When the first attempt at the delivery started (default: now)
 
         Returns:
             Rows written across samples, event records and health scores, split
@@ -1960,7 +2002,9 @@ class Garmin247Data(Base247DataTemplate):
                 )
 
         if epoch_items:
-            all_samples.extend(self._build_epochs_samples(user_id, self.normalize_epochs(epoch_items, user_id, db)))
+            all_samples.extend(
+                self._build_epochs_samples(user_id, self.normalize_epochs(epoch_items, user_id, db, received_at))
+            )
 
         count = WriteCounts(0, 0)
 

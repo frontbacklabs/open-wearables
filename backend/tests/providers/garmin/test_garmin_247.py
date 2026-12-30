@@ -1356,7 +1356,9 @@ class TestWellnessPushRun:
         connection_repo.get_all_by_provider_user_id.return_value = [connection]
         written_under = []
         garmin_247 = create_autospec(Garmin247Data, instance=True)
-        garmin_247.process_items_batch.side_effect = lambda *_args: written_under.append(sync_run_var.get()) or 1
+        garmin_247.process_items_batch.side_effect = lambda *_args, **_kwargs: (
+            written_under.append(sync_run_var.get()) or 1
+        )
 
         with patch("app.services.providers.garmin.handlers.wellness.emit_sync_completed", autospec=True) as completed:
             process_wellness_items(

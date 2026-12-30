@@ -415,13 +415,15 @@ class TestActivityNotificationLinkedProfiles:
 
         assert [r["status"] for r in results] == ["skipped", "saved"]
 
-    def test_another_constraint_violation_is_raised(self) -> None:
+    def test_another_constraint_violation_is_returned_as_unsaved(self) -> None:
         connection_repo = create_autospec(UserConnectionRepository, instance=True)
         connection_repo.get_all_by_provider_user_id.return_value = [UserConnection(user_id=str(uuid4()))]
         garmin_workouts = create_autospec(GarminWorkouts, instance=True)
-        garmin_workouts.process_push_activities.side_effect = IntegrityError("INSERT ...", {}, NotNullViolation("x"))
+        violation = IntegrityError("INSERT ...", {}, NotNullViolation("x"))
+        garmin_workouts.process_push_activities.side_effect = violation
 
-        with pytest.raises(IntegrityError):
-            process_activity_notification(
-                MagicMock(spec=Session), connection_repo, garmin_workouts, self.NOTIFICATION, "trace-1"
-            )
+        results = process_activity_notification(
+            MagicMock(spec=Session), connection_repo, garmin_workouts, self.NOTIFICATION, "trace-1"
+        )
+
+        assert [(r["status"], r["exception"]) for r in results] == [("unsaved", violation)]
