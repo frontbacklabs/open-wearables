@@ -1,7 +1,7 @@
 """Fork: build an Oura night from the sessions Oura returns for it (FRO-12124)."""
 
-from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from collections.abc import Collection, Sequence
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -11,6 +11,7 @@ from app.utils.dates import parse_iso_datetime
 from app.utils.sleep_overlap import SleepSpan, counted_shares, weighted_total
 
 SleepSession = tuple[EventRecordCreate, EventRecordDetailCreate]
+StoredSleep = tuple[datetime, datetime, str | None]  # start, end, external id
 
 _MINUTES = (
     "sleep_total_duration_minutes",
@@ -28,12 +29,22 @@ def as_datetime(value: str | datetime | None) -> datetime | None:
     return parsed.replace(tzinfo=timezone.utc) if parsed and parsed.tzinfo is None else parsed
 
 
-def sessions_of_nights_on(
-    raw: list[dict[str, Any]], first: str, last: str, gap_minutes: int, stored: Sequence[tuple[datetime, datetime]]
-) -> list[dict[str, Any]]:
-    """The sessions of every night that has one on a day from first to last (YYYY-MM-DD).
+def sleep_day(item: dict[str, Any]) -> datetime | None:
+    """The day Oura gives a session, or the local day it ended on."""
+    return as_datetime(item.get("day")) or as_datetime(item.get("bedtime_end"))
 
-    Storing a night deletes the stored sleeps it shares time with. Such a stored sleep can hold time of another
+
+def _holds(stored: StoredSleep, start: datetime, end: datetime, ids: Collection[str | None]) -> bool:
+    """Whether storing a night with these times and sessions replaces the stored sleep."""
+    return (start < stored[1] and end > stored[0]) or (stored[2] is not None and stored[2] in ids)
+
+
+def sessions_of_nights_on(
+    raw: list[dict[str, Any]], first: date, last: date, gap_minutes: int, stored: Sequence[StoredSleep]
+) -> list[dict[str, Any]]:
+    """The sessions of every night that has one on a day from first to last.
+
+    Storing a night replaces the stored sleeps that `_holds` finds. Such a stored sleep can hold time of another
     night too, so that night comes along to be stored again.
     """
     gap = timedelta(minutes=gap_minutes)
@@ -44,28 +55,59 @@ def sessions_of_nights_on(
         start, end = as_datetime(item.get("bedtime_start")), as_datetime(item.get("bedtime_end"))
         if not start or not end:
             continue
+        asked = first <= (sleep_day(item) or end).date() <= last
         # A false detection or deleted session must not join two nights
         if item.get("type") not in {"rest", "deleted"}:
-            timed.append((start, end, item))
-        elif first <= (item.get("day") or first) <= last:
-            dropped.append((start, end))
-    for start, end, item in sorted(timed, key=lambda t: t[:2]):
+            timed.append((start, end, asked, item))
+        elif asked:
+            dropped.append((start, end, [item.get("id")]))
+    chosen = set()
+    for start, end, asked, item in sorted(timed, key=lambda t: t[:2]):
         if nights and start <= nights[-1][1] + gap:
             nights[-1] = (nights[-1][0], max(nights[-1][1], end), [*nights[-1][2], item])
         else:
             nights.append((start, end, [item]))
+        if asked:
+            chosen.add(len(nights) - 1)
 
-    chosen = {
-        n for n, (_, _, items) in enumerate(nights) if any(not i.get("day") or first <= i["day"] <= last for i in items)
-    }
-    touching = [{n for n, (a, b, _) in enumerate(nights) if a < end and b > start} for start, end in stored]
+    touching = [
+        {n for n, (start, end, items) in enumerate(nights) if _holds(sleep, start, end, [i.get("id") for i in items])}
+        for sleep in stored
+    ]
     # A stored sleep can still hold a session that was deleted since, so what is left of it is stored again
-    for (start, end), group in zip(stored, touching):
-        if any(a < end and b > start for a, b in dropped):
+    for sleep, group in zip(stored, touching):
+        if any(_holds(sleep, *gone) for gone in dropped):
             chosen |= group
     while more := {n for group in touching if group & chosen for n in group} - chosen:
         chosen |= more
     return [item for n in sorted(chosen) for item in nights[n][2]]
+
+
+def session_ids(night: Sequence[SleepSession]) -> list[str]:
+    return [record.external_id for record, _ in night if record.external_id]
+
+
+def nights_to_store_together(
+    nights: Sequence[list[SleepSession]], stored: Sequence[StoredSleep]
+) -> list[list[list[SleepSession]]]:
+    """Nights that replace the same stored sleep, in one batch: a failed save must not lose a part of it."""
+    batches = [[night] for night in nights]
+    for sleep in stored:
+        shared, others = [], []
+        for batch in batches:
+            holds = any(
+                _holds(
+                    sleep,
+                    min(record.start_datetime for record, _ in night),
+                    max(record.end_datetime for record, _ in night),
+                    session_ids(night),
+                )
+                for night in batch
+            )
+            (shared if holds else others).append(batch)
+        if len(shared) > 1:
+            batches = [*others, [night for batch in shared for night in batch]]
+    return batches
 
 
 def group_nights(sessions: Sequence[SleepSession], gap_minutes: int) -> list[list[SleepSession]]:

@@ -43,7 +43,15 @@ from app.services.providers.oura.coverage import (
     SLEEP_INTERVAL_SERIES,
     SLEEP_SCALAR_SERIES,
 )
-from app.services.providers.oura.sleep_nights import as_datetime, group_nights, merge_night, sessions_of_nights_on
+from app.services.providers.oura.sleep_nights import (
+    StoredSleep,
+    as_datetime,
+    group_nights,
+    merge_night,
+    nights_to_store_together,
+    session_ids,
+    sessions_of_nights_on,
+)
 from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
@@ -651,16 +659,20 @@ class Oura247Data(Base247DataTemplate):
         if sent:
             raw = [*(item for item in raw if item.get("id") != sent.get("id")), sent]
         # A day's sleep can start the day before, and local days are up to 14 hours from UTC
-        stored = event_record_service.crud.sleep_in_window(
-            db, user_id, self.provider_name, start - timedelta(days=2), end + timedelta(days=2)
+        stored = self._stored_sleeps(
+            db,
+            user_id,
+            start - timedelta(days=2),
+            end + timedelta(days=2),
+            [str(item["id"]) for item in raw if item.get("id")],
         )
-        return sessions_of_nights_on(
-            raw,
-            start_time.strftime("%Y-%m-%d"),
-            end_time.strftime("%Y-%m-%d"),
-            settings.sleep_end_gap_minutes,
-            [(row.start_datetime, row.end_datetime) for row in stored],
-        )
+        return sessions_of_nights_on(raw, start_time.date(), end_time.date(), settings.sleep_end_gap_minutes, stored)
+
+    def _stored_sleeps(
+        self, db: DbSession, user_id: str, start: datetime, end: datetime, session_ids: list[str]
+    ) -> list[StoredSleep]:
+        rows = event_record_service.crud.sleep_in_window(db, user_id, self.provider_name, start, end, session_ids)
+        return [(row.start_datetime, row.end_datetime, row.external_id) for row in rows]
 
     def _extract_sleep_stages(
         self, hypnogram: str | None, epoch_seconds: int, sleep_start: str | None
@@ -831,18 +843,30 @@ class Oura247Data(Base247DataTemplate):
             sessions[sleep_id] = (record, detail)
 
         stored_ids: dict[UUID, UUID] = {}
-        for night in group_nights(list(sessions.values()), settings.sleep_end_gap_minutes):
-            record, detail = merge_night(night)
+        nights = group_nights(list(sessions.values()), settings.sleep_end_gap_minutes)
+        stored = (
+            self._stored_sleeps(
+                db,
+                user_id,
+                min(record.start_datetime for record, _ in sessions.values()),
+                max(record.end_datetime for record, _ in sessions.values()),
+                session_ids(list(sessions.values())),
+            )
+            if sessions
+            else []
+        )
+        for batch in nights_to_store_together(nights, stored):
+            merged = [(*merge_night(night), session_ids(night)) for night in batch]
             try:
-                stored = event_record_service.replace_night(db, user_id, record, detail)
-                stored_ids |= {session.id: stored.id for session, _ in night}
-                count += len(night)
+                rows = event_record_service.replace_nights(db, user_id, merged)
+                stored_ids |= {session.id: row.id for night, row in zip(batch, rows) for session, _ in night}
+                count += sum(len(night) for night in batch)
             except Exception as e:
                 db.rollback()
                 logger.error(
                     "Error saving sleep record",
                     action="oura_sleep_save_error",
-                    sleep_id=str(record.id),
+                    sleep_id=", ".join(str(record.id) for record, _, _ in merged),
                     error=describe_error(e),
                     user_id=str(user_id),
                     provider_user_id=provider_user_id,

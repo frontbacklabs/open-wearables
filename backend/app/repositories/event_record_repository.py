@@ -1,6 +1,6 @@
 import contextlib
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -2175,9 +2175,15 @@ class EventRecordRepository(
         )
 
     def sleep_in_window(
-        self, db_session: DbSession, user_id: str, provider: str, start: datetime, end: datetime
+        self,
+        db_session: DbSession,
+        user_id: str,
+        provider: str,
+        start: datetime,
+        end: datetime,
+        external_ids: Collection[str],
     ) -> Query:
-        """The user's sleeps and naps from this provider that share time with the window."""
+        """The user's sleeps and naps from this provider that share time with the window or have one of the ids."""
         return (
             db_session.query(self.model)
             .join(DataSource, self.model.data_source_id == DataSource.id)
@@ -2185,13 +2191,21 @@ class EventRecordRepository(
                 DataSource.user_id == user_id,
                 DataSource.provider == provider,
                 self.model.category == EventCategory.SLEEP,
-                self.model.start_datetime < end,
-                self.model.end_datetime > start,
+                or_(
+                    and_(self.model.start_datetime < end, self.model.end_datetime > start),
+                    self.model.external_id.in_(external_ids),
+                ),
             )
         )
 
     def lock_sleep_in_window(
-        self, db_session: DbSession, user_id: str, provider: str, start: datetime, end: datetime
+        self,
+        db_session: DbSession,
+        user_id: str,
+        provider: str,
+        start: datetime,
+        end: datetime,
+        external_ids: Collection[str],
     ) -> list[EventRecord]:
         """`sleep_in_window`, locked until commit, so two workers cannot both store the night."""
         db_session.execute(
@@ -2199,7 +2213,7 @@ class EventRecordRepository(
             {"key": f"sleep-overlap:{user_id}:{provider}"},
         )
         return (
-            self.sleep_in_window(db_session, user_id, provider, start, end)
+            self.sleep_in_window(db_session, user_id, provider, start, end, external_ids)
             .order_by(self.model.created_at)
             .populate_existing()
             .with_for_update(of=self.model)

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.models import EventRecord, SleepDetails, User
 from app.schemas.enums import EventCategory
 from app.schemas.providers.oura import OuraWebhookNotification
+from app.services.event_record_service import event_record_service
 from app.services.providers.oura.data_247 import Oura247Data
 from app.services.providers.oura.strategy import OuraStrategy
 from tests.factories import UserFactory
@@ -126,9 +127,31 @@ class TestSentAgain:
     ) -> None:
         before = store(db, oura, user, sent("a", 0, 400))
         mocker.patch(
-            "app.services.event_record_service.event_record_service.create_or_merge_sleep", side_effect=RuntimeError
+            "app.services.event_record_service.event_record_service._create_or_merge_sleep_inner",
+            side_effect=RuntimeError,
         )
         assert store(db, oura, user, sent("b", 0, 380)) == before
+
+    def test_a_failed_save_of_one_part_of_a_split_night_keeps_the_stored_night(
+        self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
+    ) -> None:
+        before = store(db, oura, user, sent("evening", -120, 90), sent("night", 180, 540))
+        write = event_record_service._create_or_merge_sleep_inner
+        mocker.patch.object(
+            event_record_service,
+            "_create_or_merge_sleep_inner",
+            side_effect=lambda *args, **kwargs: (
+                write(*args, **kwargs) if args[2].external_id != "night" else (_ for _ in ()).throw(RuntimeError())
+            ),
+        )
+        rows = store(db, oura, user, sent("evening", -120, 90), sent("night", 240, 540), sent("next", 1440, 1900))
+        assert rows == [*before, ("next", 1440, 1900, 460, 460, False)]
+
+    def test_a_session_that_moved_into_a_longer_one_leaves_no_old_copy(
+        self, db: Session, oura: Oura247Data, user: User
+    ) -> None:
+        store(db, oura, user, sent("a", 0, 200))
+        assert store(db, oura, user, sent("a", 600, 700), sent("b", 710, 1100)) == [("b", 600, 1100, 490, 490, False)]
 
 
 class TestOneNight:
@@ -248,6 +271,25 @@ class TestFetch:
         listed[1]["type"] = "deleted"
         notify(db, oura, user, "night")
         assert nights(db) == [("evening", -120, 90, 210, 210, False)]
+
+    def test_a_session_moved_away_keeps_the_rest_of_its_stored_night(
+        self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]]
+    ) -> None:
+        listed[:] = [sent("evening", -120, 90), sent("night", 180, 540)]
+        store(db, oura, user, *listed)
+        listed[1] = sent("night", 600, 900)
+        notify(db, oura, user, "night")
+        assert [row[:3] for row in nights(db)] == [("evening", -120, 90), ("night", 600, 900)]
+
+    @pytest.mark.parametrize("day", ["", "unreadable"])
+    def test_a_webhook_session_without_a_day_keeps_the_rest_of_its_night(
+        self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]], day: str
+    ) -> None:
+        listed[:] = [sent("evening", -120, 90), sent("night", 180, 540)]
+        before = store(db, oura, user, *listed)
+        listed[1]["day"] = day
+        notify(db, oura, user, "night")
+        assert nights(db) == before
 
     def test_a_replacement_the_list_lacks_keeps_the_other_night_of_the_stored_sleep(
         self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
