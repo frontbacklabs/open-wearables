@@ -205,6 +205,16 @@ class Garmin:
             )
             return [int(value) for value in db.scalars(query)]
 
+    def step_windows(self) -> list[int | None]:
+        with self.sessions() as db:
+            query = (
+                select(SeriesSample.window_seconds)
+                .join(DataSource, SeriesSample.data_source_id == DataSource.id)
+                .where(DataSource.user_id == str(self.user_id))
+                .where(SeriesSample.series_type_definition_id == get_series_type_id(SeriesType.steps))
+            )
+            return list(db.scalars(query))
+
     def activities(self) -> set[str | None]:
         with self.sessions() as db:
             query = (
@@ -474,14 +484,14 @@ def test_a_night_that_was_not_stored_is_not_announced(garmin: Garmin) -> None:
     announced.assert_called_once()
 
 
-def _epoch(garmin_user_id: str, activity_type: str, steps: int, active: int) -> dict[str, Any]:
+def _epoch(garmin_user_id: str, activity_type: str, steps: int, active: int, duration: int = 900) -> dict[str, Any]:
     return {
         "userId": garmin_user_id,
         "summaryId": f"epoch-{activity_type}",
         "activityType": activity_type,
         "startTimeInSeconds": 1768290000,
         "startTimeOffsetInSeconds": 0,
-        "durationInSeconds": 900,
+        "durationInSeconds": duration,
         "activeTimeInSeconds": active,
         "steps": steps,
     }
@@ -848,6 +858,37 @@ def test_an_epoch_type_that_a_newer_full_slot_no_longer_has_is_not_counted(garmi
     assert garmin.steps() == [510]
 
 
+def test_a_newer_slot_synced_midway_replaces_the_types_it_no_longer_has(garmin: Garmin) -> None:
+    """Its active times add up to its own duration, so it is whole although it covers less than 900 seconds."""
+    account = garmin.garmin_user_id
+    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600), _epoch(account, "RUNNING", 300, 300)]})
+
+    garmin.run({"epochs": [_epoch(account, "WALKING", 500, 600, duration=600)]})
+
+    assert garmin.steps() == [500]
+
+
+def test_an_older_retry_keeps_the_length_of_the_newer_slot(garmin: Garmin) -> None:
+    account = garmin.garmin_user_id
+    with patch.dict(SERIES, {"epochs": SeriesType.steps}):
+        garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600, duration=600)]}, "epochs")
+    retried, markers = garmin.retried, {RETRY_RECEIVED_AT_KEY: garmin.received_at}
+    garmin.run({"epochs": [_epoch(account, "WALKING", 500, 900)]})
+
+    garmin.run({**retried, **markers})
+
+    assert (garmin.steps(), garmin.step_windows()) == ([500], [900])
+
+
+def test_the_parts_of_a_slot_synced_midway_are_joined(garmin: Garmin) -> None:
+    account = garmin.garmin_user_id
+    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 400, duration=600)]})
+
+    garmin.run({"epochs": [_epoch(account, "RUNNING", 300, 200, duration=600)]})
+
+    assert garmin.steps() == [720]
+
+
 def test_a_redis_error_after_the_save_does_not_lower_the_epoch_sum(garmin: Garmin) -> None:
     """It is not a database error, so the whole delivery runs again although it is stored."""
     account = garmin.garmin_user_id
@@ -869,7 +910,7 @@ def test_the_last_version_of_an_epoch_slot_wins_in_any_order_of_failures_and_ret
     rng = random.Random(seed)
     account = garmin.garmin_user_id
     waiting: list[dict[str, Any]] = []
-    total = 0
+    total = duration = 0
 
     def attempt(payload: dict[str, Any]) -> None:
         failure = rng.choice(["none", "save", "lookup"])
@@ -890,9 +931,10 @@ def test_the_last_version_of_an_epoch_slot_wins_in_any_order_of_failures_and_ret
 
     for _ in range(3):
         types = rng.sample(["WALKING", "RUNNING", "CYCLING", "SEDENTARY"], rng.randint(1, 3))
-        cuts = sorted(rng.sample(range(100, 900, 100), len(types) - 1))
-        active = [end - start for start, end in zip([0, *cuts], [*cuts, 900])]
-        epochs = [_epoch(account, kind, rng.randint(1, 500), seconds) for kind, seconds in zip(types, active)]
+        duration = rng.choice([400, 600, 900])  # below 900: synced in the middle of the slot
+        cuts = sorted(rng.sample(range(100, duration, 100), len(types) - 1))
+        active = [end - start for start, end in zip([0, *cuts], [*cuts, duration])]
+        epochs = [_epoch(account, kind, rng.randint(1, 500), secs, duration) for kind, secs in zip(types, active)]
         total = sum(epoch["steps"] for epoch in epochs)
         split = rng.randint(1, len(epochs))
         for part in filter(None, (epochs[:split], epochs[split:])):
@@ -902,4 +944,4 @@ def test_the_last_version_of_an_epoch_slot_wins_in_any_order_of_failures_and_ret
     while waiting:
         attempt(waiting.pop(rng.randrange(len(waiting))))
 
-    assert garmin.steps() == [total]
+    assert (garmin.steps(), garmin.step_windows()) == ([total], [duration])
