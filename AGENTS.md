@@ -553,8 +553,8 @@ fork divergence.
 55. **An Oura night is stored whole (FRO-12124).** Oura can re-send a night under new ids or
     cut at other times, and a stored night holds several sessions, so no single session shows
     which stored time it replaces. Keep `sleep_nights.py` in the Oura provider, the two days
-    on each side and `allow_partial=False` in Oura's `get_sleep_data`, the night fetch for `sleep`
-    in the Oura webhook handler, and `replace_night` in `event_record_service.py`: every save
+    on each side, the stored sleeps and `allow_partial=False` in Oura's `get_sleep_nights`, its
+    call for `sleep` in the Oura webhook handler, and `replace_night` in `event_record_service.py`: every save
     builds the night from all its sessions and replaces the stored rows it shares time with.
     Without this every sync appends the stages again. Only for a provider that is the one
     writer of its sleep. Candidate for upstreaming.
