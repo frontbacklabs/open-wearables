@@ -674,7 +674,8 @@ fork divergence.
     `providers/garmin/data_247.py`), each epoch with the time it was received
     (`EPOCH_RECEIVED_AT`; a retry keeps its first one in `RETRY_RECEIVED_AT_KEY`). Upstream
     drops a full slot, so a retry or a part sent again would replace the full sum with its
-    own part.
+    own part. Keep comparing the active times with `durationInSeconds`, not 900: a slot
+    synced midway is shorter and still replaces the older one.
     Candidate for upstreaming.
 45. **Log privacy (Ryan, FRO-29, 2026-12-23).** Keep health values, raw payloads and secrets out of logs; keep ids, counts, codes and our own error text.
     Design (Backend Engineer, FRO-10218). Preserve `hide_parameters=True` on both engines
