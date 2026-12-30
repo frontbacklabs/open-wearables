@@ -661,7 +661,10 @@ fork divergence.
     `backend/app/utils/exceptions.py` and its handling in `process_webhook_push`, which
     retries only the part of a delivery that was not stored. Keep `RETRY_PROFILES_KEY`,
     which limits that retry to the profiles that failed: saving a stored full epoch slot
-    again would lower its sum. `activityFiles` wait for the retry of their workout.
+    again would lower its sum. For the same reason keep `EPOCH_SLOT_FILLED_SUFFIX` in
+    `providers/garmin/data_247.py`: it makes a retry skip a slot that another push filled
+    meanwhile. An `activityFiles` entry waits only for the profiles whose workout is not
+    stored and will be retried; holding more loses laps when the retries run out.
     Upstream commits once at the end: one database error then rolls back the types saved
     before it, reports them as saved and marks them done in the backfill, and Garmin has no
     pull sync to fetch them again.
