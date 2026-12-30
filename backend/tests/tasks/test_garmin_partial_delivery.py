@@ -28,7 +28,7 @@ from app.schemas.enums import ProviderName, SeriesType, get_series_type_id
 from app.services.event_record_service import event_record_service
 from app.services.fit_parser import FitParseResult
 from app.services.providers.garmin.data_247 import Garmin247Data
-from app.services.providers.garmin.webhook_handler import IMPORT_MARKER_KEY, RETRY_PROFILES_KEY
+from app.services.providers.garmin.webhook_handler import IMPORT_MARKER_KEY, RETRY_PROFILES_KEY, RETRY_RECEIVED_AT_KEY
 from app.services.providers.garmin.workouts import GarminWorkouts
 
 TASK_MODULE = "app.integrations.celery.tasks.webhook_push_task"
@@ -106,6 +106,7 @@ class Garmin:
         self.marked: list[tuple[str, str]] = []
         self.retried: dict[str, Any] | None = None
         self.retried_profiles: dict[str, Any] | None = None
+        self.received_at: float | None = None
 
     def connect(self, garmin_user_id: str | None = None) -> UUID:
         """A profile linked to the Garmin account (a second one shares it), or to another account."""
@@ -162,7 +163,7 @@ class Garmin:
                     return WriteCounts(len(samples), 0)
             return bulk_create(repo, db, samples)
 
-        self.retried = self.retried_profiles = None
+        self.retried = self.retried_profiles = self.received_at = None
         with (
             patch.object(DataPointSeriesRepository, "bulk_create", autospec=True, side_effect=save),
             patch.object(process_webhook_push, "retry", autospec=True, side_effect=Retry()) as retry,
@@ -173,8 +174,9 @@ class Garmin:
                 args = retry.call_args.kwargs["args"]
                 assert args is not None, "the whole delivery would be retried"
                 assert (args[0], args[2]) == ("garmin", "trace-1")
-                self.retried = {key: value for key, value in args[1].items() if key != RETRY_PROFILES_KEY}
-                self.retried_profiles = args[1].get(RETRY_PROFILES_KEY)
+                self.retried = dict(args[1])
+                self.retried_profiles = self.retried.pop(RETRY_PROFILES_KEY)
+                self.received_at = self.retried.pop(RETRY_RECEIVED_AT_KEY)
                 return None
 
     def stored(self, user_id: UUID | None = None) -> set[str]:
@@ -190,8 +192,8 @@ class Garmin:
     def retry(self) -> dict[str, Any] | None:
         """Run the retry the last run asked for."""
         assert self.retried is not None
-        profiles = {} if self.retried_profiles is None else {RETRY_PROFILES_KEY: self.retried_profiles}
-        return self.run({**self.retried, **profiles})
+        markers = {RETRY_PROFILES_KEY: self.retried_profiles, RETRY_RECEIVED_AT_KEY: self.received_at}
+        return self.run({**self.retried, **markers})
 
     def steps(self, user_id: UUID | None = None) -> list[int]:
         with self.sessions() as db:
@@ -707,12 +709,12 @@ def test_a_retry_does_not_lower_an_epoch_slot_that_was_filled_meanwhile(garmin: 
         garmin.run(walking)
     with patch.dict(SERIES, {"epochs": SeriesType.steps}):
         garmin.run(failing, "epochs")
-    retried, profiles = garmin.retried, garmin.retried_profiles
+    failed = garmin.retried, garmin.retried_profiles, garmin.received_at
 
     garmin.run(other)
     assert garmin.steps() == [720]
 
-    garmin.retried, garmin.retried_profiles = retried, profiles
+    garmin.retried, garmin.retried_profiles, garmin.received_at = failed
     assert garmin.retry() is not None
 
     assert garmin.steps() == [720]
@@ -741,10 +743,10 @@ def test_a_retry_keeps_the_newer_epoch_of_a_slot_that_is_not_full(garmin: Garmin
     account = garmin.garmin_user_id
     with patch.dict(SERIES, {"epochs": SeriesType.steps}):
         garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600)]}, "epochs")
-    retried, profiles = garmin.retried, garmin.retried_profiles
+    failed = garmin.retried, garmin.retried_profiles, garmin.received_at
     garmin.run({"epochs": [_epoch(account, "WALKING", 450, 650)]})
 
-    garmin.retried, garmin.retried_profiles = retried, profiles
+    garmin.retried, garmin.retried_profiles, garmin.received_at = failed
     garmin.retry()
 
     assert garmin.steps() == [450]
@@ -766,3 +768,88 @@ def test_a_retry_after_a_failed_lookup_does_not_lower_a_filled_epoch_slot(garmin
     garmin.retry()
 
     assert garmin.steps() == [720]
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_a_workout_stored_without_its_details_keeps_its_file(garmin: Garmin, failures: int) -> None:
+    """The laps go on the details row, which is saved after the workout has committed."""
+    account = garmin.garmin_user_id
+    workout = _activity(account, 1001)
+    file = {"userId": account, "activityId": 1001, "fileType": "FIT", "callbackURL": "https://apis.garmin.com/f"}
+    segments = [{"kind": "lap", "index": 0}]
+
+    with (
+        patch(f"{DATA_MODULE}.download_binary_content", return_value=b"fit"),
+        patch(f"{DATA_MODULE}.store_fit_file"),
+        patch(f"{DATA_MODULE}.parse_fit_file", return_value=FitParseResult(segments=segments, samples=[])),
+    ):
+        with patch.object(
+            event_record_service, "create_detail", side_effect=lambda db, _detail: _statement_timeout(db)
+        ):
+            garmin.run({"activities": [workout], "activityFiles": [file]})
+            for _ in range(failures - 1):
+                garmin.retry()
+        assert garmin.activities() == {"1001"}
+        assert garmin.retried == {"activities": [workout], "activityFiles": [file]}
+
+        garmin.retry()
+
+    assert garmin.segments() == [segments]
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_a_correction_that_never_reached_redis_replaces_the_older_epoch(garmin: Garmin, attempts: int) -> None:
+    account = garmin.garmin_user_id
+    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600)]})
+    with patch.object(
+        UserConnectionRepository,
+        "get_all_by_provider_user_id",
+        autospec=True,
+        side_effect=lambda _repo, db, *_: _statement_timeout(db),
+    ):
+        garmin.run({"epochs": [_epoch(account, "WALKING", 450, 600)]})
+        received_at = garmin.received_at
+        for _ in range(attempts - 1):
+            garmin.retry()
+    assert garmin.received_at == received_at
+
+    garmin.retry()
+
+    assert garmin.steps() == [450]
+
+
+@pytest.mark.parametrize("violation_first", [True, False])
+def test_a_constraint_violation_does_not_stop_the_other_profiles(garmin: Garmin, violation_first: bool) -> None:
+    garmin.connect()
+    workout = _activity(garmin.garmin_user_id, 1001)
+    push = GarminWorkouts.process_push_activities
+    failed: list[str] = []
+
+    def fail(workouts: GarminWorkouts, db: Session, activities: list[Any], user_id: UUID) -> list[UUID]:
+        failed.append(str(user_id))
+        if (len(failed) == 1) is violation_first:
+            raise IntegrityError("INSERT", {}, NotNullViolation())
+        _statement_timeout(db)
+        return push(workouts, db=db, activities=activities, user_id=user_id)
+
+    with patch.object(GarminWorkouts, "process_push_activities", autospec=True, side_effect=fail):
+        garmin.run({"activities": [workout]})
+
+    assert sorted(failed) == sorted(garmin.users)
+    assert garmin.retried == {"activities": [workout]}
+
+    garmin.retry()
+
+    assert garmin.activities() == {"1001"}
+
+
+def test_an_activity_with_a_constraint_violation_fails_the_task(garmin: Garmin) -> None:
+    violation = IntegrityError("INSERT ...", {}, NotNullViolation("our bug"))
+
+    with (
+        patch.object(GarminWorkouts, "process_push_activities", autospec=True, side_effect=violation),
+        pytest.raises(Exception, match="Not saved: activities") as failure,
+    ):
+        garmin.run({"activities": [_activity(garmin.garmin_user_id, 1001)]})
+
+    assert failure.value.__cause__ is violation

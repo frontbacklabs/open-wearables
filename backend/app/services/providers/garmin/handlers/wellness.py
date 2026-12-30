@@ -35,6 +35,7 @@ def process_wellness_items(
     request_trace_id: str,
     only_profiles: dict[str, list[str]] | None = None,
     must_wait: Callable[[str, dict[str, Any]], bool] | None = None,
+    received_at: float | None = None,
 ) -> dict[str, Any]:
     """Process wellness notifications for a single data type.
 
@@ -47,6 +48,7 @@ def process_wellness_items(
     ``only_profiles`` is given for a retry. It lists, per Garmin account, the user ids to save for; an
     account that is not in it goes to all of its profiles.
     ``must_wait`` tells for a user id and a notification whether to leave it for the retry.
+    ``received_at`` is when the first attempt at this delivery started (default: now).
 
     Returns:
         {"processed": int, "saved": int, "succeeded_users": list[str],
@@ -114,7 +116,9 @@ def process_wellness_items(
         run_id = new_run_id(prefix=f"garmin_webhook_{summary_type}")
         try:
             with sync_run_context(SyncRunContext(run_id=run_id, source=sync_source, scope=SyncScope.LIVE)):
-                count = garmin_247.process_items_batch(db, uid, summary_type, items, is_retry=only_profiles is not None)
+                count = garmin_247.process_items_batch(
+                    db, uid, summary_type, items, is_retry=only_profiles is not None, received_at=received_at
+                )
                 # COMMIT on a transaction that a caught error aborted rolls back without an error; this raises
                 db.execute(text("SELECT 1"))
                 db.commit()

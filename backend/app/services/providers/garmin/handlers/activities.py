@@ -126,7 +126,10 @@ def process_activity_notification(
                 results.append({**base_result, "internal_user_id": str(internal_user_id), "status": "skipped"})
                 continue
             if not is_unique_violation(exc):
-                raise
+                results.append(
+                    {**base_result, "internal_user_id": str(internal_user_id), "status": "unsaved", "exception": exc}
+                )
+                continue
             logger.info(
                 "Activity already exists, skipping",
                 provider="garmin",

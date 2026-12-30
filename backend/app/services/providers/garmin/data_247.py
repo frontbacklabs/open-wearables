@@ -1,6 +1,7 @@
 """Garmin 247 Data implementation for sleep, dailies, epochs, and body composition."""
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -82,6 +83,8 @@ EPOCH_SLOT_FILLED_SUFFIX = ":filled"
 # so it is summed over the slot's types and merged across pushes.
 EPOCH_SUMMED_FIELDS = {"steps": "steps", "energy": "activeKilocalories"}
 EPOCH_STORED_FIELDS = (*EPOCH_SUMMED_FIELDS.values(), "activeTimeInSeconds")
+#: Stored with them: when the delivery that sent the epoch was received (epoch seconds).
+EPOCH_RECEIVED_AT = "receivedAt"
 
 
 class Garmin247Data(Base247DataTemplate):
@@ -689,6 +692,7 @@ class Garmin247Data(Base247DataTemplate):
         user_id: str,
         db: DbSession | None = None,
         is_retry: bool = False,
+        received_at: float | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Normalize epoch data into categorized samples.
 
@@ -697,6 +701,7 @@ class Garmin247Data(Base247DataTemplate):
             user_id: User ID
             db: Given for a push, whose slots may be split across requests and are joined in its transaction
             is_retry: The push is the retry of a failed save
+            received_at: When the first attempt at the push started (default: now)
 
         Returns:
             Dict with keys like 'heart_rate', 'steps', etc.
@@ -722,7 +727,7 @@ class Garmin247Data(Base247DataTemplate):
             )
 
         if db is not None:
-            self._merge_pushed_epochs(db, user_id, slots, is_retry)
+            self._merge_pushed_epochs(db, user_id, slots, is_retry, received_at or time.time())
 
         summed: dict[str, list[dict[str, Any]]] = {key: [] for key in EPOCH_SUMMED_FIELDS}
         for slot in slots.values():
@@ -735,7 +740,7 @@ class Garmin247Data(Base247DataTemplate):
         return {"heart_rate": heart_rate_samples, **summed}
 
     def _merge_pushed_epochs(
-        self, db: DbSession, user_id: str, slots: dict[int, dict[str, Any]], is_retry: bool
+        self, db: DbSession, user_id: str, slots: dict[int, dict[str, Any]], is_retry: bool, received_at: float
     ) -> None:
         """Join each slot with the activity types the requests of the same push stored before it.
 
@@ -751,6 +756,11 @@ class Garmin247Data(Base247DataTemplate):
         # One order for every request, so two of them never wait on each other's locks.
         for key in sorted(keys.values()):
             db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key})
+        for slot in slots.values():
+            slot["epochs"] = {
+                str(activity_type): {**{f: epoch.get(f) for f in EPOCH_STORED_FIELDS}, EPOCH_RECEIVED_AT: received_at}
+                for activity_type, epoch in slot["epochs"].items()
+            }
         try:
             redis_client = get_redis_client()
             if is_retry:
@@ -761,10 +771,7 @@ class Garmin247Data(Base247DataTemplate):
             for start, slot in slots.items():
                 pipe.hset(
                     keys[start],
-                    mapping={
-                        str(activity_type): json.dumps({field: epoch.get(field) for field in EPOCH_STORED_FIELDS})
-                        for activity_type, epoch in slot["epochs"].items()
-                    },
+                    mapping={activity_type: json.dumps(epoch) for activity_type, epoch in slot["epochs"].items()},
                 )
                 pipe.expire(keys[start], EPOCH_SLOT_TTL_SECONDS)
                 pipe.hgetall(keys[start])
@@ -795,7 +802,8 @@ class Garmin247Data(Base247DataTemplate):
         """Give each slot the epochs newer pushes left in Redis, and take out the slots another push has filled.
 
         The failed save left its epochs in Redis, so a push that filled the slot has stored them too, and their sum
-        alone would replace the full one. A slot that is full with what is there now is saved again.
+        alone would replace the full one. A slot that is full with what is there now is saved again. An epoch in Redis
+        is newer only if its delivery was received later: the failed one may not have got as far as Redis.
         """
         pipe = get_redis_client().pipeline()
         for start in slots:
@@ -803,9 +811,12 @@ class Garmin247Data(Base247DataTemplate):
             pipe.hgetall(keys[start])
         replies = pipe.execute()
         for start, filled, fields in zip(list(slots), replies[::2], replies[1::2]):
-            newer = {activity_type: json.loads(value) for activity_type, value in fields.items()}
-            own = {str(activity_type): epoch for activity_type, epoch in slots[start]["epochs"].items()}
-            slots[start]["epochs"] = {**own, **newer}
+            epochs = slots[start]["epochs"]
+            for activity_type, value in fields.items():
+                stored = json.loads(value)
+                own = epochs.get(activity_type)
+                if own is None or stored.get(EPOCH_RECEIVED_AT, 0) > own[EPOCH_RECEIVED_AT]:
+                    epochs[activity_type] = stored
             if filled and not self._is_full(slots[start]["epochs"]):
                 del slots[start]
 
@@ -1753,10 +1764,10 @@ class Garmin247Data(Base247DataTemplate):
 
         return record, detail
 
-    def has_workout(self, db: DbSession, user_id: str, activity_id: str) -> bool:
-        return (
-            self.event_record_repo.get_by_external_id(db, user_id, activity_id, source=self.provider_name) is not None
-        )
+    def has_workout_details(self, db: DbSession, user_id: str, activity_id: str) -> bool:
+        """Whether the workout has its details row, which commits after the workout itself and takes the laps."""
+        record = self.event_record_repo.get_by_external_id(db, user_id, activity_id, source=self.provider_name)
+        return record is not None and self.event_record_detail_repo.get_by_record_id(db, record.id) is not None
 
     def _save_fit_workout_fields(
         self,
@@ -1803,6 +1814,7 @@ class Garmin247Data(Base247DataTemplate):
         items: list[dict[str, Any]],
         *,
         is_retry: bool = False,
+        received_at: float | None = None,
     ) -> WriteCounts:
         """Process a batch of webhook items with minimal DB round-trips.
 
@@ -1815,6 +1827,7 @@ class Garmin247Data(Base247DataTemplate):
             summary_type: Garmin data type (e.g. "dailies", "sleeps")
             items: List of raw items from webhook payload
             is_retry: The items are the retry of a failed save
+            received_at: When the first attempt at the delivery started (default: now)
 
         Returns:
             Rows written across samples, event records and health scores, split
@@ -2023,7 +2036,9 @@ class Garmin247Data(Base247DataTemplate):
 
         if epoch_items:
             all_samples.extend(
-                self._build_epochs_samples(user_id, self.normalize_epochs(epoch_items, user_id, db, is_retry))
+                self._build_epochs_samples(
+                    user_id, self.normalize_epochs(epoch_items, user_id, db, is_retry, received_at)
+                )
             )
 
         count = WriteCounts(0, 0)

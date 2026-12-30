@@ -22,6 +22,7 @@ from app.services.providers.garmin.webhook_handler import (
     DOCS_URL,
     IMPORT_MARKER_KEY,
     RETRY_PROFILES_KEY,
+    RETRY_RECEIVED_AT_KEY,
     webhook_url_hint,
 )
 from app.utils.webhook_callback import callback_token
@@ -196,7 +197,9 @@ class TestGarminWebhookTaskEnqueue:
         assert sent_args[1] == payload
 
     @pytest.mark.parametrize(
-        "marker", [{IMPORT_MARKER_KEY: True}, {RETRY_PROFILES_KEY: {"hrv": {"u1": []}}}], ids=["import", "retry"]
+        "marker",
+        [{IMPORT_MARKER_KEY: True}, {RETRY_PROFILES_KEY: {"hrv": {"u1": []}}}, {RETRY_RECEIVED_AT_KEY: 1.0}],
+        ids=["import", "retry", "received-at"],
     )
     def test_a_marker_in_a_push_is_dropped(self, client: TestClient, celery: MagicMock, marker: dict[str, Any]) -> None:
         """Only our import route may mark a payload as an import, and only our retry may limit its profiles."""
