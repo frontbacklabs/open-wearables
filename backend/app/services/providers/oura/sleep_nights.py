@@ -1,7 +1,7 @@
 """Fork: build an Oura night from the sessions Oura returns for it (FRO-12124)."""
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -22,13 +22,19 @@ _MINUTES = (
 )
 
 
+def as_datetime(value: str | datetime | None) -> datetime | None:
+    """None when unreadable; UTC when it has no offset, because such a time cannot be compared with the others."""
+    parsed = value if isinstance(value, datetime) else parse_iso_datetime(value)
+    return parsed.replace(tzinfo=timezone.utc) if parsed and parsed.tzinfo is None else parsed
+
+
 def sessions_of_nights_on(raw: list[dict[str, Any]], first: str, last: str, gap_minutes: int) -> list[dict[str, Any]]:
     """The sessions of every night that has one on a day from first to last (YYYY-MM-DD)."""
     gap = timedelta(minutes=gap_minutes)
     nights: list[tuple[datetime, list[dict[str, Any]]]] = []
     timed = []
     for item in raw:
-        start, end = parse_iso_datetime(item.get("bedtime_start")), parse_iso_datetime(item.get("bedtime_end"))
+        start, end = as_datetime(item.get("bedtime_start")), as_datetime(item.get("bedtime_end"))
         # A false detection or deleted session must not join two nights
         if start and end and item.get("type") not in {"rest", "deleted"}:
             timed.append((start, end, item))

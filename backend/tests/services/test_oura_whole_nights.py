@@ -57,6 +57,15 @@ def store(db: Session, oura: Oura247Data, user: User, *sessions: dict[str, Any])
     return nights(db)
 
 
+def notify(db: Session, oura: Oura247Data, user: User, sleep_id: str) -> None:
+    """Oura's webhook for one session."""
+    handler = OuraStrategy().webhooks
+    assert handler is not None
+    handler.data_247 = oura  # ty: ignore[missing-attribute]
+    notification = MagicMock(spec=OuraWebhookNotification, data_type="sleep", user_id="oura-user")
+    handler._dispatch_data_type(db, sleep_id, notification, str(user.id), "trace")  # ty: ignore[missing-attribute]
+
+
 def nights(db: Session) -> list[Row]:
     """Id, start, end, minutes asleep, minutes in bed and nap flag of every stored night."""
     db.expire_all()
@@ -153,6 +162,19 @@ class TestOneNight:
         assert store(db, oura, user, broken, sent("a", 0, 400)) == [("a", 0, 400, 400, 400, False)]
 
 
+@pytest.mark.parametrize("fetched", [False, True])
+def test_a_time_without_an_offset_does_not_stop_the_others(
+    db: Session, oura: Oura247Data, user: User, mocker: MockerFixture, fetched: bool
+) -> None:
+    odd = sent("odd", 1440, 1800)
+    odd |= {key: odd[key].removesuffix("+00:00") for key in ("bedtime_start", "bedtime_end")}
+    docs = [sent("a", 0, 400), odd]
+    if fetched:
+        mocker.patch.object(oura, "_make_api_request", return_value={"data": docs})
+        docs = oura.get_sleep_data(db, str(user.id), EVENING, EVENING + timedelta(days=1))
+    assert [row[:3] for row in store(db, oura, user, *docs)] == [("a", 0, 400), ("odd", 1440, 1800)]
+
+
 class TestFetch:
     """A night is fetched whole: its first part can be on the day before."""
 
@@ -176,39 +198,57 @@ class TestFetch:
         mocker.patch.object(oura, "_make_api_request", side_effect=answer)
         return docs
 
-    def test_a_day_brings_whole_nights_and_no_others(
-        self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]]
+    @pytest.mark.parametrize(
+        ("day", "expected"),
+        [
+            (2, ["yesterday", "evening", "night", "next"]),
+            (3, ["yesterday", "evening", "night", "next"]),
+            (4, ["evening", "night", "next"]),
+            (5, []),
+        ],
+    )
+    def test_a_day_brings_the_whole_nights_on_it_and_beside_it(
+        self,
+        db: Session,
+        oura: Oura247Data,
+        user: User,
+        listed: list[dict[str, Any]],
+        day: int,
+        expected: list[str],
     ) -> None:
-        day = datetime(2026, 3, 3, tzinfo=timezone.utc)
-        assert [d["id"] for d in oura.get_sleep_data(db, str(user.id), day, day)] == ["evening", "night", "next"]
+        asked = datetime(2026, 3, day, tzinfo=timezone.utc)
+        assert [d["id"] for d in oura.get_sleep_data(db, str(user.id), asked, asked)] == expected
 
-    def test_a_day_brings_the_part_of_its_night_on_the_next_day(
+    def test_a_night_that_splits_keeps_the_part_on_the_day_before(
         self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]]
     ) -> None:
-        day = datetime(2026, 3, 2, tzinfo=timezone.utc)
-        found = oura.get_sleep_data(db, str(user.id), day, day)
-        assert [d["id"] for d in found] == ["yesterday", "evening", "night"]
+        listed[:] = [sent("evening", -120, 90), sent("night", 180, 540)]
+        assert store(db, oura, user, *listed) == [("night", -120, 540, 570, 570, False)]
+        listed[1] = sent("night", 240, 540)
+        notify(db, oura, user, "night")
+        assert nights(db) == [("evening", -120, 90, 210, 210, False), ("night", 240, 540, 300, 300, False)]
+
+    def test_the_fetched_session_wins_over_an_older_copy_in_the_list(
+        self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
+    ) -> None:
+        old, new = sent("night", 0, 400), sent("night", 0, 380)
+        mocker.patch.object(oura, "_make_api_request", side_effect=[new, {"data": [old]}])
+        notify(db, oura, user, "night")
+        assert nights(db) == [("night", 0, 380, 380, 380, False)]
 
     def test_a_webhook_for_one_session_keeps_the_rest_of_its_night(
         self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]]
     ) -> None:
         before = store(db, oura, user, *listed[1:3])
-        handler = OuraStrategy().webhooks
-        assert handler is not None
-        handler.data_247 = oura  # ty: ignore[missing-attribute]
-        notification = MagicMock(spec=OuraWebhookNotification, data_type="sleep", user_id="oura-user")
-        handler._dispatch_data_type(db, "night", notification, str(user.id), "trace")  # ty: ignore[missing-attribute]
-        assert nights(db)[0] == before[0] == ("night", 0, 500, 410, 410, False)
+        notify(db, oura, user, "night")
+        assert before == [("night", 0, 500, 410, 410, False)]
+        assert before[0] in nights(db)
 
     def test_a_webhook_session_missing_from_the_list_is_stored(
         self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
     ) -> None:
         mocker.patch.object(oura, "_make_api_request", side_effect=[sent("night", 150, 500), {"data": []}])
-        handler = OuraStrategy().webhooks
-        assert handler is not None
-        handler.data_247 = oura  # ty: ignore[missing-attribute]
-        notification = MagicMock(spec=OuraWebhookNotification, data_type="sleep", user_id="oura-user")
-        handler._dispatch_data_type(db, "night", notification, str(user.id), "trace")  # ty: ignore[missing-attribute]
+        notify(db, oura, user, "night")
         assert nights(db) == [("night", 150, 500, 350, 350, False)]
 
     def test_a_list_that_breaks_off_is_an_error(

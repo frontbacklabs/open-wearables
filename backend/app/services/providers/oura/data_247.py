@@ -43,7 +43,7 @@ from app.services.providers.oura.coverage import (
     SLEEP_INTERVAL_SERIES,
     SLEEP_SCALAR_SERIES,
 )
-from app.services.providers.oura.sleep_nights import group_nights, merge_night, sessions_of_nights_on
+from app.services.providers.oura.sleep_nights import as_datetime, group_nights, merge_night, sessions_of_nights_on
 from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
@@ -55,14 +55,6 @@ from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import LogContext, get_logger
 
 logger = get_logger(__name__)
-
-
-def _as_datetime(value: str | datetime | None) -> datetime | None:
-    if isinstance(value, datetime):
-        return value
-    with suppress(ValueError):
-        return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
-    return None
 
 
 class Oura247Data(Base247DataTemplate):
@@ -637,15 +629,17 @@ class Oura247Data(Base247DataTemplate):
         start_time: datetime,
         end_time: datetime,
     ) -> list[dict[str, Any]]:
-        """Fetch the nights with a session on one of these days, each with all its sessions.
+        """Fetch the nights with a session on one of these days or the day beside them, each with all its sessions.
 
-        A night's first session can be on the day before, and storing a night replaces its stored copy, so a day on
-        each side is fetched too, and a list that breaks off is an error.
+        Storing a night replaces its stored copy. If that copy held a sleep that is a night of its own now, that
+        sleep has to be stored again too, and it can be on the day beside. One more day on each side makes those
+        nights whole, and a list that breaks off is an error.
         """
-        first, last = start_time.strftime("%Y-%m-%d"), end_time.strftime("%Y-%m-%d")
+        day = timedelta(days=1)
+        first, last = (start_time - day).strftime("%Y-%m-%d"), (end_time + day).strftime("%Y-%m-%d")
         params = {
-            "start_date": (start_time - timedelta(days=1)).strftime("%Y-%m-%d"),
-            "end_date": (end_time + timedelta(days=1)).strftime("%Y-%m-%dT23:59:59"),
+            "start_date": (start_time - 2 * day).strftime("%Y-%m-%d"),
+            "end_date": (end_time + 2 * day).strftime("%Y-%m-%dT23:59:59"),
         }
         raw = self._paginate(db, user_id, "/v2/usercollection/sleep", params, allow_partial=False)
         return sessions_of_nights_on(raw, first, last, settings.sleep_end_gap_minutes)
@@ -756,7 +750,7 @@ class Oura247Data(Base247DataTemplate):
         for normalized_sleep in normalized_items:
             sleep_id = normalized_sleep["id"]
 
-            start_dt, end_dt = (_as_datetime(normalized_sleep.get(key)) for key in ("start_time", "end_time"))
+            start_dt, end_dt = (as_datetime(normalized_sleep.get(key)) for key in ("start_time", "end_time"))
             zone_offset = None
             if not start_dt or not end_dt:
                 logger.warning(
