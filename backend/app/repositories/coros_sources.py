@@ -11,7 +11,7 @@ from app.database import DbSession
 from app.integrations import rollup_queue
 from app.models import DataSource, SeriesAggregate, SeriesSample
 from app.repositories.archival_repository import ArchivalSettingRepository
-from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.data_source_repository import DataSourceRepository, waiting_for_syncs
 from app.repositories.local_day import OFFSET_REACH, sample_day_sql
 from app.repositories.series_aggregate_repository import LOCAL_DAY
 from app.schemas.enums import ComputedBy, DeviceType, PeriodKind, ProviderName, get_series_type_id
@@ -34,7 +34,8 @@ def reconcile_samples(db: DbSession, user_id: str, samples: list[TimeSeriesSampl
     if not samples:
         return
     sources = DataSourceRepository()
-    sources.lock_users(db, ProviderName.COROS, {user_id})
+    with waiting_for_syncs(db):
+        sources.lock_users(db, ProviderName.COROS, {user_id})
     model = samples[0].device_model
     by_series: dict[tuple[int, bool], list[TimeSeriesSampleCreate]] = defaultdict(list)
     for sample in samples:

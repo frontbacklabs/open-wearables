@@ -14,7 +14,7 @@ from app.repositories import detached_sources
 from app.repositories.archival_repository import DataPointSeriesArchiveRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
 from app.repositories.data_source_repository import DataSourceRepository
-from app.schemas.enums import ProviderName, SeriesType
+from app.schemas.enums import ProviderName, SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.schemas.providers.throne import SessionSummary
 from app.services.detached_source_purge import purge_detached_sources
@@ -137,6 +137,24 @@ def test_reassignment_during_cleanup(engine: Engine, provider: str, timing: str,
 def sample(user_id: str) -> TimeSeriesSampleCreate:
     return TimeSeriesSampleCreate(
         user_id=user_id, source="coros", series_type=SeriesType.heart_rate, recorded_at=START, value=50, owner_id="a"
+    )
+
+
+@pytest.mark.parametrize("provider", ["coros", "eight_sleep", "orion_sleep", "throne"])
+def test_bulk_write_stores_the_owner_link_and_the_short_ids(db: Session, provider: str) -> None:
+    UserFactory()  # so the user's number differs from the source's
+    user = UserFactory()
+    creator = sample(user.id).model_copy(update={"source": provider, "owner_id": "session-1"})
+
+    DataPointSeriesRepository(SeriesSample).bulk_create(db, [creator])
+
+    source = db.query(DataSource).filter_by(user_id=user.id, provider=provider).one()
+    stored = db.query(SeriesSample).filter_by(data_source_id=source.id).one()
+    assert db.query(SampleOwner.owner_id).filter_by(data_source_id=source.id).all() == [("session-1",)]
+    assert (stored.user_short_id, stored.source_short_id, stored.type_short_id) == (
+        user.short_id,
+        source.short_id,
+        get_series_type_id(SeriesType.heart_rate),
     )
 
 

@@ -40,7 +40,7 @@ from app.models import (
 )
 from app.repositories import detached_sources
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
-from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.data_source_repository import DataSourceIdentity, DataSourceRepository, SourceDetails
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.detached_sources import detached_source_repository
 from app.repositories.health_score_repository import HealthScoreRepository
@@ -635,6 +635,32 @@ def test_lock_timeout_is_retryable(
     assert owner_of(sessions, source) is None
     run_purge()
     assert sample_count(sessions, source) == 0
+
+
+def test_user_update_during_a_sync_is_retryable(
+    sessions: Sessions, seeding: Session, http: TestClient, mocker: MockerFixture
+) -> None:
+    """The short id trigger holds the user's row from a new source until the sync commits."""
+    mocker.patch.object(detached_sources, "LOCK_TIMEOUT", "100ms")
+    user = UserFactory(first_name="Before")
+    seeding.commit()
+    url = f"/api/v1/users/{user.id}"
+
+    def first_name() -> str | None:
+        with sessions() as db:
+            return db.query(User.first_name).filter_by(id=user.id).scalar()
+
+    with sessions() as sync:
+        identity = DataSourceIdentity(user.id, None, "oura", None, None)
+        DataSourceRepository().batch_ensure_data_sources(sync, ProviderName.OURA, None, {identity: SourceDetails()})
+        response = http.patch(url, json={"first_name": "After"})
+        assert response.status_code == 503
+        assert "try again" in response.json()["detail"]
+        assert first_name() == "Before"
+        sync.commit()
+
+    assert http.patch(url, json={"first_name": "After"}).status_code == 200
+    assert first_name() == "After"
 
 
 @pytest.mark.parametrize("path", ["provider", "user"])

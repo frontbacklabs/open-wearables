@@ -89,6 +89,8 @@ def delete_user(user_id: str, db: DbSession, _api_key: ApiKeyDep):
 def update_user(user_id: str, payload: UserUpdate, db: DbSession, _api_key: ApiKeyDep):
     """Update a user's profile fields.
 
+    A `503` means a sync held the user for too long and nothing was changed: send the request again.
+
     On an API key for the same reason as delete: a system that mirrors its users here
     has to be able to push a profile change through, not just the create. ApiKeyDep also
     accepts a developer JWT, so dashboard callers are unaffected.

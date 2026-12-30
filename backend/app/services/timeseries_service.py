@@ -13,6 +13,7 @@ from app.integrations import rollup_queue
 from app.models import DataSource, SeriesAggregate, SeriesSample
 from app.repositories import ArchivalSettingRepository, DataPointSeriesRepository, DataSourceRepository
 from app.repositories.data_point_series_repository import AggregatedSample, Coverage, StoredWindow, WriteCounts
+from app.repositories.data_source_repository import waiting_for_syncs
 from app.repositories.repositories import SourceRanking
 from app.repositories.series_aggregate_repository import SampleDay, SeriesAggregateRepository, StaleDays
 from app.repositories.series_reconcile_repository import RECONCILED_SERIES, SeriesReconcileRepository
@@ -310,7 +311,8 @@ class TimeSeriesService(
     def lock_replacement(db_session: DbSession, user_id: str, provider: ProviderName) -> None:
         """Serialize range replacement per user and provider until commit, so two batches replacing one day
         can't each keep its own samples."""
-        DataSourceRepository.lock_users(db_session, provider, {user_id})
+        with waiting_for_syncs(db_session):
+            DataSourceRepository.lock_users(db_session, provider, {user_id})
 
     def delete_range(
         self,

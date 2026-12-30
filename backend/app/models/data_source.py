@@ -5,7 +5,7 @@ from sqlalchemy import Index, text
 from sqlalchemy.orm import Mapped
 
 from app.database import BaseDbModel
-from app.mappings import FKUser, FKUserConnection, OneToMany, PrimaryKey, str_32, str_50, str_100
+from app.mappings import FKUser, FKUserConnection, OneToMany, PrimaryKey, short_id_small, str_32, str_50, str_100
 from app.schemas.enums import ProviderName
 
 if TYPE_CHECKING:
@@ -28,6 +28,15 @@ class DataSource(BaseDbModel):
         # which Postgres does not index for you. Without it, deleting a user_connection
         # sequentially scans this table.
         Index("ix_data_source_user_connection_id", "user_connection_id"),
+        # Partial (fork, AGENTS.md rule 41): with a plain unique index or constraint on user_id, a detach
+        # waits for running sample inserts.
+        Index(
+            "uq_data_source_user_short_id",
+            "user_id",
+            "short_id",
+            unique=True,
+            postgresql_where=text("user_id IS NOT NULL"),
+        ),
         Index(
             "uq_data_source_device",
             "user_id",
@@ -59,6 +68,7 @@ class DataSource(BaseDbModel):
     id: Mapped[PrimaryKey[UUID]]
     # NULL only while detached: the owner asked for deletion and the background purge is pending (fork).
     user_id: Mapped[FKUser | None]
+    short_id: Mapped[short_id_small]
     provider: Mapped[ProviderName]
     user_connection_id: Mapped[FKUserConnection]
     device_model: Mapped[str_100 | None]

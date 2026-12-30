@@ -24,7 +24,9 @@ from app.services.providers.withings.handlers.rpc_client import WithingsAccessDe
 from app.services.providers.withings.oauth import WithingsOAuth
 from app.services.providers.withings.strategy import WithingsStrategy
 from app.utils.exceptions import ReauthRequiredError
+from app.utils.token_encryption import ENCRYPTED_PREFIX
 from tests.factories import UserConnectionFactory, UserFactory
+from tests.utils.provider_tokens import AFTER_ENCRYPTION, raw_tokens, upgraded_ago
 
 TOKEN_URL = "https://wbsapi.withings.net/v2/oauth2"
 SLEEP_URL = "https://wbsapi.withings.net/v2/sleep"
@@ -222,6 +224,40 @@ def test_a_spent_refresh_token_adopts_the_linked_profiles_newer_grant(
     assert a.status == ConnectionStatus.ACTIVE
     assert (a.access_token, a.refresh_token) == ("b-at", "b-rt")
     assert (b.access_token, b.refresh_token) == ("b-at", "b-rt")
+
+
+def test_a_linked_profile_adopts_the_newer_grant_once_tokens_are_encrypted(
+    db: Session, respx_mock: respx.MockRouter
+) -> None:
+    upgraded_ago(db, AFTER_ENCRYPTION)
+    a = _linked(access_token="a-at", refresh_token="a-rt", token_expires_at=_ago(minutes=1), updated_at=_ago(hours=3))
+    b = _linked(
+        access_token="b-at", refresh_token="b-rt", token_expires_at=_from_now(hours=2), updated_at=_ago(minutes=10)
+    )
+    db.commit()
+    assert all(value and value.startswith(ENCRYPTED_PREFIX) for c in (a, b) for value in raw_tokens(db, c.id))
+    db.expire_all()
+    route = respx_mock.post(TOKEN_URL).respond(200, json={"status": 503, "body": {}})
+    oauth = _oauth()
+
+    assert get_valid_token(db, a.user_id, "withings", oauth.connection_repo, oauth) == "b-at"
+
+    assert [_sent_refresh_token(call) for call in route.calls] == ["a-rt"]
+    db.expire_all()
+    assert a.status == ConnectionStatus.ACTIVE
+    assert (a.access_token, a.refresh_token) == ("b-at", "b-rt")
+    # The same grant under two ciphertexts: only a comparison of the decrypted tokens can tell.
+    assert all(value and value.startswith(ENCRYPTED_PREFIX) for value in raw_tokens(db, a.id))
+    assert raw_tokens(db, a.id) != raw_tokens(db, b.id)
+
+    # A second rejection of the same grant finds nothing newer, and only then is the connection revoked.
+    a.token_expires_at = _ago(minutes=1)
+    db.commit()
+    invalidate_cached_token(db, a.user_id, "withings")
+    with pytest.raises(ReauthRequiredError):
+        get_valid_token(db, a.user_id, "withings", oauth.connection_repo, oauth)
+    db.refresh(a)
+    assert a.status == ConnectionStatus.REVOKED
 
 
 def test_an_expiring_linked_grant_is_refreshed_once_and_shared(db: Session, respx_mock: respx.MockRouter) -> None:
