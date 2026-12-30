@@ -308,6 +308,7 @@ def test_a_linked_profile_keeps_its_records(garmin: Garmin) -> None:
     garmin.retry()
 
     assert garmin.stored(linked) == {"hrv"}
+    assert garmin.marked == [(str(garmin.user_id), "hrv"), (str(linked), "hrv")]
 
 
 def test_linked_profiles_that_both_fail_share_one_retry(garmin: Garmin) -> None:
@@ -349,6 +350,25 @@ def test_a_failed_activity_is_retried_alone(garmin: Garmin) -> None:
     assert garmin.activities() == {"1001", "1003"}
     assert garmin.stored() == {"hrv"}
     assert garmin.retried == {"activities": [second]}
+
+
+def test_an_activity_whose_connection_lookup_failed_is_retried(garmin: Garmin) -> None:
+    first, second = _activity(garmin.garmin_user_id, 1001), _activity(garmin.garmin_user_id, 1002)
+    lookup = UserConnectionRepository.get_all_by_provider_user_id
+    calls = 0
+
+    def fail_first(repo: UserConnectionRepository, db: Session, provider: str, provider_user_id: str) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            _statement_timeout(db)
+        return lookup(repo, db, provider, provider_user_id)
+
+    with patch.object(UserConnectionRepository, "get_all_by_provider_user_id", autospec=True, side_effect=fail_first):
+        garmin.run({"activities": [first, second]})
+
+    assert garmin.activities() == {"1002"}
+    assert garmin.retried == {"activities": [first]}
 
 
 def test_a_failed_connection_lookup_is_retried(garmin: Garmin) -> None:
@@ -478,7 +498,7 @@ def test_the_retry_of_a_full_epoch_slot_keeps_the_earlier_epochs(
     garmin.retry()
 
     assert garmin.steps() == [720]
-    assert get_redis_client().keys(f"garmin:epochs:{garmin.user_id}:*") == []
+    assert get_redis_client().exists(f"garmin:epochs:{garmin.user_id}:1768290000") == 0
 
 
 def test_a_push_right_after_the_commit_starts_the_slot_afresh(garmin: Garmin) -> None:
@@ -507,12 +527,14 @@ def test_a_push_right_after_the_commit_starts_the_slot_afresh(garmin: Garmin) ->
 def test_a_restored_epoch_slot_keeps_what_a_newer_push_wrote(garmin: Garmin) -> None:
     key = f"garmin:epochs:{garmin.user_id}:1768290000"
     get_redis_client().hset(key, "WALKING", "newer")
+    get_redis_client().set(f"{key}:filled", 1)
 
     Garmin247Data._restore_epoch_slots({key: {"WALKING": "older", "RUNNING": "older"}})
 
     stored = get_redis_client().hgetall(key)
     get_redis_client().delete(key)
     assert stored == {"WALKING": "newer", "RUNNING": "older"}
+    assert get_redis_client().exists(f"{key}:filled") == 0
 
 
 @pytest.mark.parametrize("same_account", [True, False], ids=["linked-profile", "other-account"])
@@ -614,3 +636,133 @@ def test_a_workout_that_no_retry_can_store_does_not_hold_its_file(garmin: Garmin
 
     with patch.object(event_record_service, "bulk_create", side_effect=gone):
         assert garmin.run(payload) is not None
+
+
+def test_a_workout_that_keeps_failing_holds_no_other_file(garmin: Garmin) -> None:
+    """The files of the workouts that are stored must not be lost with it when the retries run out."""
+    linked = garmin.connect()
+    account = garmin.garmin_user_id
+    workouts = [_activity(account, 1001), _activity(account, 1002)]
+    files = [
+        {
+            "userId": account,
+            "activityId": w["activityId"],
+            "fileType": "FIT",
+            "callbackURL": "https://apis.garmin.com/f",
+        }
+        for w in workouts
+    ]
+    segments = [{"kind": "lap", "index": 0}]
+    push = GarminWorkouts.process_push_activities
+
+    def fail_one(workouts: GarminWorkouts, db: Session, activities: list[Any], user_id: UUID) -> list[UUID]:
+        if activities[0].activityId == 1001 and str(user_id) == str(garmin.user_id):
+            _statement_timeout(db)
+        return push(workouts, db=db, activities=activities, user_id=user_id)
+
+    with (
+        patch(f"{DATA_MODULE}.download_binary_content", return_value=b"fit"),
+        patch(f"{DATA_MODULE}.store_fit_file"),
+        patch(f"{DATA_MODULE}.parse_fit_file", return_value=FitParseResult(segments=segments, samples=[])),
+    ):
+        with patch.object(GarminWorkouts, "process_push_activities", autospec=True, side_effect=fail_one):
+            garmin.run({"activities": workouts, "activityFiles": files})
+
+        assert (garmin.segments(), garmin.segments(linked)) == ([segments], [segments, segments])
+        assert garmin.retried == {"activities": workouts[:1], "activityFiles": files[:1]}
+        assert garmin.retried_profiles == {"activityFiles": {account: [str(garmin.user_id)]}}
+
+        garmin.retry()
+
+    assert garmin.segments() == [segments, segments]
+
+
+def test_a_stored_workout_gets_its_laps_although_its_details_fail(garmin: Garmin) -> None:
+    account = garmin.garmin_user_id
+    workout = _activity(account, 1001)
+    garmin.run({"activities": [workout]})
+    segments = [{"kind": "lap", "index": 0}]
+
+    with (
+        patch(f"{DATA_MODULE}.download_binary_content", return_value=b"fit"),
+        patch(f"{DATA_MODULE}.store_fit_file"),
+        patch(f"{DATA_MODULE}.parse_fit_file", return_value=FitParseResult(segments=segments, samples=[])),
+        patch.object(event_record_service, "bulk_create", side_effect=lambda db, _records: _statement_timeout(db)),
+    ):
+        details = [{"userId": account, "summary": workout}]
+        file = {"userId": account, "activityId": 1001, "fileType": "FIT", "callbackURL": "https://apis.garmin.com/f"}
+        garmin.run({"activityDetails": details, "activityFiles": [file]})
+
+    assert garmin.retried == {"activityDetails": details}
+    assert garmin.segments() == [segments]
+
+
+@pytest.mark.parametrize("filled_by", ["later-push", "failed-push"])
+def test_a_retry_does_not_lower_an_epoch_slot_that_was_filled_meanwhile(garmin: Garmin, filled_by: str) -> None:
+    account = garmin.garmin_user_id
+    walking = {"epochs": [_epoch(account, "WALKING", 420, 600)]}
+    running = {"epochs": [_epoch(account, "RUNNING", 300, 300)]}
+    failing, other = (walking, running) if filled_by == "later-push" else (running, walking)
+    if filled_by == "failed-push":
+        garmin.run(walking)
+    with patch.dict(SERIES, {"epochs": SeriesType.steps}):
+        garmin.run(failing, "epochs")
+    retried, profiles = garmin.retried, garmin.retried_profiles
+
+    garmin.run(other)
+    assert garmin.steps() == [720]
+
+    garmin.retried, garmin.retried_profiles = retried, profiles
+    assert garmin.retry() is not None
+
+    assert garmin.steps() == [720]
+    assert get_redis_client().exists(f"garmin:epochs:{garmin.user_id}:1768290000") == 0
+
+
+def test_a_retry_that_fills_an_epoch_slot_alone_is_stored(garmin: Garmin) -> None:
+    """It may be a correction that failed before it reached Redis, after an earlier push filled the slot."""
+    account = garmin.garmin_user_id
+    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 900)]})
+    correction = {"epochs": [_epoch(account, "WALKING", 500, 900)]}
+    with patch.object(
+        UserConnectionRepository,
+        "get_all_by_provider_user_id",
+        autospec=True,
+        side_effect=lambda _repo, db, *_: _statement_timeout(db),
+    ):
+        garmin.run(correction)
+
+    garmin.retry()
+
+    assert garmin.steps() == [500]
+
+
+def test_a_retry_keeps_the_newer_epoch_of_a_slot_that_is_not_full(garmin: Garmin) -> None:
+    account = garmin.garmin_user_id
+    with patch.dict(SERIES, {"epochs": SeriesType.steps}):
+        garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600)]}, "epochs")
+    retried, profiles = garmin.retried, garmin.retried_profiles
+    garmin.run({"epochs": [_epoch(account, "WALKING", 450, 650)]})
+
+    garmin.retried, garmin.retried_profiles = retried, profiles
+    garmin.retry()
+
+    assert garmin.steps() == [450]
+
+
+def test_a_retry_after_a_failed_lookup_does_not_lower_a_filled_epoch_slot(garmin: Garmin) -> None:
+    """No profile was read yet, so the retry names none, but it is still a retry."""
+    account = garmin.garmin_user_id
+    garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600), _epoch(account, "RUNNING", 300, 300)]})
+    with patch.object(
+        UserConnectionRepository,
+        "get_all_by_provider_user_id",
+        autospec=True,
+        side_effect=lambda _repo, db, *_: _statement_timeout(db),
+    ):
+        garmin.run({"epochs": [_epoch(account, "WALKING", 420, 600)]})
+    assert garmin.retried_profiles == {}
+
+    garmin.retry()
+
+    assert garmin.steps() == [720]
