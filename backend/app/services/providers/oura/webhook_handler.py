@@ -42,10 +42,10 @@ from app.database import DbSession
 from app.repositories import UserConnectionRepository
 from app.schemas.providers.oura import OuraWebhookNotification
 from app.services.providers.oura.data_247 import Oura247Data
+from app.services.providers.oura.sleep_nights import sleep_day
 from app.services.providers.oura.workouts import OuraWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
-from app.utils.dates import parse_iso_datetime
 from app.utils.exceptions import InvalidInputError, WebhookVerificationError
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import LogContext, get_logger
@@ -333,7 +333,7 @@ class OuraWebhookHandler(BaseWebhookHandler):
         match data_type:
             case "sleep":
                 # Fork (FRO-12124): the notification names one session, and a night is stored from all of its own
-                if day := parse_iso_datetime(raw.get("day")):
+                if day := sleep_day(raw):
                     docs = self.data_247.get_sleep_nights(db, user_id, day, day, sent=raw)
                 return self.data_247.save_sleep_data(db, user_id, self.data_247.normalize_sleeps(docs, user_id))
             case "daily_sleep":

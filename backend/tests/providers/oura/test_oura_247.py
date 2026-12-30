@@ -201,7 +201,7 @@ class TestOura247SleepNormalization:
         normalized = data_247.normalize_sleeps([sample_oura_sleep], uuid4())
         data_247.save_sleep_data(MagicMock(spec=Session), str(uuid4()), normalized)
 
-        detail = mock_event.replace_night.call_args[0][3]
+        detail = mock_event.replace_nights.call_args[0][2][0][1]
         assert detail.sleep_deep_minutes is None
         assert detail.sleep_light_minutes is None
         assert detail.sleep_rem_minutes is None
@@ -220,7 +220,7 @@ class TestOura247SleepNormalization:
         normalized = data_247.normalize_sleeps([sample_oura_sleep], uuid4())
         data_247.save_sleep_data(MagicMock(spec=Session), str(uuid4()), normalized)
 
-        detail = mock_event.replace_night.call_args[0][3]
+        detail = mock_event.replace_nights.call_args[0][2][0][1]
         assert detail.sleep_deep_minutes == 0
         assert detail.sleep_rem_minutes == 0
         assert detail.sleep_light_minutes == 240
@@ -237,7 +237,7 @@ class TestOura247SleepNormalization:
         normalized = data_247.normalize_sleeps([sample_oura_sleep], str(uuid4()))
         data_247.save_sleep_data(MagicMock(), str(uuid4()), normalized)
 
-        detail = mock_event.replace_night.call_args[0][3]
+        detail = mock_event.replace_nights.call_args[0][2][0][1]
         # 0 + 14400 + 7200 seconds of stages.
         assert detail.sleep_total_duration_minutes == 360
 
@@ -250,7 +250,7 @@ class TestOura247SleepNormalization:
         normalized = data_247.normalize_sleeps([sample_oura_sleep], str(uuid4()))
         data_247.save_sleep_data(MagicMock(spec=Session), str(uuid4()), normalized)
 
-        detail = mock_event.replace_night.call_args[0][3]
+        detail = mock_event.replace_nights.call_args[0][2][0][1]
         assert detail.sleep_total_duration_minutes == 401
         assert detail.sleep_time_in_bed_minutes == 451
         assert detail.sleep_deep_minutes == 91
