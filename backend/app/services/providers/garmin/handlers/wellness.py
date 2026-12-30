@@ -32,6 +32,7 @@ def process_wellness_items(
     errors: list[str],
     synced_user_ids: set[str],
     request_trace_id: str,
+    only_profiles: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Process wellness notifications for a single data type.
 
@@ -41,8 +42,12 @@ def process_wellness_items(
     receive the data; the first connection per garmin_user_id is primary
     (WEBHOOK source), any others are secondaries (LINKED_ACCOUNT source).
 
+    ``only_profiles`` lists, per Garmin account, the user ids a retry saves for; an account that is not
+    in it goes to all of its profiles.
+
     Returns:
-        {"processed": int, "saved": int, "succeeded_users": list[str], "failures": list[Exception]}
+        {"processed": int, "saved": int, "succeeded_users": list[str],
+        "failures": list[tuple[str, list[dict], Exception]]} (user id, its notifications, the error)
 
     Each user's records commit on their own, so a failed write loses only its own, and a user is in
     ``succeeded_users`` only once the records are stored.
@@ -83,6 +88,8 @@ def process_wellness_items(
         primary_user_id = connections[0].user_id
         for i, connection in enumerate(connections):
             user_id = connection.user_id
+            if only_profiles and str(user_id) not in only_profiles.get(garmin_user_id, [str(user_id)]):
+                continue  # stored by an earlier attempt
             user_items.setdefault(user_id, []).append(notification)
             if i > 0:
                 secondary_primary.setdefault(user_id, primary_user_id)
@@ -90,7 +97,7 @@ def process_wellness_items(
     total_processed = sum(len(items) for items in user_items.values())
     total_saved = WriteCounts(0, 0)
     succeeded_users: list[str] = []
-    failures: list[Exception] = []
+    failures: list[tuple[str, list[dict[str, Any]], Exception]] = []
 
     for uid, items in user_items.items():
         trace_id = get_trace_id(uid) or request_trace_id
@@ -133,7 +140,7 @@ def process_wellness_items(
             )
         except Exception as e:
             db.rollback()
-            failures.append(e)
+            failures.append((str(uid), items, e))
             logger.error(
                 "Error processing wellness data",
                 provider="garmin",

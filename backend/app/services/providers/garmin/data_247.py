@@ -47,7 +47,7 @@ from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_fit_file
-from app.utils.after_commit import run_after_commit
+from app.utils.after_commit import run_after_rollback
 from app.utils.conversion import seconds_to_minutes, sleep_seconds_to_minutes, sum_optional, to_decimal
 from app.utils.dates import offset_to_iso
 from app.utils.logging_setup import describe_error
@@ -735,7 +735,8 @@ class Garmin247Data(Base247DataTemplate):
 
         A transaction lock per slot, held to the commit, makes requests of one push write in turn, so the last one
         stores the full sum and a plain upsert is enough. A slot whose active time fills it is dropped from Redis
-        once it is stored, so the retry of a failed save still finds the earlier epochs;
+        under that lock, so the next push starts afresh, and put back if the save is rolled back, so its retry
+        still finds the earlier epochs;
         without Redis each request sums only its own epochs.
         """
         if not slots:
@@ -759,25 +760,32 @@ class Garmin247Data(Base247DataTemplate):
                 pipe.hgetall(keys[start])
             stored = pipe.execute()[2::3]
 
-            complete = []
+            complete: dict[str, dict[str, str]] = {}
             for (start, slot), fields in zip(slots.items(), stored):
                 slot["epochs"] = {activity_type: json.loads(value) for activity_type, value in fields.items()}
                 active = sum(to_decimal(e.get("activeTimeInSeconds")) or 0 for e in slot["epochs"].values())
                 if active >= EPOCH_SLOT_SECONDS:
-                    complete.append(keys[start])
+                    complete[keys[start]] = fields
             if complete:
-                run_after_commit(db, lambda: self._forget_epoch_slots(complete))
+                redis_client.delete(*complete)
+                run_after_rollback(db, lambda: self._restore_epoch_slots(complete))
         except (RedisError, ValueError) as e:
             logger.warning(
                 "Could not merge Garmin epochs with earlier pushes", provider="garmin", user_id=str(user_id), exc_info=e
             )
 
     @staticmethod
-    def _forget_epoch_slots(keys: list[str]) -> None:
+    def _restore_epoch_slots(slots: dict[str, dict[str, str]]) -> None:
+        """Put dropped slots back, without replacing what a newer push has written since."""
         try:
-            get_redis_client().delete(*keys)
-        except RedisError as e:  # the slots are stored: they expire by themselves
-            logger.warning("Could not drop complete Garmin epoch slots", provider="garmin", exc_info=e)
+            pipe = get_redis_client().pipeline()
+            for key, fields in slots.items():
+                for activity_type, value in fields.items():
+                    pipe.hsetnx(key, activity_type, value)
+                pipe.expire(key, EPOCH_SLOT_TTL_SECONDS)
+            pipe.execute()
+        except RedisError as e:
+            logger.warning("Could not restore Garmin epoch slots", provider="garmin", exc_info=e)
 
     def _collect_epoch(
         self,
@@ -1722,7 +1730,8 @@ class Garmin247Data(Base247DataTemplate):
 
         No-op if the event_record doesn't exist yet (activityFiles arrived before
         activityDetails). activityDetails is always processed first within the same
-        webhook because WELLNESS_TYPES orders it before activityFiles.
+        webhook because WELLNESS_TYPES orders it before activityFiles, and a file whose
+        workout was not stored waits for the retry (GarminWebhookHandler).
         """
         record = self.event_record_repo.get_by_external_id(db, user_id, activity_id, source=self.provider_name)
         if record is None:
