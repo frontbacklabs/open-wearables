@@ -2174,17 +2174,10 @@ class EventRecordRepository(
             .first()
         )
 
-    def lock_sleep_in_window(
+    def sleep_in_window(
         self, db_session: DbSession, user_id: str, provider: str, start: datetime, end: datetime
-    ) -> list[EventRecord]:
-        """The user's sleeps and naps from this provider that share time with the window.
-
-        The user's sleep from the provider stays locked until commit, so two workers cannot both store the night.
-        """
-        db_session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-            {"key": f"sleep-overlap:{user_id}:{provider}"},
-        )
+    ) -> Query:
+        """The user's sleeps and naps from this provider that share time with the window."""
         return (
             db_session.query(self.model)
             .join(DataSource, self.model.data_source_id == DataSource.id)
@@ -2195,6 +2188,18 @@ class EventRecordRepository(
                 self.model.start_datetime < end,
                 self.model.end_datetime > start,
             )
+        )
+
+    def lock_sleep_in_window(
+        self, db_session: DbSession, user_id: str, provider: str, start: datetime, end: datetime
+    ) -> list[EventRecord]:
+        """`sleep_in_window`, locked until commit, so two workers cannot both store the night."""
+        db_session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"sleep-overlap:{user_id}:{provider}"},
+        )
+        return (
+            self.sleep_in_window(db_session, user_id, provider, start, end)
             .order_by(self.model.created_at)
             .populate_existing()
             .with_for_update(of=self.model)

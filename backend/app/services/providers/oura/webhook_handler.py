@@ -334,9 +334,7 @@ class OuraWebhookHandler(BaseWebhookHandler):
             case "sleep":
                 # Fork (FRO-12124): the notification names one session, and a night is stored from all of its own
                 if day := parse_iso_datetime(raw.get("day")):
-                    night = self.data_247.get_sleep_data(db, user_id, day, day)
-                    # The list can lag behind the session that was just fetched by id
-                    docs = [*(doc for doc in night if doc.get("id") != raw.get("id")), raw]
+                    docs = self.data_247.get_sleep_nights(db, user_id, day, day, sent=raw)
                 return self.data_247.save_sleep_data(db, user_id, self.data_247.normalize_sleeps(docs, user_id))
             case "daily_sleep":
                 return self.data_247.save_daily_sleep_scores(

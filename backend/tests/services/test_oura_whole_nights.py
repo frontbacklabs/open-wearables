@@ -171,7 +171,7 @@ def test_a_time_without_an_offset_does_not_stop_the_others(
     docs = [sent("a", 0, 400), odd]
     if fetched:
         mocker.patch.object(oura, "_make_api_request", return_value={"data": docs})
-        docs = oura.get_sleep_data(db, str(user.id), EVENING, EVENING + timedelta(days=1))
+        docs = oura.get_sleep_data(db, str(user.id), EVENING, EVENING + timedelta(days=2))
     assert [row[:3] for row in store(db, oura, user, *docs)] == [("a", 0, 400), ("odd", 1440, 1800)]
 
 
@@ -190,8 +190,9 @@ class TestFetch:
 
         def answer(*args: Any, params: dict[str, Any] | None = None, **_: Any) -> dict[str, Any]:
             endpoint = args[2]
-            if endpoint.endswith("/night"):
-                return next(doc for doc in docs if doc["id"] == "night")
+            for doc in docs:
+                if endpoint.endswith(f"/{doc['id']}"):
+                    return doc
             assert params is not None
             return {"data": [d for d in docs if params["start_date"] <= d["day"] <= params["end_date"][:10]]}
 
@@ -201,13 +202,13 @@ class TestFetch:
     @pytest.mark.parametrize(
         ("day", "expected"),
         [
-            (2, ["yesterday", "evening", "night", "next"]),
-            (3, ["yesterday", "evening", "night", "next"]),
-            (4, ["evening", "night", "next"]),
-            (5, []),
+            (1, []),
+            (2, ["yesterday", "evening", "night"]),
+            (3, ["evening", "night", "next"]),
+            (4, []),
         ],
     )
-    def test_a_day_brings_the_whole_nights_on_it_and_beside_it(
+    def test_a_day_brings_its_whole_nights_and_no_others(
         self,
         db: Session,
         oura: Oura247Data,
@@ -227,6 +228,26 @@ class TestFetch:
         listed[1] = sent("night", 240, 540)
         notify(db, oura, user, "night")
         assert nights(db) == [("evening", -120, 90, 210, 210, False), ("night", 240, 540, 300, 300, False)]
+
+    def test_a_later_day_leaves_a_stored_night_that_split_alone(
+        self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]]
+    ) -> None:
+        listed[:] = [sent("evening", -120, 90), sent("night", 180, 540), sent("next", 1440, 1900)]
+        before = store(db, oura, user, *listed)
+        listed[1] = sent("night", 240, 540)
+        notify(db, oura, user, "next")
+        assert nights(db) == before
+        notify(db, oura, user, "night")
+        assert [row[:3] for row in nights(db)] == [("evening", -120, 90), ("night", 240, 540), ("next", 1440, 1900)]
+
+    def test_a_replacement_the_list_lacks_keeps_the_other_night_of_the_stored_sleep(
+        self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
+    ) -> None:
+        evening, night = sent("evening", -120, 90), sent("night", 180, 540)
+        store(db, oura, user, evening, night)
+        mocker.patch.object(oura, "_make_api_request", side_effect=[sent("new", 240, 540), {"data": [evening]}])
+        notify(db, oura, user, "new")
+        assert [row[:3] for row in nights(db)] == [("evening", -120, 90), ("new", 240, 540)]
 
     def test_the_fetched_session_wins_over_an_older_copy_in_the_list(
         self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture

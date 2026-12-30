@@ -629,20 +629,38 @@ class Oura247Data(Base247DataTemplate):
         start_time: datetime,
         end_time: datetime,
     ) -> list[dict[str, Any]]:
-        """Fetch the nights with a session on one of these days or the day beside them, each with all its sessions.
+        """Fetch the nights with a session on one of these days, each with all its sessions."""
+        return self.get_sleep_nights(db, user_id, start_time, end_time)
 
-        Storing a night replaces its stored copy. If that copy held a sleep that is a night of its own now, that
-        sleep has to be stored again too, and it can be on the day beside. One more day on each side makes those
-        nights whole, and a list that breaks off is an error.
+    def get_sleep_nights(
+        self,
+        db: DbSession,
+        user_id: str,
+        start_time: datetime,
+        end_time: datetime,
+        sent: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """`get_sleep_data`, with `sent` in place of the list's copy of that session, because the list can lag.
+
+        Two more days on each side make the nights whole, and the other nights of a stored sleep they replace. A
+        list that breaks off is an error, because storing a night replaces its stored copy.
         """
-        day = timedelta(days=1)
-        first, last = (start_time - day).strftime("%Y-%m-%d"), (end_time + day).strftime("%Y-%m-%d")
-        params = {
-            "start_date": (start_time - 2 * day).strftime("%Y-%m-%d"),
-            "end_date": (end_time + 2 * day).strftime("%Y-%m-%dT23:59:59"),
-        }
+        start, end = start_time - timedelta(days=2), end_time + timedelta(days=2)
+        params = {"start_date": start.strftime("%Y-%m-%d"), "end_date": end.strftime("%Y-%m-%dT23:59:59")}
         raw = self._paginate(db, user_id, "/v2/usercollection/sleep", params, allow_partial=False)
-        return sessions_of_nights_on(raw, first, last, settings.sleep_end_gap_minutes)
+        if sent:
+            raw = [*(item for item in raw if item.get("id") != sent.get("id")), sent]
+        # A day's sleep can start the day before, and local days are up to 14 hours from UTC
+        stored = event_record_service.crud.sleep_in_window(
+            db, user_id, self.provider_name, start - timedelta(days=2), end + timedelta(days=2)
+        )
+        return sessions_of_nights_on(
+            raw,
+            start_time.strftime("%Y-%m-%d"),
+            end_time.strftime("%Y-%m-%d"),
+            settings.sleep_end_gap_minutes,
+            [(row.start_datetime, row.end_datetime) for row in stored],
+        )
 
     def _extract_sleep_stages(
         self, hypnogram: str | None, epoch_seconds: int, sleep_start: str | None

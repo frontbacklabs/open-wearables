@@ -28,10 +28,16 @@ def as_datetime(value: str | datetime | None) -> datetime | None:
     return parsed.replace(tzinfo=timezone.utc) if parsed and parsed.tzinfo is None else parsed
 
 
-def sessions_of_nights_on(raw: list[dict[str, Any]], first: str, last: str, gap_minutes: int) -> list[dict[str, Any]]:
-    """The sessions of every night that has one on a day from first to last (YYYY-MM-DD)."""
+def sessions_of_nights_on(
+    raw: list[dict[str, Any]], first: str, last: str, gap_minutes: int, stored: Sequence[tuple[datetime, datetime]]
+) -> list[dict[str, Any]]:
+    """The sessions of every night that has one on a day from first to last (YYYY-MM-DD).
+
+    Storing a night deletes the stored sleeps it shares time with. Such a stored sleep can hold time of another
+    night too, so that night comes along to be stored again.
+    """
     gap = timedelta(minutes=gap_minutes)
-    nights: list[tuple[datetime, list[dict[str, Any]]]] = []
+    nights: list[tuple[datetime, datetime, list[dict[str, Any]]]] = []
     timed = []
     for item in raw:
         start, end = as_datetime(item.get("bedtime_start")), as_datetime(item.get("bedtime_end"))
@@ -39,13 +45,18 @@ def sessions_of_nights_on(raw: list[dict[str, Any]], first: str, last: str, gap_
         if start and end and item.get("type") not in {"rest", "deleted"}:
             timed.append((start, end, item))
     for start, end, item in sorted(timed, key=lambda t: t[:2]):
-        if nights and start <= nights[-1][0] + gap:
-            nights[-1] = (max(nights[-1][0], end), [*nights[-1][1], item])
+        if nights and start <= nights[-1][1] + gap:
+            nights[-1] = (nights[-1][0], max(nights[-1][1], end), [*nights[-1][2], item])
         else:
-            nights.append((end, [item]))
-    return [
-        i for _, items in nights if any(not i.get("day") or first <= i["day"] <= last for i in items) for i in items
-    ]
+            nights.append((start, end, [item]))
+
+    chosen = {
+        n for n, (_, _, items) in enumerate(nights) if any(not i.get("day") or first <= i["day"] <= last for i in items)
+    }
+    touching = [{n for n, (a, b, _) in enumerate(nights) if a < end and b > start} for start, end in stored]
+    while more := {n for group in touching if group & chosen for n in group} - chosen:
+        chosen |= more
+    return [item for n in sorted(chosen) for item in nights[n][2]]
 
 
 def group_nights(sessions: Sequence[SleepSession], gap_minutes: int) -> list[list[SleepSession]]:
