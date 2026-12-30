@@ -116,9 +116,7 @@ def process_wellness_items(
         run_id = new_run_id(prefix=f"garmin_webhook_{summary_type}")
         try:
             with sync_run_context(SyncRunContext(run_id=run_id, source=sync_source, scope=SyncScope.LIVE)):
-                count = garmin_247.process_items_batch(
-                    db, uid, summary_type, items, is_retry=only_profiles is not None, received_at=received_at
-                )
+                count = garmin_247.process_items_batch(db, uid, summary_type, items, received_at=received_at)
                 # COMMIT on a transaction that a caught error aborted rolls back without an error; this raises
                 db.execute(text("SELECT 1"))
                 db.commit()

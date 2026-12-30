@@ -158,8 +158,7 @@ EXPORT_IMPORT_TYPES: frozenset[str] = frozenset(
 IMPORT_MARKER_KEY = "_openWearablesImport"
 
 #: Top-level payload key of a retry: per type and Garmin account, the profiles it saves for. The others are
-#: stored, and storing them again could undo it: a full epoch slot is gone from Redis by then, so its sum would
-#: be that of this delivery alone. Its presence marks a retry. Only ``process_payload`` sets it.
+#: stored, and storing them again would announce the same data twice. Only ``process_payload`` sets it.
 RETRY_PROFILES_KEY = "_openWearablesRetryProfiles"
 
 #: Top-level payload key of a retry: when its first attempt started, so it can tell older epochs from newer ones.
