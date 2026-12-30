@@ -240,6 +240,15 @@ class TestFetch:
         notify(db, oura, user, "night")
         assert [row[:3] for row in nights(db)] == [("evening", -120, 90), ("night", 240, 540), ("next", 1440, 1900)]
 
+    def test_a_deleted_part_of_a_night_goes_when_its_own_day_is_fetched(
+        self, db: Session, oura: Oura247Data, user: User, listed: list[dict[str, Any]]
+    ) -> None:
+        listed[:] = [sent("evening", -120, 90), sent("night", 180, 540)]
+        store(db, oura, user, *listed)
+        listed[1]["type"] = "deleted"
+        notify(db, oura, user, "night")
+        assert nights(db) == [("evening", -120, 90, 210, 210, False)]
+
     def test_a_replacement_the_list_lacks_keeps_the_other_night_of_the_stored_sleep(
         self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
     ) -> None:
