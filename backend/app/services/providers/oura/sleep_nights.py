@@ -113,11 +113,11 @@ def nights_to_store_together(
 
 
 def group_nights(sessions: Sequence[SleepSession], gap_minutes: int) -> list[list[SleepSession]]:
-    """Sessions at most the gap apart make one night. In time order."""
+    """Sessions at most the gap apart make one night. In time order, then by id, so that a night is always the same."""
     gap = timedelta(minutes=gap_minutes)
     nights: list[list[SleepSession]] = []
     night_end: datetime | None = None
-    for session in sorted(sessions, key=lambda s: (s[0].start_datetime, s[0].end_datetime)):
+    for session in sorted(sessions, key=lambda s: (s[0].start_datetime, s[0].end_datetime, s[0].external_id or "")):
         start, end = session[0].start_datetime, session[0].end_datetime
         if night_end is None or start > night_end + gap:
             nights.append([])
@@ -191,9 +191,13 @@ def night_vitals(
 
 
 def _shares(sessions: Sequence[SleepSession]) -> dict[UUID, Fraction]:
-    return counted_shares(
-        SleepSpan(r.id, r.start_datetime, r.end_datetime, _asleep_seconds(r, d), r.start_datetime) for r, d in sessions
+    """Of equally long sessions the first in the list counts first, as in `_stages`: their record ids are random."""
+    first = sessions[0][0].start_datetime
+    shares = counted_shares(
+        SleepSpan(UUID(int=i), r.start_datetime, r.end_datetime, _asleep_seconds(r, d), first)
+        for i, (r, d) in enumerate(sessions)
     )
+    return {record.id: shares[UUID(int=i)] for i, (record, _) in enumerate(sessions)}
 
 
 def _asleep_seconds(record: EventRecordCreate, detail: EventRecordDetailCreate) -> int:

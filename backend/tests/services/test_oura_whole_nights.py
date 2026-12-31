@@ -226,6 +226,15 @@ class TestVitals:
         store(db, oura, user, main, sent("half", 200, 400) | {"average_breath": 18.0})
         assert self.stored(db) == {SeriesType.respiratory_rate: 15}
 
+    @pytest.mark.parametrize("ids", [("a", "b"), ("b", "a")])
+    def test_equal_sessions_give_the_same_breath_every_time(
+        self, db: Session, oura: Oura247Data, user: User, ids: tuple[str, str]
+    ) -> None:
+        breath = {"a": 14.0, "b": 18.0}
+        for _ in range(8):
+            store(db, oura, user, *(sent(i, 0, 300) | {"average_breath": breath[i]} for i in ids))
+            assert self.stored(db) == {SeriesType.respiratory_rate: 14}
+
     def test_the_only_breath_counts_even_from_a_covered_session(
         self, db: Session, oura: Oura247Data, user: User
     ) -> None:
