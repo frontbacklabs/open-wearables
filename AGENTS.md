@@ -559,8 +559,9 @@ fork divergence.
     or a session id with, and nights that share a stored row are saved in one transaction.
     Keep `sleep_lock` around the fetch and the save, in the webhook handler and in `_sync_sleep`:
     a list fetched earlier must not be stored over a later one. Both call what it yields right
-    before the save, which fails if the fetch outlasted the lock. Its error is a `TimeoutError`
-    because the webhook task does not retry a `ValueError`, which redis' `LockError` is. Without
+    before the save, which fails if the fetch outlasted the lock. Its error is a `LockBusyError`,
+    which the webhook task retries after the error's own delay, for longer than one holder can keep
+    the lock. redis' `LockError` is a `ValueError`, which the task does not retry. Without
     this every sync appends the stages again. Only for a provider that is the one writer of its
     sleep. Candidate for upstreaming.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
