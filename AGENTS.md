@@ -557,8 +557,11 @@ fork divergence.
     call for `sleep` in the Oura webhook handler, and `replace_nights` in `event_record_service.py`:
     every save builds the night from all its sessions and replaces the stored rows it shares time
     or a session id with, and nights that share a stored row are saved in one transaction.
-    Without this every sync appends the stages again. Only for a provider that is the one
-    writer of its sleep. Candidate for upstreaming.
+    Keep `sleep_lock` around the fetch and the save, in the webhook handler and in `_sync_sleep`:
+    a list fetched earlier must not be stored over a later one. Its error is a `TimeoutError`
+    because the webhook task does not retry a `ValueError`, which redis' `LockError` is. Without
+    this every sync appends the stages again. Only for a provider that is the one writer of its
+    sleep. Candidate for upstreaming.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
     `f09130aa1201`. Its composite FK follows sample rekeys and cascades all
