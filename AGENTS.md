@@ -558,7 +558,8 @@ fork divergence.
     every save builds the night from all its sessions and replaces the stored rows it shares time
     or a session id with, and nights that share a stored row are saved in one transaction.
     Keep `sleep_lock` around the fetch and the save, in the webhook handler and in `_sync_sleep`:
-    a list fetched earlier must not be stored over a later one. Its error is a `TimeoutError`
+    a list fetched earlier must not be stored over a later one. Both call what it yields right
+    before the save, which fails if the fetch outlasted the lock. Its error is a `TimeoutError`
     because the webhook task does not retry a `ValueError`, which redis' `LockError` is. Without
     this every sync appends the stages again. Only for a provider that is the one writer of its
     sleep. Candidate for upstreaming.
