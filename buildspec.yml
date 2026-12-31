@@ -188,6 +188,10 @@ env:
     #      cannot interpolate a JSON key into a connection string, so the DSN
     #      is stored whole; the ren-* name keeps it under ren-secrets-read.
     OUTGOING_WEBHOOKS_ENABLED: "true"
+    # The only event types to emit, comma-separated; empty emits every type. Goes into
+    # SHARED_ENVIRONMENT like the flag above. Add a type here before a receiver needs it:
+    # events skipped until then can't be recovered.
+    OUTGOING_WEBHOOK_EVENT_TYPES: "sync.completed"
     SVIX_SERVICE: open-wearables-svix
     SVIX_TASK_FAMILY: open-wearables-svix
     SVIX_TASK_CPU: "512"
@@ -817,6 +821,7 @@ phases:
           --arg api_name "$API_NAME" \
           --arg region "$DEPLOY_REGION" \
           --arg outgoing_webhooks_enabled "$OUTGOING_WEBHOOKS_ENABLED" \
+          --arg outgoing_webhook_event_types "$OUTGOING_WEBHOOK_EVENT_TYPES" \
           --arg svix_server_url "$SVIX_SERVER_URL" \
           '[
             {"name":"ENVIRONMENT","value":$environment},
@@ -833,6 +838,7 @@ phases:
             {"name":"DB_ASYNC_POOL_SIZE","value":"0"},
             {"name":"DB_ASYNC_MAX_OVERFLOW","value":"0"},
             {"name":"OUTGOING_WEBHOOKS_ENABLED","value":$outgoing_webhooks_enabled},
+            {"name":"OUTGOING_WEBHOOK_EVENT_TYPES","value":$outgoing_webhook_event_types},
             {"name":"SVIX_SERVER_URL","value":$svix_server_url},
             # FRO-8646: Opt out of upstream anonymous telemetry. It sends usage data
             # outside the company and its exact series_sample count times out on our DB.

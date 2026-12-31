@@ -75,11 +75,11 @@ def _dispatch(
 ) -> None:
     """Schedule the Celery emit task.
 
-    Silently drops the event when Svix is not configured or the broker
-    (Redis) is unreachable so that data ingestion is never blocked by
-    webhook infrastructure.
+    Silently drops the event when Svix is not configured, the type is left out of
+    ``OUTGOING_WEBHOOK_EVENT_TYPES`` or the broker (Redis) is unreachable, so that data
+    ingestion is never blocked by webhook infrastructure.
     """
-    if not svix_service.is_enabled():
+    if not svix_service.is_enabled() or not svix_service.is_event_type_allowed(event_type):
         return
     try:
         celery_app.send_task(

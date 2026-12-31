@@ -874,6 +874,9 @@ Open Wearables (via Svix) retries failed deliveries automatically with exponenti
   <Accordion title="Retry schedule">
     Svix retries each failed message at increasing intervals. If all retries are exhausted the message is marked as failed in delivery history — you can inspect it and manually trigger a resend from the Svix dashboard, as long as its payload is still retained (see below).
   </Accordion>
+  <Accordion title="Limiting which events are created">
+    An endpoint filter limits what is delivered, but Svix still stores every message. Self-hosters can set `OUTGOING_WEBHOOK_EVENT_TYPES` in the backend `.env` to a comma-separated list, such as `sync.completed,workout.created`, so other event types are never created. Leave it empty to emit every type. Events skipped this way can't be recovered later. Set it on the API and the workers. Test events are not affected.
+  </Accordion>
   <Accordion title="Payload retention">
     Svix stores each message payload for **7 days** by default, then deletes it. The message itself stays in delivery history, without the payload. Self-hosters can change this with `OUTGOING_WEBHOOK_PAYLOAD_RETENTION_DAYS` in the backend `.env` (5-90 days). The setting applies to messages sent after the change.
 

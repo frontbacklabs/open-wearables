@@ -19,7 +19,7 @@ from app.services.providers.garmin.backfill_state import get_trace_id
 from app.services.providers.garmin.workouts import GarminWorkouts
 from app.services.sync_status_service import emit_sync_completed, new_run_id
 from app.utils.context import sync_run_context
-from app.utils.exceptions import integrity_violation, is_unique_violation
+from app.utils.exceptions import integrity_violation, is_database_error, is_unique_violation
 from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import get_logger
 
@@ -38,6 +38,8 @@ def process_activity_notification(
     Returns one result dict per linked profile.  The first connection is treated
     as primary (WEBHOOK source); any additional profiles sharing the same Garmin
     account receive LINKED_ACCOUNT events.
+
+    A profile whose save hit a database error gets the status ``unsaved``, with the error under ``exception``.
     """
     garmin_user_id: str | None = notification.get("userId")
     activity_id = notification.get("activityId")
@@ -124,7 +126,10 @@ def process_activity_notification(
                 results.append({**base_result, "internal_user_id": str(internal_user_id), "status": "skipped"})
                 continue
             if not is_unique_violation(exc):
-                raise
+                results.append(
+                    {**base_result, "internal_user_id": str(internal_user_id), "status": "unsaved", "exception": exc}
+                )
+                continue
             logger.info(
                 "Activity already exists, skipping",
                 provider="garmin",
@@ -133,6 +138,14 @@ def process_activity_notification(
                 user_id=str(internal_user_id),
             )
             results.append({**base_result, "internal_user_id": str(internal_user_id), "status": "duplicate"})
+            continue
+        except Exception as exc:
+            if not is_database_error(exc):
+                raise
+            db.rollback()
+            results.append(
+                {**base_result, "internal_user_id": str(internal_user_id), "status": "unsaved", "exception": exc}
+            )
             continue
 
         logger.log(

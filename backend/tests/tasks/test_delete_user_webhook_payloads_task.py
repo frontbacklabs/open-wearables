@@ -5,8 +5,10 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock, create_autospec, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 from celery.exceptions import Retry
+from pydantic import SecretStr
 from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 from svix.api import (
@@ -50,8 +52,55 @@ def _page(ids: list[str], *, done: bool, iterator: str | None = None) -> ListRes
 def mock_client() -> Generator[MagicMock, None, None]:
     mock = create_autospec(Svix, instance=True)
     mock.message = create_autospec(Message, instance=True)
-    with patch("app.services.outgoing_webhooks.svix._client", mock):
+    # The general client is a separate mock, so a call sent through it fails the test.
+    with (
+        patch("app.services.outgoing_webhooks.svix._client", create_autospec(Svix, instance=True)),
+        patch("app.services.outgoing_webhooks.svix._payload_deletion_client", mock),
+    ):
         yield mock
+
+
+@pytest.fixture
+def mock_request(mocker: MockerFixture) -> MagicMock:
+    """Real Svix clients, with only the HTTP call underneath them replaced."""
+    mocker.patch.object(svix_service.settings, "outgoing_webhooks_enabled", True)
+    mocker.patch.object(svix_service.settings, "svix_auth_token", SecretStr("test-token"))
+    client, payload_deletion_client = svix_service._build_clients()
+    mocker.patch("app.services.outgoing_webhooks.svix._client", client)
+    mocker.patch("app.services.outgoing_webhooks.svix._payload_deletion_client", payload_deletion_client)
+    return mocker.patch("httpx.Client.request", autospec=True)
+
+
+class TestPayloadDeletionRequests:
+    def test_every_request_gets_the_long_timeout(self, mock_request: MagicMock) -> None:
+        page = _page(["msg_1"], done=True)
+        mock_request.side_effect = [
+            httpx.Response(200, content=page.model_dump_json(by_alias=True)),
+            httpx.Response(200, json={"results": {"msg_1": "expunged"}}),
+        ]
+
+        assert svix_service.delete_user_message_payloads("app_1", str(uuid4())) == 1
+
+        assert [c.kwargs["timeout"] for c in mock_request.call_args_list] == [180.0, 180.0]
+
+    def test_a_timeout_is_left_to_the_task_retry(self, mock_request: MagicMock) -> None:
+        mock_request.side_effect = httpx.ReadTimeout("slow scan")
+
+        with pytest.raises(httpx.ReadTimeout):
+            svix_service.delete_user_message_payloads("app_1", str(uuid4()))
+
+        mock_request.assert_called_once()
+
+    def test_other_svix_calls_keep_the_sdk_defaults(self, mock_request: MagicMock) -> None:
+        mock_request.side_effect = httpx.ReadTimeout("slow")
+        defaults = SvixOptions()
+
+        with pytest.raises(httpx.ReadTimeout):
+            list(svix_service.iter_endpoints("app_1"))
+
+        assert [c.kwargs["timeout"] for c in mock_request.call_args_list] == [defaults.timeout] * (
+            1 + len(defaults.retry_schedule)
+        )
 
 
 class TestDeleteUserMessagePayloads:
