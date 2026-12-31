@@ -14,7 +14,7 @@ from app.config import settings
 from app.constants.series_types.oura.sleep_phase import SLEEP_PHASE_MAP
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
-from app.integrations.redis_client import get_redis_client
+from app.integrations.redis_client import LockBusyError, get_redis_client
 from app.models import EventRecord
 from app.repositories import EventRecordRepository, UserConnectionRepository
 from app.repositories.data_point_series_repository import WriteCounts
@@ -74,6 +74,8 @@ from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import LogContext, get_logger
 
 logger = get_logger(__name__)
+
+SLEEP_LOCK_RETRY_SECONDS = 180
 
 
 class Oura247Data(Base247DataTemplate):
@@ -656,17 +658,17 @@ class Oura247Data(Base247DataTemplate):
         """Held from the fetch to the save, so that an older list is not stored over the nights of a newer one.
 
         Call what it yields right before the save: it renews the lock, or raises if a slow fetch outlasted it.
+        One holder, even a killed one, keeps the lock for at most twice its timeout, and a webhook retries longer.
         """
         lock = get_redis_client().lock(f"oura:sleep:{user_id}", timeout=300, blocking_timeout=30)
         if not lock.acquire():
-            # Not redis' LockError: that is a ValueError, which the webhook task does not retry
-            raise TimeoutError("Another worker is storing this user's Oura sleep")
+            raise LockBusyError("Another worker is storing this user's Oura sleep", SLEEP_LOCK_RETRY_SECONDS)
 
         def renew() -> None:
             try:
                 lock.reacquire()
             except LockNotOwnedError as e:
-                raise TimeoutError("The Oura sleep fetch outlasted its lock") from e
+                raise LockBusyError("The Oura sleep fetch outlasted its lock", SLEEP_LOCK_RETRY_SECONDS) from e
 
         try:
             yield renew

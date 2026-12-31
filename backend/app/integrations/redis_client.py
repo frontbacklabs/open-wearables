@@ -22,3 +22,11 @@ def get_redis_client() -> redis.Redis:
         settings.redis_url,
         decode_responses=True,
     )
+
+
+class LockBusyError(TimeoutError):
+    """Another worker holds a lock. Not redis' LockError: that is a ValueError, which tasks do not retry."""
+
+    def __init__(self, message: str, retry_after: int) -> None:
+        self.retry_after = retry_after  # Seconds
+        super().__init__(message)

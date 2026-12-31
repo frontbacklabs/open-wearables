@@ -1,14 +1,18 @@
 """Fork (FRO-12124): an Oura night is stored from all its sessions, in place of its stored copies."""
 
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from celery.exceptions import Retry
 from pytest_mock import MockerFixture
+from redis.exceptions import LockNotOwnedError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.integrations.celery.tasks.webhook_push_task import process_webhook_push
 from app.integrations.redis_client import get_redis_client
 from app.models import EventRecord, EventRecordAggregate, HealthScore, SleepDetails, User
 from app.schemas.enums import EventCategory, ProviderName, SeriesType, get_series_type_id
@@ -306,6 +310,46 @@ class TestOneWorkerAtATime:
         with pytest.raises(TimeoutError) as error, oura.sleep_lock(str(user.id)):
             pass
         assert not isinstance(error.value, ValueError)
+
+    @pytest.mark.parametrize("lost_first", [False, True])
+    def test_the_webhook_task_retries_longer_than_a_worker_can_hold_the_lock(
+        self, oura: Oura247Data, user: User, mocker: MockerFixture, lost_first: bool
+    ) -> None:
+        now, saved = 0.0, []
+        lock = mocker.patch("app.services.providers.oura.data_247.get_redis_client").return_value.lock
+
+        def acquire() -> bool:
+            nonlocal now
+            # Taken just before, and renewed at the last moment
+            free = 2 * lock.call_args.kwargs["timeout"]
+            if lost_first and now == 0:
+                return True
+            wait = min(lock.call_args.kwargs["blocking_timeout"], max(free - now, 0))
+            now += wait
+            return now >= free
+
+        def process(*_: Any) -> dict[str, Any]:
+            with oura.sleep_lock(str(user.id)) as renew:
+                renew()
+                saved.append(now)
+            return {}
+
+        def retry(*_: Any, exc: Exception, countdown: int | None = None) -> Retry:
+            nonlocal now
+            now += process_webhook_push.default_retry_delay if countdown is None else countdown
+            return Retry(exc=exc)
+
+        lock.return_value.acquire.side_effect = acquire
+        lock.return_value.reacquire.side_effect = [LockNotOwnedError(), None] if lost_first else [None]
+        factory = mocker.patch("app.integrations.celery.tasks.webhook_push_task.ProviderFactory").return_value
+        factory.get_provider.return_value.webhooks.process_payload.side_effect = process
+        mocker.patch("app.integrations.celery.tasks.webhook_push_task.SessionLocal")
+        mocker.patch.object(process_webhook_push, "retry", side_effect=retry)
+        for _ in range(1 + process_webhook_push.max_retries):
+            with suppress(Retry):
+                process_webhook_push.run("oura", {}, "trace")
+                break
+        assert len(saved) == 1
 
     @pytest.mark.parametrize("worker", ["webhook", "sync"])
     @pytest.mark.parametrize("taken", [False, True])
