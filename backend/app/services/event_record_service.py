@@ -395,26 +395,47 @@ class EventRecordService(
         A stored copy is a sleep of the same provider that shares time with a night or has the id of one of its
         sessions. Only for a provider that is the one writer of its sleep, and only for nights built from all their
         sessions. All in one transaction: nights that share a stored copy belong in one call, so that a failed save
-        cannot lose a part of it. A night already stored under its id is refreshed in place.
+        cannot lose a part of it. A night already stored under its id is refreshed in place, unless another of the
+        nights takes the exact time it had.
         """
-        written = []
-        for record, detail, session_ids in nights:
-            provider = self.data_source_repo.provider_of(record).value
-            stored = self.crud.lock_sleep_in_window(
-                db_session, user_id, provider, record.start_datetime, record.end_datetime, session_ids
+        stored: dict[UUID, EventRecord] = {}
+        for record, _, session_ids in nights:
+            rows = self.crud.lock_sleep_in_window(
+                db_session,
+                user_id,
+                self.data_source_repo.provider_of(record).value,
+                record.start_datetime,
+                record.end_datetime,
+                session_ids,
             )
-            for row in stored:
-                if row.external_id is not None and row.external_id == record.external_id:
-                    continue
-                if row.end_datetime != record.end_datetime:
-                    self.health_score_repo.drop_provider_sleep_score(db_session, row.data_source_id, row.end_datetime)
-                mark_dirty_days(
-                    db_session, local_days(row.data_source_id, row.start_datetime, row.end_datetime, row.zone_offset)
-                )
-                self.crud.delete_flush(db_session, row)
-            written.append(
-                self._create_or_merge_sleep_inner(db_session, user_id, record, detail, 0, merge_adjacent=False)
+            stored |= {row.id: row for row in rows}
+        kept = set()
+        for record, _, _ in nights:
+            taken = {(r.start_datetime, r.end_datetime) for r, _, _ in nights if r is not record}
+            same = [
+                row
+                for row in stored.values()
+                if row.external_id is not None
+                and row.external_id == record.external_id
+                and (row.start_datetime, row.end_datetime) not in taken
+            ]
+            if same:
+                kept.add(min(same, key=lambda row: abs(row.start_datetime - record.start_datetime)).id)
+        ends = {record.end_datetime for record, _, _ in nights}
+        # Every old copy goes before the first write, so none holds the time a night is about to take
+        for row in stored.values():
+            if row.id in kept:
+                continue
+            if row.end_datetime not in ends:
+                self.health_score_repo.drop_provider_sleep_score(db_session, row.data_source_id, row.end_datetime)
+            mark_dirty_days(
+                db_session, local_days(row.data_source_id, row.start_datetime, row.end_datetime, row.zone_offset)
             )
+            self.crud.delete_flush(db_session, row)
+        written = [
+            self._create_or_merge_sleep_inner(db_session, user_id, record, detail, 0, merge_adjacent=False)
+            for record, detail, _ in nights
+        ]
         db_session.commit()
         return [
             self._after_sleep_write(db_session, user_id, record, *result)

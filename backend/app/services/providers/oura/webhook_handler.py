@@ -29,6 +29,7 @@ See: https://cloud.ouraring.com/v2/docs#tag/Webhook-Subscription-Routes
 """
 
 import json
+from contextlib import nullcontext
 from typing import Any
 from uuid import uuid4
 
@@ -245,7 +246,8 @@ class OuraWebhookHandler(BaseWebhookHandler):
             )
             return {"status": "ignored", "reason": "missing_object_id", "user_id": str(user_id)}
 
-        count = self._dispatch_data_type(db, notification.object_id, notification, user_id, trace_id)
+        with self.data_247.sleep_lock(user_id) if notification.data_type == "sleep" else nullcontext():
+            count = self._dispatch_data_type(db, notification.object_id, notification, user_id, trace_id)
 
         if count is None:
             logger.info(

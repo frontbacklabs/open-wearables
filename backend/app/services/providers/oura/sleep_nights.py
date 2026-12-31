@@ -174,6 +174,23 @@ def merge_night(sessions: Sequence[SleepSession]) -> SleepSession:
     )
 
 
+def night_vitals(
+    sessions: Sequence[tuple[dict[str, Any], EventRecordCreate, EventRecordDetailCreate]],
+) -> dict[str, Decimal | None]:
+    """The night's lowest heart rate, and its breathing rate with each session weighted by its time asleep."""
+    lowest = [Decimal(str(v)) for item, _, _ in sessions if (v := item.get("lowest_heart_rate")) is not None]
+    breath = [
+        (Decimal(str(v)), _asleep_seconds(record, detail) or 1)
+        for item, record, detail in sessions
+        if (v := item.get("average_breath")) is not None
+    ]
+    weight = sum(seconds for _, seconds in breath)
+    return {
+        "lowest_heart_rate": min(lowest, default=None),
+        "average_breath": sum((v * s for v, s in breath), Decimal(0)) / weight if weight else None,
+    }
+
+
 def _asleep_seconds(record: EventRecordCreate, detail: EventRecordDetailCreate) -> int:
     total = detail.sleep_total_duration_minutes
     return total * 60 if total is not None else record.duration_seconds or 0

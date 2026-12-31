@@ -9,13 +9,14 @@ from pytest_mock import MockerFixture
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import EventRecord, SleepDetails, User
-from app.schemas.enums import EventCategory
+from app.integrations.redis_client import get_redis_client
+from app.models import EventRecord, EventRecordAggregate, SleepDetails, User
+from app.schemas.enums import EventCategory, SeriesType, get_series_type_id
 from app.schemas.providers.oura import OuraWebhookNotification
 from app.services.event_record_service import event_record_service
 from app.services.providers.oura.data_247 import Oura247Data
 from app.services.providers.oura.strategy import OuraStrategy
-from tests.factories import UserFactory
+from tests.factories import UserConnectionFactory, UserFactory
 
 EVENING = datetime(2026, 3, 2, 22, tzinfo=timezone.utc)
 Row = tuple[str | None, int, int, int | None, int | None, bool | None]
@@ -152,6 +153,122 @@ class TestSentAgain:
     ) -> None:
         store(db, oura, user, sent("a", 0, 200))
         assert store(db, oura, user, sent("a", 600, 700), sent("b", 710, 1100)) == [("b", 600, 1100, 490, 490, False)]
+
+    def test_a_split_night_keeps_its_record_and_announces_only_the_new_part(
+        self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture
+    ) -> None:
+        store(db, oura, user, sent("evening", -120, 90), sent("night", 180, 540))
+        record_id = db.scalars(select(EventRecord.id)).one()
+        announced = mocker.patch("app.services.event_record_service.on_sleep_created")
+        store(db, oura, user, sent("evening", -120, 90), sent("night", 240, 540))
+        ids = dict(db.execute(select(EventRecord.external_id, EventRecord.id)).tuples().all())
+        assert ids["night"] == record_id
+        assert [call.kwargs["record_id"] for call in announced.call_args_list] == [ids["evening"]]
+
+    def test_two_nights_can_swap_times(self, db: Session, oura: Oura247Data, user: User) -> None:
+        store(db, oura, user, sent("a", 0, 200), sent("b", 600, 900))
+        rows = store(db, oura, user, sent("b", 0, 200), sent("a", 600, 900))
+        assert rows == [("b", 0, 200, 200, 200, False), ("a", 600, 900, 300, 300, False)]
+
+    @pytest.mark.parametrize("window", [(0, 380), (20, 390), (1000, 1300)])
+    def test_a_second_stored_copy_under_the_same_id_goes(
+        self, db: Session, oura: Oura247Data, user: User, window: tuple[int, int]
+    ) -> None:
+        store(db, oura, user, sent("a", 0, 400))
+        store(db, oura, user, sent("copy", 2000, 2300))
+        copy = db.scalars(select(EventRecord).where(EventRecord.external_id == "copy")).one()
+        copy.external_id, copy.start_datetime, copy.end_datetime = "a", at(window[0]), at(window[1])
+        db.commit()
+        assert store(db, oura, user, sent("a", 0, 380)) == [("a", 0, 380, 380, 380, False)]
+
+
+class TestVitals:
+    """A night has one lowest heart rate and one breathing rate, whatever its number of sessions."""
+
+    @staticmethod
+    def stored(db: Session) -> dict[SeriesType, float]:
+        types = {get_series_type_id(t): t for t in (SeriesType.resting_heart_rate, SeriesType.respiratory_rate)}
+        return {
+            types[row.series_type_definition_id]: float(row.avg or 0)
+            for row in db.scalars(select(EventRecordAggregate))
+        }
+
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    def test_the_lowest_rate_and_the_weighted_breath_of_all_sessions(
+        self, db: Session, oura: Oura247Data, user: User, order: tuple[int, int]
+    ) -> None:
+        parts = [
+            sent("main", 0, 300) | {"lowest_heart_rate": 48, "average_breath": 14.0},
+            sent("tail", 310, 410) | {"lowest_heart_rate": 60, "average_breath": 18.0},
+        ]
+        store(db, oura, user, *(parts[i] for i in order))
+        assert self.stored(db) == {SeriesType.resting_heart_rate: 48, SeriesType.respiratory_rate: 15}
+
+    def test_a_session_without_values_does_not_count(self, db: Session, oura: Oura247Data, user: User) -> None:
+        store(db, oura, user, sent("a", 0, 300) | {"average_breath": 14.0}, sent("b", 310, 410))
+        assert self.stored(db) == {SeriesType.respiratory_rate: 14}
+
+    def test_the_values_of_a_removed_session_go(self, db: Session, oura: Oura247Data, user: User) -> None:
+        tail = sent("tail", 310, 410) | {"lowest_heart_rate": 60, "average_breath": 18.0}
+        store(db, oura, user, sent("main", 0, 300), tail)
+        assert len(self.stored(db)) == 2
+        store(db, oura, user, sent("main", 0, 300))
+        assert self.stored(db) == {}
+
+
+class TestOneWorkerAtATime:
+    """What a worker fetched stays the newest until it is stored."""
+
+    @pytest.fixture
+    def held(self, oura: Oura247Data, user: User, mocker: MockerFixture) -> list[bool]:
+        """Whether the user's sleep was locked at each request and save."""
+        seen: list[bool] = []
+
+        def locked() -> None:
+            seen.append(bool(get_redis_client().exists(f"oura:sleep:{user.id}")))
+
+        def answer(*args: Any, **_: Any) -> dict[str, Any]:
+            locked()
+            night = sent("night", 0, 400)
+            return night if args[2].endswith("/night") else {"data": [night] if args[2].endswith("/sleep") else []}
+
+        save = oura.save_sleep_data
+        mocker.patch.object(oura, "_make_api_request", side_effect=answer)
+        mocker.patch.object(oura, "save_sleep_data", side_effect=lambda *a, **k: (locked(), save(*a, **k))[1])
+        return seen
+
+    def test_a_webhook(self, db: Session, oura: Oura247Data, user: User, held: list[bool]) -> None:
+        UserConnectionFactory(user=user, provider="oura", provider_user_id="oura-user")
+        db.commit()
+        handler = OuraStrategy().webhooks
+        assert handler is not None
+        handler.data_247 = oura  # ty: ignore[missing-attribute]
+        payload = {
+            "event_type": "update",
+            "data_type": "sleep",
+            "object_id": "night",
+            "event_time": EVENING.isoformat(),
+            "user_id": "oura-user",
+        }
+        assert handler.process_payload(db, payload, "trace")["records_saved"] == 1
+        assert held == [True, True, True]
+        assert not get_redis_client().exists(f"oura:sleep:{user.id}")
+
+    def test_a_sync(self, db: Session, oura: Oura247Data, user: User, held: list[bool]) -> None:
+        assert oura._sync_sleep(db, str(user.id), EVENING, EVENING + timedelta(days=1)) == 1
+        assert held == [True, True]
+
+    def test_a_busy_lock_is_an_error_the_webhook_task_retries(
+        self, oura: Oura247Data, user: User, mocker: MockerFixture
+    ) -> None:
+        mocker.patch("redis.lock.Lock.acquire", return_value=False)
+        with pytest.raises(TimeoutError) as error, oura.sleep_lock(str(user.id)):
+            pass
+        assert not isinstance(error.value, ValueError)
+
+    def test_a_lock_that_expired_does_not_fail_the_save(self, oura: Oura247Data, user: User) -> None:
+        with oura.sleep_lock(str(user.id)):
+            get_redis_client().delete(f"oura:sleep:{user.id}")
 
 
 class TestOneNight:

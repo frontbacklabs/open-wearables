@@ -1,21 +1,31 @@
 """Oura Ring 247 Data implementation for sleep, readiness, heart rate, activity, and SpO2."""
 
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import groupby
 from typing import Any
 from uuid import UUID, uuid4
 
+from redis.exceptions import LockNotOwnedError
+
 from app.config import settings
 from app.constants.series_types.oura.sleep_phase import SLEEP_PHASE_MAP
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
+from app.integrations.redis_client import get_redis_client
 from app.models import EventRecord
 from app.repositories import EventRecordRepository, UserConnectionRepository
 from app.repositories.data_point_series_repository import WriteCounts
-from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName, SeriesType, daily_total_flag
+from app.schemas.enums import (
+    EventCategory,
+    HealthScoreCategory,
+    ProviderName,
+    SeriesType,
+    daily_total_flag,
+    get_series_type_id,
+)
 from app.schemas.model_crud.activities import (
     CalendarPeriod,
     EventRecordCreate,
@@ -48,6 +58,7 @@ from app.services.providers.oura.sleep_nights import (
     as_datetime,
     group_nights,
     merge_night,
+    night_vitals,
     nights_to_store_together,
     session_ids,
     sessions_of_nights_on,
@@ -640,6 +651,24 @@ class Oura247Data(Base247DataTemplate):
         """Fetch the nights with a session on one of these days, each with all its sessions."""
         return self.get_sleep_nights(db, user_id, start_time, end_time)
 
+    @contextmanager
+    def sleep_lock(self, user_id: str) -> Generator[None]:
+        """Held from the fetch to the save, so that an older list is not stored over the nights of a newer one."""
+        lock = get_redis_client().lock(f"oura:sleep:{user_id}", timeout=300, blocking_timeout=30)
+        if not lock.acquire():
+            # Not redis' LockError: that is a ValueError, which the webhook task does not retry
+            raise TimeoutError("Another worker is storing this user's Oura sleep")
+        try:
+            yield
+        finally:
+            with suppress(LockNotOwnedError):  # It expired, with nothing left to release
+                lock.release()
+
+    def _sync_sleep(self, db: DbSession, user_id: str, start_time: datetime, end_time: datetime) -> int:
+        with self.sleep_lock(user_id):
+            raw = self.get_sleep_data(db, user_id, start_time, end_time)
+            return self.save_sleep_data(db, user_id, self.normalize_sleeps(raw, user_id))
+
     def get_sleep_nights(
         self,
         db: DbSession,
@@ -877,8 +906,6 @@ class Oura247Data(Base247DataTemplate):
             sleep_id = normalized_sleep["id"]
             if sleep_id not in sessions:
                 continue
-            start_dt, zone_offset = sessions[sleep_id][0].start_datetime, sessions[sleep_id][0].zone_offset
-            sleep_record_id = stored_ids.get(sleep_id)
 
             hr: OuraIntervalData | None = normalized_sleep.get("heart_rate")
             hrv: OuraIntervalData | None = normalized_sleep.get("hrv")
@@ -921,38 +948,46 @@ class Oura247Data(Base247DataTemplate):
                         trace_id=trace_id,
                     )
 
-            if start_dt is not None:
-                for raw_key, series_type in SLEEP_SCALAR_SERIES.items():
-                    scalar_value = normalized_sleep.get(raw_key)
-                    if scalar_value is None:
-                        continue
-                    try:
+        by_id = {item["id"]: item for item in normalized_items}
+        for night in nights:
+            first = night[0][0]
+            sleep_record_id = stored_ids.get(first.id)
+            vitals = night_vitals([(by_id[record.id], record, detail) for record, detail in night])
+            for raw_key, series_type in SLEEP_SCALAR_SERIES.items():
+                value = vitals[raw_key]
+                try:
+                    if value is not None:
                         timeseries_service.bulk_create_samples(
                             db,
                             [
                                 TimeSeriesSampleCreate(
                                     user_id=user_id,
                                     source=self.provider_name,
-                                    recorded_at=start_dt,
-                                    zone_offset=zone_offset,
-                                    value=Decimal(str(scalar_value)),
+                                    recorded_at=first.start_datetime,
+                                    zone_offset=first.zone_offset,
+                                    value=value,
                                     series_type=series_type,
                                     session=SessionValue(record_id=sleep_record_id) if sleep_record_id else None,
                                 )
                             ],
                         )
-                        db.commit()
-                    except Exception as e:
-                        logger.warning(
-                            "Failed to save sleep scalar series",
-                            action=f"oura_{series_type.value}_save_error",
-                            series_type=series_type.value,
-                            sleep_id=str(sleep_id),
-                            error=describe_error(e),
-                            user_id=str(user_id),
-                            provider_user_id=provider_user_id,
-                            trace_id=trace_id,
+                    elif sleep_record_id:
+                        # The night was refreshed in place, and the session the stored value came from is gone
+                        timeseries_service.crud.event_aggregate_repo.drop_provider_value(
+                            db, sleep_record_id, get_series_type_id(series_type)
                         )
+                    db.commit()
+                except Exception as e:
+                    logger.warning(
+                        "Failed to save sleep scalar series",
+                        action=f"oura_{series_type.value}_save_error",
+                        series_type=series_type.value,
+                        sleep_id=str(first.id),
+                        error=describe_error(e),
+                        user_id=str(user_id),
+                        provider_user_id=provider_user_id,
+                        trace_id=trace_id,
+                    )
 
         return count
 
@@ -1378,9 +1413,7 @@ class Oura247Data(Base247DataTemplate):
                 user_id,
                 self.normalize_readiness(self.get_readiness_data(db, user_id, start_time, end_time), user_id),
             ),
-            "sleep": lambda: self.save_sleep_data(
-                db, user_id, self.normalize_sleeps(self.get_sleep_data(db, user_id, start_time, end_time), user_id)
-            ),
+            "sleep": lambda: self._sync_sleep(db, user_id, start_time, end_time),
             "sleep_score": lambda: self.save_daily_sleep_scores(
                 db,
                 user_id,

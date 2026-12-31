@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.database import DbSession
 from app.mappings import SERIES_VALUE_SCALE
 from app.models import EventRecordAggregate, SeriesAggregate
+from app.schemas.enums import ComputedBy
 
 _STATISTICS = ("sum", "avg", "min", "max", "last")
 
@@ -82,6 +83,12 @@ class AggregateRepository:
             for row in db_session.query(self.model).filter(self.model.record_id == from_record_id)  # ty: ignore[missing-union-attribute]
         ]
         return self.upsert(db_session, rows) if rows else 0
+
+    def drop_provider_value(self, db_session: DbSession, record_id: Any, type_id: int) -> None:
+        """Remove the provider's value of one series for an event record that no longer has one."""
+        db_session.query(EventRecordAggregate).filter_by(
+            record_id=record_id, series_type_definition_id=type_id, computed_by=ComputedBy.PROVIDER
+        ).delete(synchronize_session=False)
 
     def insert_missing(self, db_session: DbSession, rows: list[dict[str, Any]]) -> int:
         """Insert the rows whose key is not stored yet; a stored row is left exactly as it is."""
