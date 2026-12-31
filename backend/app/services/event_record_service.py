@@ -433,7 +433,9 @@ class EventRecordService(
             )
             self.crud.delete_flush(db_session, row)
         written = [
-            self._create_or_merge_sleep_inner(db_session, user_id, record, detail, 0, merge_adjacent=False)
+            self._create_or_merge_sleep_inner(
+                db_session, user_id, record, detail, 0, merge_adjacent=False, night_ends=ends
+            )
             for record, detail, _ in nights
         ]
         db_session.commit()
@@ -545,8 +547,12 @@ class EventRecordService(
         detail: EventRecordDetailCreate,
         threshold_minutes: int,
         merge_adjacent: bool = True,
+        night_ends: Collection[datetime] = (),
     ) -> tuple[EventRecord, bool, EventRecordDetailCreate]:
-        """`create_or_merge_sleep` without the commit and what follows it."""
+        """`create_or_merge_sleep` without the commit and what follows it.
+
+        The provider score at one of `night_ends` stays: a night stored in the same transaction ends there.
+        """
         adjacent = None
         if record.external_id is not None:
             adjacent = self.crud.find_sleep_by_external_id(
@@ -587,7 +593,7 @@ class EventRecordService(
                     nested.rollback()
                     db_session.refresh(adjacent)
                     return adjacent, False, detail
-                if adjacent.end_datetime != old_end:
+                if adjacent.end_datetime != old_end and old_end not in night_ends:
                     # Its provider score sits at the old end, which a shortened night leaves outside its window.
                     self.health_score_repo.drop_provider_sleep_score(db_session, adjacent.data_source_id, old_end)
                 self._widen_sleep_coverage(db_session, adjacent)

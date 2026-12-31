@@ -29,6 +29,7 @@ See: https://cloud.ouraring.com/v2/docs#tag/Webhook-Subscription-Routes
 """
 
 import json
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Any
 from uuid import uuid4
@@ -246,8 +247,8 @@ class OuraWebhookHandler(BaseWebhookHandler):
             )
             return {"status": "ignored", "reason": "missing_object_id", "user_id": str(user_id)}
 
-        with self.data_247.sleep_lock(user_id) if notification.data_type == "sleep" else nullcontext():
-            count = self._dispatch_data_type(db, notification.object_id, notification, user_id, trace_id)
+        with self.data_247.sleep_lock(user_id) if notification.data_type == "sleep" else nullcontext() as renew:
+            count = self._dispatch_data_type(db, notification.object_id, notification, user_id, trace_id, renew)
 
         if count is None:
             logger.info(
@@ -299,6 +300,7 @@ class OuraWebhookHandler(BaseWebhookHandler):
         notification: OuraWebhookNotification,
         user_id: str,
         trace_id: str,
+        renew_lock: Callable[[], None] | None = None,
     ) -> int | None:
         data_type = notification.data_type
 
@@ -337,7 +339,10 @@ class OuraWebhookHandler(BaseWebhookHandler):
                 # Fork (FRO-12124): the notification names one session, and a night is stored from all of its own
                 if day := sleep_day(raw):
                     docs = self.data_247.get_sleep_nights(db, user_id, day, day, sent=raw)
-                return self.data_247.save_sleep_data(db, user_id, self.data_247.normalize_sleeps(docs, user_id))
+                sleeps = self.data_247.normalize_sleeps(docs, user_id)
+                if renew_lock:
+                    renew_lock()
+                return self.data_247.save_sleep_data(db, user_id, sleeps)
             case "daily_sleep":
                 return self.data_247.save_daily_sleep_scores(
                     db, user_id, self.data_247.normalize_daily_sleep_scores(docs, user_id)

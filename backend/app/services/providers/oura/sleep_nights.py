@@ -3,7 +3,9 @@
 from collections.abc import Collection, Sequence
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any
+from uuid import UUID
 
 from app.schemas.model_crud.activities import EventRecordCreate, EventRecordDetailCreate
 from app.schemas.model_crud.activities.sleep import SleepStage
@@ -140,16 +142,7 @@ def merge_night(sessions: Sequence[SleepSession]) -> SleepSession:
     record, detail = ranked[0]
     start = min(r.start_datetime for r, _ in sessions)
     end = max(r.end_datetime for r, _ in sessions)
-    shares = counted_shares(
-        SleepSpan(
-            r.id,
-            r.start_datetime,
-            r.end_datetime,
-            _asleep_seconds(r, d),
-            r.start_datetime,
-        )
-        for r, d in sessions
-    )
+    shares = _shares(sessions)
     scored = [
         (float(score), in_bed)
         for _, d in sessions
@@ -177,18 +170,30 @@ def merge_night(sessions: Sequence[SleepSession]) -> SleepSession:
 def night_vitals(
     sessions: Sequence[tuple[dict[str, Any], EventRecordCreate, EventRecordDetailCreate]],
 ) -> dict[str, Decimal | None]:
-    """The night's lowest heart rate, and its breathing rate with each session weighted by its time asleep."""
+    """The night's lowest heart rate, and its breathing rate with each session weighted by its time asleep.
+
+    As in `merge_night`, time two sessions share counts once, for the longest. A rate that only wholly covered
+    sessions have still stands.
+    """
+    shares = _shares([(record, detail) for _, record, detail in sessions])
     lowest = [Decimal(str(v)) for item, _, _ in sessions if (v := item.get("lowest_heart_rate")) is not None]
     breath = [
-        (Decimal(str(v)), _asleep_seconds(record, detail) or 1)
+        (Fraction(str(v)), _asleep_seconds(record, detail) or 1, shares[record.id])
         for item, record, detail in sessions
         if (v := item.get("average_breath")) is not None
     ]
-    weight = sum(seconds for _, seconds in breath)
+    weighted = [(v, seconds * share) for v, seconds, share in breath if share] or [(v, s) for v, s, _ in breath]
+    average = sum(v * w for v, w in weighted) / Fraction(sum(w for _, w in weighted)) if weighted else None
     return {
         "lowest_heart_rate": min(lowest, default=None),
-        "average_breath": sum((v * s for v, s in breath), Decimal(0)) / weight if weight else None,
+        "average_breath": None if average is None else Decimal(average.numerator) / average.denominator,
     }
+
+
+def _shares(sessions: Sequence[SleepSession]) -> dict[UUID, Fraction]:
+    return counted_shares(
+        SleepSpan(r.id, r.start_datetime, r.end_datetime, _asleep_seconds(r, d), r.start_datetime) for r, d in sessions
+    )
 
 
 def _asleep_seconds(record: EventRecordCreate, detail: EventRecordDetailCreate) -> int:

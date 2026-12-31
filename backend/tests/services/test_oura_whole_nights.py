@@ -10,13 +10,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.integrations.redis_client import get_redis_client
-from app.models import EventRecord, EventRecordAggregate, SleepDetails, User
-from app.schemas.enums import EventCategory, SeriesType, get_series_type_id
+from app.models import EventRecord, EventRecordAggregate, HealthScore, SleepDetails, User
+from app.schemas.enums import EventCategory, ProviderName, SeriesType, get_series_type_id
 from app.schemas.providers.oura import OuraWebhookNotification
 from app.services.event_record_service import event_record_service
 from app.services.providers.oura.data_247 import Oura247Data
 from app.services.providers.oura.strategy import OuraStrategy
-from tests.factories import UserConnectionFactory, UserFactory
+from tests.factories import HealthScoreFactory, UserConnectionFactory, UserFactory
 
 EVENING = datetime(2026, 3, 2, 22, tzinfo=timezone.utc)
 Row = tuple[str | None, int, int, int | None, int | None, bool | None]
@@ -165,6 +165,19 @@ class TestSentAgain:
         assert ids["night"] == record_id
         assert [call.kwargs["record_id"] for call in announced.call_args_list] == [ids["evening"]]
 
+    def test_a_split_night_keeps_the_score_at_an_end_it_still_has(
+        self, db: Session, oura: Oura247Data, user: User
+    ) -> None:
+        store(db, oura, user, sent("a", 0, 200), sent("b", 230, 450))
+        source_id = db.scalars(select(EventRecord.data_source_id)).one()
+        HealthScoreFactory(data_source_id=source_id, user_id=user.id, provider=ProviderName.OURA, recorded_at=at(450))
+        db.commit()
+        # The part that ends there gets a new record, the longer one keeps the old record
+        assert len(store(db, oura, user, sent("b", 0, 240), sent("c", 400, 450))) == 2
+        assert db.scalars(select(HealthScore.recorded_at)).all() == [at(450)]
+        store(db, oura, user, sent("b", 0, 240), sent("c", 400, 440))
+        assert db.scalars(select(HealthScore)).all() == []
+
     def test_two_nights_can_swap_times(self, db: Session, oura: Oura247Data, user: User) -> None:
         store(db, oura, user, sent("a", 0, 200), sent("b", 600, 900))
         rows = store(db, oura, user, sent("b", 0, 200), sent("a", 600, 900))
@@ -204,6 +217,21 @@ class TestVitals:
         store(db, oura, user, *(parts[i] for i in order))
         assert self.stored(db) == {SeriesType.resting_heart_rate: 48, SeriesType.respiratory_rate: 15}
 
+    def test_time_two_sessions_share_counts_once_in_the_breath(
+        self, db: Session, oura: Oura247Data, user: User
+    ) -> None:
+        main = sent("main", 0, 300) | {"average_breath": 14.0}
+        store(db, oura, user, main, sent("inside", 100, 200) | {"average_breath": 18.0})
+        assert self.stored(db) == {SeriesType.respiratory_rate: 14}
+        store(db, oura, user, main, sent("half", 200, 400) | {"average_breath": 18.0})
+        assert self.stored(db) == {SeriesType.respiratory_rate: 15}
+
+    def test_the_only_breath_counts_even_from_a_covered_session(
+        self, db: Session, oura: Oura247Data, user: User
+    ) -> None:
+        store(db, oura, user, sent("main", 0, 300), sent("inside", 100, 200) | {"average_breath": 18.0})
+        assert self.stored(db) == {SeriesType.respiratory_rate: 18}
+
     def test_a_session_without_values_does_not_count(self, db: Session, oura: Oura247Data, user: User) -> None:
         store(db, oura, user, sent("a", 0, 300) | {"average_breath": 14.0}, sent("b", 310, 410))
         assert self.stored(db) == {SeriesType.respiratory_rate: 14}
@@ -237,7 +265,8 @@ class TestOneWorkerAtATime:
         mocker.patch.object(oura, "save_sleep_data", side_effect=lambda *a, **k: (locked(), save(*a, **k))[1])
         return seen
 
-    def test_a_webhook(self, db: Session, oura: Oura247Data, user: User, held: list[bool]) -> None:
+    @staticmethod
+    def webhook(db: Session, oura: Oura247Data, user: User) -> dict[str, Any]:
         UserConnectionFactory(user=user, provider="oura", provider_user_id="oura-user")
         db.commit()
         handler = OuraStrategy().webhooks
@@ -250,7 +279,10 @@ class TestOneWorkerAtATime:
             "event_time": EVENING.isoformat(),
             "user_id": "oura-user",
         }
-        assert handler.process_payload(db, payload, "trace")["records_saved"] == 1
+        return handler.process_payload(db, payload, "trace")
+
+    def test_a_webhook(self, db: Session, oura: Oura247Data, user: User, held: list[bool]) -> None:
+        assert self.webhook(db, oura, user)["records_saved"] == 1
         assert held == [True, True, True]
         assert not get_redis_client().exists(f"oura:sleep:{user.id}")
 
@@ -265,6 +297,38 @@ class TestOneWorkerAtATime:
         with pytest.raises(TimeoutError) as error, oura.sleep_lock(str(user.id)):
             pass
         assert not isinstance(error.value, ValueError)
+
+    @pytest.mark.parametrize("worker", ["webhook", "sync"])
+    @pytest.mark.parametrize("taken", [False, True])
+    def test_a_fetch_that_outlasts_the_lock_is_not_stored(
+        self, db: Session, oura: Oura247Data, user: User, mocker: MockerFixture, worker: str, taken: bool
+    ) -> None:
+        key = f"oura:sleep:{user.id}"
+        store(db, oura, user, sent("night", 0, 360))
+
+        def slow(*args: Any, **_: Any) -> dict[str, Any]:
+            get_redis_client().delete(key)
+            if taken:
+                get_redis_client().set(key, "another worker", ex=60)
+            old = sent("night", 0, 300)
+            return old if args[2].endswith("/night") else {"data": [old]}
+
+        mocker.patch.object(oura, "_make_api_request", side_effect=slow)
+        run = {
+            "webhook": lambda: self.webhook(db, oura, user),
+            "sync": lambda: oura._sync_sleep(db, str(user.id), EVENING, EVENING + timedelta(days=1)),
+        }[worker]
+        with pytest.raises(TimeoutError):
+            run()
+        assert nights(db) == [("night", 0, 360, 360, 360, False)]
+        assert bool(get_redis_client().exists(key)) == taken
+
+    def test_the_save_starts_with_the_full_time_on_the_lock(self, oura: Oura247Data, user: User) -> None:
+        key = f"oura:sleep:{user.id}"
+        with oura.sleep_lock(str(user.id)) as renew:
+            get_redis_client().expire(key, 5)
+            renew()
+            assert get_redis_client().ttl(key) > 250
 
     def test_a_lock_that_expired_does_not_fail_the_save(self, oura: Oura247Data, user: User) -> None:
         with oura.sleep_lock(str(user.id)):

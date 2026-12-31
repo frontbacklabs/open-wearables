@@ -652,22 +652,33 @@ class Oura247Data(Base247DataTemplate):
         return self.get_sleep_nights(db, user_id, start_time, end_time)
 
     @contextmanager
-    def sleep_lock(self, user_id: str) -> Generator[None]:
-        """Held from the fetch to the save, so that an older list is not stored over the nights of a newer one."""
+    def sleep_lock(self, user_id: str) -> Generator[Callable[[], None]]:
+        """Held from the fetch to the save, so that an older list is not stored over the nights of a newer one.
+
+        Call what it yields right before the save: it renews the lock, or raises if a slow fetch outlasted it.
+        """
         lock = get_redis_client().lock(f"oura:sleep:{user_id}", timeout=300, blocking_timeout=30)
         if not lock.acquire():
             # Not redis' LockError: that is a ValueError, which the webhook task does not retry
             raise TimeoutError("Another worker is storing this user's Oura sleep")
+
+        def renew() -> None:
+            try:
+                lock.reacquire()
+            except LockNotOwnedError as e:
+                raise TimeoutError("The Oura sleep fetch outlasted its lock") from e
+
         try:
-            yield
+            yield renew
         finally:
             with suppress(LockNotOwnedError):  # It expired, with nothing left to release
                 lock.release()
 
     def _sync_sleep(self, db: DbSession, user_id: str, start_time: datetime, end_time: datetime) -> int:
-        with self.sleep_lock(user_id):
-            raw = self.get_sleep_data(db, user_id, start_time, end_time)
-            return self.save_sleep_data(db, user_id, self.normalize_sleeps(raw, user_id))
+        with self.sleep_lock(user_id) as renew:
+            sleeps = self.normalize_sleeps(self.get_sleep_data(db, user_id, start_time, end_time), user_id)
+            renew()
+            return self.save_sleep_data(db, user_id, sleeps)
 
     def get_sleep_nights(
         self,
