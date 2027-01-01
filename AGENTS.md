@@ -229,6 +229,14 @@ fork divergence.
    ingest that fills it (`providers/oura/data_247.py`, `coverage.py`), and the
    event-record merge logic that preserves it. Upstream has no equivalent field —
    keep it through merges rather than resolving conflicts toward upstream's shape.
+58. **Nap-only sleep summaries (FRO-12908).** In `backend/app/repositories/event_record_repository.py`,
+    keep the nullable main-sleep sum in `get_sleep_summaries` and the source choice in
+    `_sleep_summary_source` before pagination. A nap-only source reports null main duration
+    and keeps its naps and day total. A measured zero still counts as main sleep. Only when
+    the preferred source has just naps can the first source reaching `NAP_MAX_SLEEP` from
+    `backend/app/constants/sleep.py` take its place. Count net main sleep up to each window's
+    length, with overlapping time counted once. Otherwise a nap can hide a night, or a short
+    unflagged copy can become the night. Candidate for upstreaming.
 9. **Fork-only providers.** Providers listed in
    `.agents/skills/support-new-provider/fork-providers.json` exist only in the fork.
    An upstream sync must not overwrite, drop or break anything they need: their
