@@ -14,7 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 from time import monotonic, sleep
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -352,6 +352,91 @@ class TestRepair:
             ((user_id, 1), options),
         ]
         assert rollup_queue.pop_reconcile_days(10) == [(user_id, day) for day in (recent, DAY, BEFORE)]
+
+    def test_a_change_the_merge_queue_did_not_take_is_rolled_back(
+        self, sessions: Sessions, seeding: Session, mocker: MockerFixture
+    ) -> None:
+        mocker.patch.object(series_aggregate_repair, "emit_data_changed")
+        mocker.patch.object(settings, "reconcile_enabled", True)
+        source_id = seed_wrong_days(seeding)
+        user_id = seeding.query(DataSource.user_id).filter_by(id=source_id).scalar()
+        before = snapshot(sessions)
+        down = mocker.patch.object(rollup_queue, "queue_reconcile_days", side_effect=ConnectionError)
+        assert repair_series_aggregates()["failed"] == 1
+        assert snapshot(sessions) == before
+
+        mocker.stop(down)
+        assert repair_series_aggregates()["failed"] == 0
+        assert snapshot(sessions) != before
+        assert set(rollup_queue.pop_reconcile_days(10)) == {(user_id, DAY), (user_id, BEFORE)}
+
+
+def spend_rollup_lock(mocker: MockerFixture, owner: Any, name: str) -> list[int]:
+    """Make this function use up the rollup lock's time; returns the seconds left at the start of each call under it."""
+    left: list[int] = []
+    real = getattr(owner, name)
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        if (ttl := cast(int, get_redis_client().ttl(rollup_queue.LOCK_KEY))) >= 0:
+            left.append(ttl)
+        result = real(*args, **kwargs)
+        get_redis_client().expire(rollup_queue.LOCK_KEY, 5)
+        return result
+
+    mocker.patch.object(owner, name, side_effect=slow)
+    return left
+
+
+class TestRollupLock:
+    """The rollup lock runs out after a fixed time, so a fix or restore starts it again as it goes."""
+
+    def test_each_step_starts_its_time_again(self, sessions: Sessions, seeding: Session, mocker: MockerFixture) -> None:
+        # A day per range, so the day the heart rate moved to is looked up beside it.
+        mocker.patch.object(series_aggregate_repair, "MAX_DAYS_PER_RANGE", 1)
+        seed_wrong_days(seeding)
+        fix = [
+            spend_rollup_lock(mocker, series_aggregate_repair, "_find"),
+            spend_rollup_lock(mocker, series_aggregate_repair._repo, "day_rows"),
+            spend_rollup_lock(mocker, series_aggregate_repair, "_queue_merge"),
+        ]
+        assert repair_series_aggregates()["finished"]
+        # The first and last read of the rows are one step.
+        fix[1] = fix[1][::2]
+        assert all(fix)
+        assert min(min(left) for left in fix) > 60
+
+        restored = spend_rollup_lock(mocker, series_aggregate_repair._repo, "restore")
+        _script.restore(dry_run=False)
+        assert len(restored) > 1
+        assert min(restored) > 60
+
+    @pytest.mark.parametrize("taken", [False, True], ids=["expired", "taken by a rollup"])
+    def test_a_fix_that_lost_it_saves_nothing_and_is_done_later(
+        self, sessions: Sessions, seeding: Session, mocker: MockerFixture, taken: bool
+    ) -> None:
+        seed_wrong_days(seeding)
+        before = snapshot(sessions)
+        real = series_aggregate_repair._rollup_repo.recalculate_days
+
+        def lose(*args: Any) -> set[date]:
+            changed = real(*args)
+            get_redis_client().delete(rollup_queue.LOCK_KEY)
+            if taken:
+                assert rollup_queue.take_lock()
+            return changed
+
+        lost = mocker.patch.object(series_aggregate_repair._rollup_repo, "recalculate_days", side_effect=lose)
+        mocker.patch.object(repair_series_aggregates, "apply_async")
+        run = repair_series_aggregates()
+        assert (run["finished"], run["failed"], run["days"]) == (False, 0, 0)
+        assert snapshot(sessions) == before
+        # Another holder's lock is left alone.
+        assert bool(get_redis_client().exists(rollup_queue.LOCK_KEY)) is taken
+
+        mocker.stop(lost)
+        get_redis_client().delete(rollup_queue.LOCK_KEY)
+        assert repair_series_aggregates()["finished"]
+        assert snapshot(sessions) != before
 
 
 def seed_shared_key(db: Session, source_id: UUID, day: date = DAY, series_type: SeriesType = STEPS) -> None:
@@ -1279,6 +1364,49 @@ class TestRestore:
         assert snapshot(sessions) == after
 
         rollup_queue.release_lock(token)
+        _script.restore(dry_run=False)
+        assert snapshot(sessions) == before
+
+    def test_queues_the_days_put_back_for_the_merge(
+        self, sessions: Sessions, repaired: tuple[UUID, list[str], list[str]], mocker: MockerFixture
+    ) -> None:
+        source_id, before, after = repaired
+        mocker.patch.object(settings, "reconcile_enabled", True)
+        with sessions() as db:
+            user_id = db.query(DataSource.user_id).filter_by(id=source_id).scalar()
+        down = mocker.patch.object(rollup_queue, "queue_reconcile_days", side_effect=ConnectionError)
+        assert _script.restore(dry_run=False)["failed"] == 1
+        assert snapshot(sessions) == after
+
+        mocker.stop(down)
+        _script.restore(dry_run=False)
+        assert snapshot(sessions) == before
+        queued = rollup_queue.pop_reconcile_days(100)
+        assert (user_id, DAY) in queued
+        assert {user for user, _ in queued} == {user_id}
+
+    def test_puts_nothing_back_once_the_rollup_lock_is_lost(
+        self, sessions: Sessions, repaired: tuple[UUID, list[str], list[str]], mocker: MockerFixture
+    ) -> None:
+        _, before, after = repaired
+        real = series_aggregate_repair._repo.restore
+        total = len(copies(sessions))
+        calls: list[UUID] = []
+
+        def lose(db: Session, copy_id: UUID) -> bool:
+            restored = real(db, copy_id)
+            calls.append(copy_id)
+            # After the last one, so only the check before the commit can see it.
+            if len(calls) == total:
+                get_redis_client().delete(rollup_queue.LOCK_KEY)
+            return restored
+
+        lost = mocker.patch.object(series_aggregate_repair._repo, "restore", side_effect=lose)
+        with pytest.raises(SystemExit, match="a lock was not free"):
+            _script.restore(dry_run=False)
+        assert snapshot(sessions) == after
+
+        mocker.stop(lost)
         _script.restore(dry_run=False)
         assert snapshot(sessions) == before
 

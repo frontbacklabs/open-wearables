@@ -47,7 +47,7 @@ _rollup_repo = SeriesRollupRepository()
 
 
 class RollupBusyError(Exception):
-    """Another rollup held the lock for longer than a fix waits."""
+    """A lock the repair or a restore needs was not free for as long as it waits, or was lost on the way."""
 
 
 class Position(NamedTuple):
@@ -220,24 +220,26 @@ def _fix(db: DbSession, source_id: UUID, days: list[date]) -> Counter[str]:
             return Counter()
         beside = {day for row in wrong for day in row.moved_to} - set(days)
         # A day per statement, so this can't time out where the range itself didn't.
-        found_beside = [row for day in sorted(beside) for row in _find(db, source_id, [day])]
+        found_beside: list[FoundRow] = []
+        for day in sorted(beside):
+            _keep_rollup_lock(token)
+            found_beside += _find(db, source_id, [day])
         wrong += [row for row in found_beside if row.kind in (Kind.HIGH, Kind.LOW)]
-        attempts = [(wrong, _correct(db, source_id, wrong))]
+        attempts = [(wrong, _correct(db, source_id, wrong, token))]
         if attempts[0][1] is None and len(groups := _groups(wrong)) > 1:
-            attempts = [(rows, _correct(db, source_id, rows)) for rows in groups]
+            attempts = [(rows, _correct(db, source_id, rows, token)) for rows in groups]
+        changed = {day for _, days_changed in attempts for day in days_changed or ()}
+        _keep_rollup_lock(token)
+        _queue_merge(user_id, changed)
         db.commit()
     except BaseException:
         db.rollback()
         raise
     finally:
         rollup_queue.release_lock(token)
-    changed = {day for _, days_changed in attempts for day in days_changed or ()}
     # A day beside the range is counted with its own.
     blocked = sorted({row.day for rows, days_changed in attempts if days_changed is None for row in rows} & set(days))
     if changed:
-        if settings.reconcile_enabled:
-            # Older days too, unlike after a rollup: a merged total already stored for one would stay wrong.
-            rollup_queue.queue_reconcile_days((user_id, day) for day in sorted(changed))
         emit_data_changed(user_id, len(changed), source="rollup", operation="repair_series_aggregates")
     for day in blocked:
         logger.warning(
@@ -259,11 +261,12 @@ def _groups(wrong: list[FoundRow]) -> list[list[FoundRow]]:
     return [[row for row in wrong if row.day in group] for group in sorted(groups, key=min)]
 
 
-def _correct(db: DbSession, source_id: UUID, wrong: list[FoundRow]) -> set[date] | None:
+def _correct(db: DbSession, source_id: UUID, wrong: list[FoundRow], token: str) -> set[date] | None:
     """Correct these rows and save the copies; returns the days changed. None, with nothing changed, if that would
     change or lose the row of any other day."""
     emptied = {row.id: row.moved_to for row in wrong if row.kind is Kind.EMPTIED}
     read = sorted({row.day for row in wrong}.union(*emptied.values()))
+    _keep_rollup_lock(token)
     # A savepoint, so undoing it keeps the writer lock.
     savepoint = db.begin_nested()
     before = _repo.day_rows(db, source_id, read, lock=True)
@@ -299,6 +302,23 @@ def _take_rollup_lock() -> str:
             raise RollupBusyError
         time.sleep(_LOCK_POLL_SECONDS)
     return token
+
+
+def _keep_rollup_lock(token: str) -> None:
+    """Start the rollup lock's time again: before each slow step, and after the last one, which leaves the commit far
+    more time than it takes. If the lock was lost, a rollup or retention run may have started: the caller rolls back,
+    and a later run does the range again."""
+    if not rollup_queue.extend_lock(token):
+        raise RollupBusyError
+
+
+def _queue_merge(user_id: str, days: Collection[date]) -> None:
+    """Queue changed days for the merge, older ones too: a merged total already stored for one would stay wrong.
+
+    Before the commit: if Redis fails, the change is rolled back and found again later. No run takes the days off the
+    queue while the caller holds the rollup lock, and merging a day that didn't change is harmless."""
+    if settings.reconcile_enabled:
+        rollup_queue.queue_reconcile_days((user_id, day) for day in sorted(days))
 
 
 def delete_old_copies(db: DbSession, budget_seconds: float) -> int:
@@ -369,7 +389,14 @@ def _restore_batch(
         skipped = copies
         if _rollup_repo._lock_mutable_source(db, source_id):
             waiting = _waiting_days(source_id, copies)
-            skipped = [(id_, day) for id_, day in copies if day in waiting or not _repo.restore(db, id_)]
+            skipped = []
+            for id_, day in copies:
+                _keep_rollup_lock(token)
+                if day in waiting or not _repo.restore(db, id_):
+                    skipped.append((id_, day))
+            _keep_rollup_lock(token)
+            if user_id := _repo.owner(db, source_id):
+                _queue_merge(user_id, {day for _, day in set(copies) - set(skipped)})
         db.commit()
     except BaseException:
         db.rollback()

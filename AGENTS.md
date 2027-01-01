@@ -775,10 +775,11 @@ fork divergence.
     ("blocked"). Keep emptied rows in one attempt with the days their samples moved to (`moved_to`, `_groups`),
     and keep the row if such a day is closed to the repair (`_open_days`): deleted alone, their samples would be in
     no total. Keep ranges short and the retry a day at a time after a statement timeout, or busy sources
-    fail and the pass repeats forever. A downgrade below `f10924aa1228`, the one in rule 52 too, drops the
-    copies: run `--restore` first if the repair has to be undone. Remove the task, script, beat entry and startup step after about
-    2027-05-01, once the marker is set and the copies are past their 30 days; the table then goes with a new
-    migration.
+    fail and the pass repeats forever. Keep `_queue_merge` before the commit, and `_keep_rollup_lock`
+    between slow steps and after the last one: else a merged total can stay wrong, or a rollup can write the same
+    days at once. A downgrade below `f10924aa1228`, the one in rule 52 too, drops the copies: run `--restore` first
+    if the repair has to be undone. Remove the task, script, beat entry and startup step after about 2027-05-01,
+    once the marker is set and the copies are past their 30 days; the table then goes with a new migration.
 48. **Sleep minute rounding (FRO-11760).** Convert sleep durations from seconds with
     `sleep_seconds_to_minutes` in `backend/app/utils/conversion.py`: it sums first, then
     rounds once, half up. Upstream floors them with `seconds_to_minutes` or `// 60`, which
