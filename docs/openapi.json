@@ -23316,7 +23316,7 @@
               }
             ],
             "title": "Duration Minutes",
-            "description": "Time asleep in the day's main sleep, naps excluded; a session with no stored time asleep counts with its start-to-end time",
+            "description": "Time asleep in the day's main sleep, excluding naps. Null when the selected source recorded only naps. A main session with no stored time asleep counts with its start-to-end time.",
             "example": 450
           },
           "total_duration_minutes": {
@@ -23329,7 +23329,7 @@
               }
             ],
             "title": "Total Duration Minutes",
-            "description": "duration_minutes plus nap_duration_minutes",
+            "description": "Main sleep plus naps, or just nap_duration_minutes on a nap-only day.",
             "example": 480
           },
           "time_in_bed_minutes": {

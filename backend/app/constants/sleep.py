@@ -1,4 +1,8 @@
+from datetime import timedelta
 from enum import StrEnum
+
+# Oura and Garmin draw the line here, and Apple stages sleep from here on.
+NAP_MAX_SLEEP = timedelta(hours=3)
 
 
 class SleepStageType(StrEnum):
