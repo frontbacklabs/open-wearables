@@ -799,3 +799,25 @@ fork divergence.
     rounds once, half up. Upstream floors them with `seconds_to_minutes` or `// 60`, which
     reports a night up to a minute short. Keep ours through merges, also for providers
     upstream adds. Activity minutes still floor. Candidate for upstreaming.
+59. **Wearable silence and Apple device totals (Backend Engineer, FRO-12737).**
+    Preserve the two read-only routes in `backend/app/api/routes/v1/summaries.py`
+    and models in `schemas/responses/activity/summaries.py`. Keep
+    `signal_gaps_service.py` and `signal_gaps_repository.py` measuring elapsed
+    UTC silence over heart rate and MET per source. Prefer observed source offsets, then
+    the user’s other sources, leaving unobserved zones unknown. For travel
+    keep the first local 08:00, last 22:00 and post-change offset for skipped
+    boundaries. Check
+    the seven days before each local day and settle at a reading at or after
+    local 22:00 or 24 hours after the next midnight. Otherwise late syncs and
+    retention can look like missing wear. Keep `apple_device_totals_service.py`
+    and `apple_device_totals_repository.py` summing only Apple-written steps
+    and walking/running distance from `series_sample`
+    per device. Use same-day Oura offsets for missing offsets and suppress
+    that series on every possible date within ±14 h if placement fails.
+    Never return partial totals. Merging devices or reading rollups hides the
+    underlying contributions. Keep `oura_non_wear_time` (950, seconds, SUM)
+    and `oura_low_battery_alert` (951, count, MAX) in `schemas/enums/series_types.py`
+    and `aggregation_method.py`, the optional flag in `schemas/providers/oura/imports.py`
+    and day and sleep mappings in `services/providers/oura/coverage.py` and
+    `data_247.py`. A missing alert must stay distinct from false.
+    Both reports are candidates for upstreaming.
