@@ -278,6 +278,8 @@
             "pages": [
               "GET /api/v1/users/{user_id}/summaries/activity",
               "GET /api/v1/users/{user_id}/summaries/activity/totals",
+              "GET /api/v1/users/{user_id}/summaries/apple-device-totals",
+              "GET /api/v1/users/{user_id}/summaries/signal-gaps",
               "GET /api/v1/users/{user_id}/summaries/sleep",
               "GET /api/v1/users/{user_id}/summaries/body",
               "GET /api/v1/users/{user_id}/summaries/recovery",

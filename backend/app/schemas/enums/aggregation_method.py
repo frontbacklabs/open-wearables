@@ -167,6 +167,8 @@ AGGREGATION_METHOD_BY_TYPE: dict[SeriesType, AggregationMethod] = {
     SeriesType.number_of_alcoholic_beverages: AggregationMethod.SUM,
     SeriesType.nike_fuel: AggregationMethod.SUM,
     SeriesType.hydration: AggregationMethod.SUM,
+    SeriesType.oura_non_wear_time: AggregationMethod.SUM,
+    SeriesType.oura_low_battery_alert: AggregationMethod.MAX,
     # begin fork-provider: throne
     SeriesType.throne_gut_health_score: AggregationMethod.AVG,
     SeriesType.throne_hydration_score: AggregationMethod.AVG,

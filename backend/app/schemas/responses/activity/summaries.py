@@ -1,4 +1,6 @@
 from datetime import date, datetime
+from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -249,3 +251,47 @@ class RecoverySummary(BaseModel):
             "the underlying metrics the score is derived from."
         ),
     )
+
+
+class SignalGap(BaseModel):
+    """A full silence between coverage and the next reading. An open silence has no end or duration."""
+
+    start: datetime
+    end: datetime | None
+    minutes: float | None
+    last_heart_rate_at: datetime | None
+    last_met_at: datetime | None
+
+
+class SignalGapDay(BaseModel):
+    date: date
+    data_source_id: UUID
+    source: SourceMetadata
+    signals: list[Literal["heart_rate", "physical_effort"]]
+    window_start: datetime | None
+    window_end: datetime | None
+    status: Literal["unavailable", "unknown_time_zone", "not_checked", "pending", "complete"]
+    longest_gap_minutes: float | None = Field(
+        description="Elapsed minutes within the daytime window, only when complete"
+    )
+    longest_gap_start: datetime | None
+    longest_gap_end: datetime | None
+    last_reading_at: datetime | None
+    gaps: list[SignalGap]
+
+
+class SignalGapsResponse(BaseModel):
+    data: list[SignalGapDay]
+
+
+class AppleDeviceDay(BaseModel):
+    date: date
+    data_source_id: UUID
+    source: SourceMetadata
+    device_type: str | None
+    steps: float | None
+    distance_meters: float | None
+
+
+class AppleDeviceTotalsResponse(BaseModel):
+    data: list[AppleDeviceDay]

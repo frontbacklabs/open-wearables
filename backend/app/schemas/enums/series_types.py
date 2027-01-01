@@ -235,6 +235,9 @@ class SeriesType(str, Enum):
     nike_fuel = "nike_fuel"
     hydration = "hydration"
 
+    oura_non_wear_time = "oura_non_wear_time"
+    oura_low_battery_alert = "oura_low_battery_alert"
+
     # begin fork-provider: throne (fork-reserved IDs 900-999)
     throne_gut_health_score = "throne_gut_health_score"
     throne_hydration_score = "throne_hydration_score"
@@ -448,6 +451,8 @@ SERIES_TYPE_DEFINITIONS: list[tuple[int, SeriesType, str]] = [
     (505, SeriesType.number_of_alcoholic_beverages, "count"),
     (506, SeriesType.nike_fuel, "count"),
     (507, SeriesType.hydration, "mL"),
+    (950, SeriesType.oura_non_wear_time, "seconds"),
+    (951, SeriesType.oura_low_battery_alert, "count"),
     # begin fork-provider: throne
     (900, SeriesType.throne_gut_health_score, "score"),
     (901, SeriesType.throne_hydration_score, "score"),
@@ -473,6 +478,10 @@ RETIRED_SERIES_TYPE_IDS: dict[int, SeriesType] = {87: SeriesType.physical_effort
 # Optional human-readable descriptions surfaced in the coverage matrix (tooltips).
 # Only series types that need a meaningful clarification have an entry here;
 SERIES_TYPE_DESCRIPTION_BY_ENUM: dict[SeriesType, str] = {
+    SeriesType.oura_non_wear_time: "Oura daily total seconds of non-wear. The timing within the day is unknown.",
+    SeriesType.oura_low_battery_alert: (
+        "Oura low battery alert for this sleep (1 raised, 0 false). An alert does not prove the ring died."
+    ),
     SeriesType.garmin_body_battery: "Intraday body battery readings (0-100), one sample per measurement",
     SeriesType.distance: "Distance of a whole workout, whatever its type; per-sport distance samples have own types",
     SeriesType.elevation_gain: "Total ascent of a whole workout; elevation holds the altitude itself",
@@ -518,6 +527,7 @@ _CATEGORY_RANGES: list[tuple[range, str]] = [
     (range(220, 250), "Provider-Specific"),  # 220-239 Garmin, 240-249 Withings
     (range(260, 302), "Nutrition"),
     (range(500, 600), "Other"),
+    (range(950, 952), "Provider-Specific"),  # Oura metrics appear in the public coverage matrix.
     (range(900, 1000), "Provider-Specific (fork)"),  # fork-provider: throne
 ]
 

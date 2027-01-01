@@ -4,6 +4,7 @@ from app.schemas.enums.health_score_category import HealthScoreCategory
 # Timeseries mappings (handler key → SeriesType) consumed directly by data_247.py.
 ACTIVITY_SERIES: dict[str, SeriesType] = {
     "steps": SeriesType.steps,
+    "non_wear_time": SeriesType.oura_non_wear_time,
     "energy": SeriesType.active_energy,
     "basal_energy": SeriesType.basal_energy,
     "distance": SeriesType.distance_walking_running,
@@ -21,6 +22,7 @@ SLEEP_INTERVAL_SERIES: dict[str, SeriesType] = {
 }
 SLEEP_SCALAR_SERIES: dict[str, SeriesType] = {
     "average_breath": SeriesType.respiratory_rate,
+    "low_battery_alert": SeriesType.oura_low_battery_alert,
     "lowest_heart_rate": SeriesType.resting_heart_rate,
 }
 PERSONAL_INFO_SERIES: dict[str, SeriesType] = {

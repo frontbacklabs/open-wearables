@@ -276,6 +276,7 @@ class Oura247Data(Base247DataTemplate):
 
         result: dict[str, list[dict[str, Any]]] = {
             "steps": [],
+            "non_wear_time": [],
             "energy": [],
             "basal_energy": [],
             "distance": [],
@@ -299,15 +300,16 @@ class Oura247Data(Base247DataTemplate):
             if utcoff is not None:
                 activity_zone_offset = offset_to_iso(int(utcoff.total_seconds()))
 
-            if activity.steps is not None:
-                result["steps"].append(
-                    {
-                        "recorded_at": recorded_at,
-                        "value": activity.steps,
-                        "zone_offset": activity_zone_offset,
-                        "day": activity.day,
-                    }
-                )
+            for key, value in (("steps", activity.steps), ("non_wear_time", activity.non_wear_time)):
+                if value is not None:
+                    result[key].append(
+                        {
+                            "recorded_at": recorded_at,
+                            "value": value,
+                            "zone_offset": activity_zone_offset,
+                            "day": activity.day,
+                        }
+                    )
             if activity.active_calories is not None:
                 result["energy"].append(
                     {
@@ -797,6 +799,7 @@ class Oura247Data(Base247DataTemplate):
                     },
                     "stage_timestamps": sleep_stages,
                     "average_breath": sleep.average_breath,
+                    "low_battery_alert": int(sleep.low_battery_alert) if sleep.low_battery_alert is not None else None,
                     "average_heart_rate": sleep.average_heart_rate,
                     "average_hrv": sleep.average_hrv,
                     "lowest_heart_rate": sleep.lowest_heart_rate,
@@ -966,9 +969,26 @@ class Oura247Data(Base247DataTemplate):
             first = night[0][0]
             sleep_record_id = stored_ids.get(first.id)
             vitals = night_vitals([(by_id[record.id], record, detail) for record, detail in night])
+            # One event can represent multiple sessions. Keep any raised alert on that event only.
+            vitals["low_battery_alert"] = max(
+                (
+                    Decimal(str(flag))
+                    for record, _ in night
+                    if (flag := by_id[record.id].get("low_battery_alert")) is not None
+                ),
+                default=None,
+            )
             for raw_key, series_type in SLEEP_SCALAR_SERIES.items():
+                is_alert = series_type == SeriesType.oura_low_battery_alert
+                if is_alert and not sleep_record_id:
+                    continue
                 value = vitals[raw_key]
                 try:
+                    # Session maxima accumulate by default. A corrected false must replace an earlier true.
+                    if is_alert and value == 0 and sleep_record_id:
+                        timeseries_service.crud.event_aggregate_repo.drop_provider_value(
+                            db, sleep_record_id, get_series_type_id(series_type)
+                        )
                     if value is not None:
                         timeseries_service.bulk_create_samples(
                             db,
@@ -991,6 +1011,8 @@ class Oura247Data(Base247DataTemplate):
                         )
                     db.commit()
                 except Exception as e:
+                    if is_alert:
+                        db.rollback()
                     logger.warning(
                         "Failed to save sleep scalar series",
                         action=f"oura_{series_type.value}_save_error",

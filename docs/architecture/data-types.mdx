@@ -171,8 +171,14 @@ The `types` parameter in the timeseries endpoint accepts the following values:
 | `garmin_skin_temperature` | °C | Legacy Garmin skin temperature deviation. New Garmin data is stored as `skin_temperature_deviation`. |
 | `garmin_fitness_age` | years | Garmin fitness age estimate |
 | `garmin_body_battery` | % | Garmin body battery (0-100) |
+| `oura_non_wear_time` | seconds | Oura's daily total time off the finger. The total gives no times for individual intervals. |
+| `oura_low_battery_alert` | count | Low battery alert for a sleep. 1 means raised, 0 means explicitly false. An alert does not establish that the ring ran out of power. |
 | `withings_pulse_wave_velocity` | m/s | Withings pulse wave velocity (arterial stiffness) |
 | `withings_metabolic_age` | years | Withings metabolic age |
+
+New Oura syncs store non-wear with the activity day and the alert with the sleep event.
+If several sessions form one night, any raised alert wins. A missing flag stays unknown
+when all sessions omit it.
 
 ### Nutrition
 

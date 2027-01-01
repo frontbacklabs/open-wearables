@@ -2748,6 +2748,236 @@
         }
       }
     },
+    "/api/v1/users/{user_id}/summaries/signal-gaps": {
+      "get": {
+        "tags": [
+          "External: Summaries"
+        ],
+        "summary": "Get Signal Gaps",
+        "description": "Report heart rate and MET silence per source. All timestamps are UTC.\n\nGaps include nights and repeat across dates. The longest duration counts only the overlap with\n08:00–22:00 local, independent of the listing threshold. Its endpoints describe the full silence.\nA day needs a reading in the preceding seven days and settles at a reading at or beyond 22:00\nor 24 hours after the next midnight. Pending days list only closed gaps.",
+        "operationId": "get_signal_gaps_api_v1_users__user_id__summaries_signal_gaps_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
+          },
+          {
+            "name": "start_date",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "description": "First local date, inclusive",
+              "title": "Start Date"
+            },
+            "description": "First local date, inclusive"
+          },
+          {
+            "name": "end_date",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "description": "Last local date, inclusive (31 days maximum)",
+              "title": "End Date"
+            },
+            "description": "Last local date, inclusive (31 days maximum)"
+          },
+          {
+            "name": "min_gap_minutes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1440,
+              "minimum": 30,
+              "description": "Minimum full silence to list",
+              "default": 120,
+              "title": "Min Gap Minutes"
+            },
+            "description": "Minimum full silence to list"
+          },
+          {
+            "name": "X-Open-Wearables-API-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignalGapsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationProblem"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Client error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "5XX": {
+            "description": "Server error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/users/{user_id}/summaries/apple-device-totals": {
+      "get": {
+        "tags": [
+          "External: Summaries"
+        ],
+        "summary": "Get Apple Device Totals",
+        "description": "Sum Apple-written steps and walking/running distance samples per local date and device source.\n\nOverlapping samples count as stored. Missing offsets require same-day Oura evidence.\nA missing or potentially incomplete series returns null. Dates with neither total are omitted.",
+        "operationId": "get_apple_device_totals_api_v1_users__user_id__summaries_apple_device_totals_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
+          },
+          {
+            "name": "start_date",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "description": "First local date, inclusive",
+              "title": "Start Date"
+            },
+            "description": "First local date, inclusive"
+          },
+          {
+            "name": "end_date",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "description": "Last local date, inclusive (31 days maximum)",
+              "title": "End Date"
+            },
+            "description": "Last local date, inclusive (31 days maximum)"
+          },
+          {
+            "name": "X-Open-Wearables-API-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppleDeviceTotalsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationProblem"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Client error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "5XX": {
+            "description": "Server error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/users/{user_id}/timeseries": {
       "get": {
         "tags": [
@@ -16855,6 +17085,82 @@
         ],
         "title": "AppRegistrationStatus"
       },
+      "AppleDeviceDay": {
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date",
+            "title": "Date"
+          },
+          "data_source_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Data Source Id"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SourceMetadata"
+          },
+          "device_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Type"
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steps"
+          },
+          "distance_meters": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Distance Meters"
+          }
+        },
+        "type": "object",
+        "required": [
+          "date",
+          "data_source_id",
+          "source",
+          "device_type",
+          "steps",
+          "distance_meters"
+        ],
+        "title": "AppleDeviceDay"
+      },
+      "AppleDeviceTotalsResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/AppleDeviceDay"
+            },
+            "type": "array",
+            "title": "Data"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "AppleDeviceTotalsResponse"
+      },
       "ApplicationCreate": {
         "properties": {
           "name": {
@@ -22771,6 +23077,8 @@
           "number_of_alcoholic_beverages",
           "nike_fuel",
           "hydration",
+          "oura_non_wear_time",
+          "oura_low_battery_alert",
           "throne_gut_health_score",
           "throne_hydration_score",
           "throne_bathroom_habits_score",
@@ -22780,6 +23088,222 @@
         ],
         "title": "SeriesType",
         "description": "All supported time-series metric types."
+      },
+      "SignalGap": {
+        "properties": {
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Start"
+          },
+          "end": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End"
+          },
+          "minutes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minutes"
+          },
+          "last_heart_rate_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Heart Rate At"
+          },
+          "last_met_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Met At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "start",
+          "end",
+          "minutes",
+          "last_heart_rate_at",
+          "last_met_at"
+        ],
+        "title": "SignalGap",
+        "description": "A full silence between coverage and the next reading. An open silence has no end or duration."
+      },
+      "SignalGapDay": {
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date",
+            "title": "Date"
+          },
+          "data_source_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Data Source Id"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SourceMetadata"
+          },
+          "signals": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "heart_rate",
+                "physical_effort"
+              ]
+            },
+            "type": "array",
+            "title": "Signals"
+          },
+          "window_start": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Window Start"
+          },
+          "window_end": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Window End"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "unavailable",
+              "unknown_time_zone",
+              "not_checked",
+              "pending",
+              "complete"
+            ],
+            "title": "Status"
+          },
+          "longest_gap_minutes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Longest Gap Minutes",
+            "description": "Elapsed minutes within the daytime window, only when complete"
+          },
+          "longest_gap_start": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Longest Gap Start"
+          },
+          "longest_gap_end": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Longest Gap End"
+          },
+          "last_reading_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Reading At"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/SignalGap"
+            },
+            "type": "array",
+            "title": "Gaps"
+          }
+        },
+        "type": "object",
+        "required": [
+          "date",
+          "data_source_id",
+          "source",
+          "signals",
+          "window_start",
+          "window_end",
+          "status",
+          "longest_gap_minutes",
+          "longest_gap_start",
+          "longest_gap_end",
+          "last_reading_at",
+          "gaps"
+        ],
+        "title": "SignalGapDay"
+      },
+      "SignalGapsResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/SignalGapDay"
+            },
+            "type": "array",
+            "title": "Data"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "SignalGapsResponse"
       },
       "SignedPart": {
         "properties": {

@@ -348,6 +348,7 @@ class TestOura247ActivityNormalization:
                         "day": "2024-01-15",
                     }
                 ],
+                "non_wear_time": [],
                 "active_time": [],
                 "exercise_time": [],
                 "met": [],

@@ -58,7 +58,7 @@ class OuraSleepJSON(BaseModel):
     efficiency: int | None = None  # 0-100
     latency: int | None = None  # seconds
     light_sleep_duration: int | None = None  # seconds
-    low_battery_alert: bool = False
+    low_battery_alert: bool | None = None
     lowest_heart_rate: int | None = None
     period: int | None = None  # 0=main, 1=rest period
     readiness_score_delta: float | None = None
