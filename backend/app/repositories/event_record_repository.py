@@ -1,9 +1,10 @@
 import contextlib
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
+from itertools import groupby
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -36,6 +37,7 @@ from sqlalchemy.orm import Query, defer, selectinload
 from app.config import settings
 from app.constants.devices_map.device_types import APPLE_SOURCE_APP_PREFIX, is_apple_own_source
 from app.constants.series_types.workout_detail_stats import WORKOUT_DETAIL_STATS
+from app.constants.sleep import NAP_MAX_SLEEP
 from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days
 from app.models import DataSource, EventRecord, EventRecordAggregate, HealthScore, SleepDetails, WorkoutDetails
@@ -1326,6 +1328,29 @@ class EventRecordRepository(
         # fork-provider: coros — session details and physiology follow the wake-date grouping.
         return day, provider, source, None if provider == ProviderName.COROS else model
 
+    @staticmethod
+    def _sleep_summary_source(
+        sources: Iterator[Any],
+        overlapping: dict[tuple[tuple, bool], list[tuple[Any, Fraction]]],
+    ) -> Any:
+        """Keep priority unless the first source has only naps and another has a full night."""
+        first = next(sources)
+        if first.total_duration is not None:
+            return first
+
+        # A short unflagged session (e.g. from Apple) may be another copy of the nap.
+        for source in sources:
+            seconds = source.capped_seconds
+            if mains := overlapping.get((EventRecordRepository._summary_group(source), False)):
+                seconds = Fraction(0)
+                for sleep, share in mains:
+                    span = sleep.end_datetime - sleep.start_datetime
+                    elapsed = Fraction(span // timedelta.resolution, 1_000_000)
+                    seconds += min(sleep.asleep_seconds, elapsed) * share
+            if seconds is not None and seconds >= NAP_MAX_SLEEP.total_seconds():
+                return source
+        return first
+
     def get_sleep_summaries(
         self,
         db_session: DbSession,
@@ -1337,7 +1362,7 @@ class EventRecordRepository(
         ranking: SourceRanking,
         sort_order: str = "asc",
     ) -> list[dict]:
-        """Get daily sleep summaries: per date, the aggregate of its highest-priority source.
+        """Get daily sleep summaries: one source per local wake date.
 
         The source is picked before pagination, so a page holds `limit` dates however many
         sources recorded each night.
@@ -1372,32 +1397,29 @@ class EventRecordRepository(
         same_model = func.min(model) == func.max(model)
         # end fork-provider: coros
 
-        # Build base aggregated query as subquery
+        # Bound the read by distinct dates, keeping every competing source together.
+        # Include the cursor date until we know the winning record id for that date.
+        boundary = decode_cursor(cursor) if cursor else None
+        backwards = boundary is not None and boundary[2] == "prev"
+        ascending = (sort_order == "asc") != backwards
+        order = asc if ascending else desc
+        asleep_seconds = func.coalesce(SleepDetails.sleep_total_duration_minutes * 60, EventRecord.duration_seconds, 0)
+        elapsed = func.extract("epoch", EventRecord.end_datetime - EventRecord.start_datetime)
+
         # Join with SleepDetails to get sleep stage data
         # Cast UUID to text for min() since PostgreSQL doesn't support min() on UUID directly
-        subquery = (
+        grouped = (
             db_session.query(
                 local_sleep_date.label("sleep_date"),
                 # Main sleep times (exclude naps)
                 func.min(case((is_main_sleep, EventRecord.start_datetime), else_=None)).label("min_start_time"),
                 func.max(case((is_main_sleep, EventRecord.end_datetime), else_=None)).label("max_end_time"),
-                # Main sleep duration (exclude naps) — prefer net sleep time over
-                # wall-clock duration.  Oura (and some other providers) store
-                # time_in_bed in duration_seconds; sleep_total_duration_minutes
-                # holds the actual sleep time and should be used when available.
-                func.sum(
-                    case(
-                        (
-                            is_main_sleep,
-                            func.coalesce(
-                                SleepDetails.sleep_total_duration_minutes * 60,
-                                EventRecord.duration_seconds,
-                                0,
-                            ),
-                        ),
-                        else_=0,
-                    )
-                ).label("total_duration"),
+                # Net sleep when available, otherwise the recorded duration. SUM stays
+                # NULL for naps alone, distinct from a main session reporting zero.
+                func.sum(case((is_main_sleep, asleep_seconds), else_=None)).label("total_duration"),
+                # Only eligibility is capped: a rounded duration can exceed the session window.
+                func.sum(case((is_main_sleep, func.least(asleep_seconds, elapsed)))).label("capped_seconds"),
+                func.dense_rank().over(order_by=order(local_sleep_date)).label("date_rank"),
                 DataSource.provider,
                 DataSource.source,
                 case((same_model, func.max(DataSource.device_model))).label("device_model"),  # fork-provider: coros
@@ -1460,72 +1482,33 @@ class EventRecordRepository(
                 model_group,  # fork-provider: coros
                 type_group,  # fork-provider: coros
             )
-        ).subquery()
-
-        # Build main query from subquery, casting record_id back to UUID
-        record_id_col = cast(subquery.c.record_id_text, SQL_UUID).label("record_id")
-        query = db_session.query(
-            subquery.c.sleep_date,
-            subquery.c.min_start_time,
-            subquery.c.max_end_time,
-            subquery.c.total_duration,
-            subquery.c.provider,
-            subquery.c.source,
-            subquery.c.device_model,
-            subquery.c.device_type,
-            record_id_col,
-            subquery.c.time_in_bed_minutes,
-            subquery.c.deep_minutes,
-            subquery.c.light_minutes,
-            subquery.c.rem_minutes,
-            subquery.c.awake_minutes,
-            subquery.c.efficiency_weighted_sum,
-            subquery.c.efficiency_duration_sum,
-            subquery.c.nap_count,
-            subquery.c.nap_duration,
         )
-        query = query.filter(subquery.c.source_rank == 1)
+        if boundary:
+            cursor_date = boundary[0].date()
+            grouped = grouped.filter(local_sleep_date >= cursor_date if ascending else local_sleep_date <= cursor_date)
 
-        # Handle cursor pagination
-        is_asc = sort_order == "asc"
-        if cursor:
-            cursor_ts, cursor_id, direction = decode_cursor(cursor)
-            cursor_date = cursor_ts.date()
-
-            if direction == "prev":
-                # Backward pagination: get items BEFORE cursor (in sort order)
-                comparison = (
-                    tuple_(subquery.c.sleep_date, record_id_col) < (cursor_date, cursor_id)
-                    if is_asc
-                    else tuple_(subquery.c.sleep_date, record_id_col) > (cursor_date, cursor_id)
-                )
-                # Reverse sort order for backward pagination
-                backward_order = desc if is_asc else asc
-                query = query.filter(comparison).order_by(
-                    backward_order(subquery.c.sleep_date), backward_order(record_id_col)
-                )
-            else:
-                # Forward pagination: get items AFTER cursor (in sort order)
-                comparison = (
-                    tuple_(subquery.c.sleep_date, record_id_col) > (cursor_date, cursor_id)
-                    if is_asc
-                    else tuple_(subquery.c.sleep_date, record_id_col) < (cursor_date, cursor_id)
-                )
-                order = asc if is_asc else desc
-                query = query.filter(comparison).order_by(order(subquery.c.sleep_date), order(record_id_col))
-        else:
-            # No cursor: first page in requested sort order
-            order = asc if is_asc else desc
-            query = query.order_by(order(subquery.c.sleep_date), order(record_id_col))
-
-        # Limit + 1 to check for has_more
-        results = query.limit(limit + 1).all()
-
-        # Transform results to dict format
-        summaries: list[dict] = []  # fork-provider: coros
+        subquery = grouped.subquery()
+        candidates = (
+            db_session.query(subquery, cast(subquery.c.record_id_text, SQL_UUID).label("record_id"))
+            .filter(subquery.c.date_rank <= limit + 1 + int(boundary is not None))
+            .order_by(subquery.c.date_rank, subquery.c.source_rank)
+            .all()
+        )
         overlapping = self._overlapping_sleep(
-            db_session, user_id, local_sleep_date, [row.sleep_date for row in results[:limit]], self._summary_group
+            db_session, user_id, local_sleep_date, [row.sleep_date for row in candidates], self._summary_group
         )
+        results = []
+        for day, sources in groupby(candidates, key=lambda row: row.sleep_date):
+            winner = self._sleep_summary_source(sources, overlapping)
+            if boundary and day == boundary[0].date():
+                beyond_cursor = winner.record_id > boundary[1] if ascending else winner.record_id < boundary[1]
+                if not beyond_cursor:
+                    continue
+            results.append(winner)
+            if len(results) == limit + 1:
+                break
+
+        summaries: list[dict] = []  # fork-provider: coros
         for row in self._count_overlaps_once(results, overlapping, self._summary_group):
             # Calculate weighted average efficiency
             efficiency_percent = None
@@ -1537,7 +1520,7 @@ class EventRecordRepository(
                     "sleep_date": row.sleep_date,
                     "min_start_time": row.min_start_time,
                     "max_end_time": row.max_end_time,
-                    "total_duration_minutes": sleep_seconds_to_minutes(int(row.total_duration or 0)),
+                    "total_duration_minutes": sleep_seconds_to_minutes(row.total_duration),
                     "provider": row.provider,
                     "source": row.source,
                     "device_model": row.device_model,

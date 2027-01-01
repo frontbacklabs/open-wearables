@@ -14,6 +14,7 @@ from uuid import UUID
 
 from app.config import settings
 from app.constants.sdk_providers import SDK_PROVIDERS
+from app.constants.sleep import NAP_MAX_SLEEP
 from app.database import DbSession
 from app.models import DataSource, EventRecord, SleepDetails
 from app.repositories.data_source_repository import DataSourceRepository
@@ -33,8 +34,6 @@ NAP_INFERRED_PROVIDERS: frozenset[ProviderName] = frozenset(
 )
 # Less sleep than this hardly makes a nap; Oura's minimum too
 NAP_MIN_SLEEP = timedelta(minutes=15)
-# 3 h of sleep or more is never a nap: Oura and Garmin draw the line here, and Apple stages sleep from here on
-NAP_MAX_SLEEP = timedelta(hours=3)
 # Sleep that starts at night belongs to a night, even when it's short
 NAP_START_HOURS = range(6, 20)
 # Without a zone offset the start hour isn't known, so a nap has to be further from the night than a night-time

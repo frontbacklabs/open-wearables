@@ -96,13 +96,13 @@ class SleepSummary(BaseModel):
     duration_minutes: int | None = Field(
         None,
         description=(
-            "Time asleep in the day's main sleep, naps excluded; a session with no stored time asleep "
-            "counts with its start-to-end time"
+            "Time asleep in the day's main sleep, excluding naps. Null when the selected source recorded only "
+            "naps. A main session with no stored time asleep counts with its start-to-end time."
         ),
         example=450,
     )
     total_duration_minutes: int | None = Field(
-        None, description="duration_minutes plus nap_duration_minutes", example=480
+        None, description="Main sleep plus naps, or just nap_duration_minutes on a nap-only day.", example=480
     )
     time_in_bed_minutes: int | None = Field(None, description="Total time in bed excluding naps", example=480)
     sleep_latency_seconds: int | None = Field(
