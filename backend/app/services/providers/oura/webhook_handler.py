@@ -29,6 +29,8 @@ See: https://cloud.ouraring.com/v2/docs#tag/Webhook-Subscription-Routes
 """
 
 import json
+from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 from uuid import uuid4
 
@@ -42,6 +44,7 @@ from app.database import DbSession
 from app.repositories import UserConnectionRepository
 from app.schemas.providers.oura import OuraWebhookNotification
 from app.services.providers.oura.data_247 import Oura247Data
+from app.services.providers.oura.sleep_nights import sleep_day
 from app.services.providers.oura.workouts import OuraWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
@@ -244,7 +247,8 @@ class OuraWebhookHandler(BaseWebhookHandler):
             )
             return {"status": "ignored", "reason": "missing_object_id", "user_id": str(user_id)}
 
-        count = self._dispatch_data_type(db, notification.object_id, notification, user_id, trace_id)
+        with self.data_247.sleep_lock(user_id) if notification.data_type == "sleep" else nullcontext() as renew:
+            count = self._dispatch_data_type(db, notification.object_id, notification, user_id, trace_id, renew)
 
         if count is None:
             logger.info(
@@ -296,6 +300,7 @@ class OuraWebhookHandler(BaseWebhookHandler):
         notification: OuraWebhookNotification,
         user_id: str,
         trace_id: str,
+        renew_lock: Callable[[], None] | None = None,
     ) -> int | None:
         data_type = notification.data_type
 
@@ -331,7 +336,13 @@ class OuraWebhookHandler(BaseWebhookHandler):
 
         match data_type:
             case "sleep":
-                return self.data_247.save_sleep_data(db, user_id, self.data_247.normalize_sleeps(docs, user_id))
+                # Fork (FRO-12124): the notification names one session, and a night is stored from all of its own
+                if day := sleep_day(raw):
+                    docs = self.data_247.get_sleep_nights(db, user_id, day, day, sent=raw)
+                sleeps = self.data_247.normalize_sleeps(docs, user_id)
+                if renew_lock:
+                    renew_lock()
+                return self.data_247.save_sleep_data(db, user_id, sleeps)
             case "daily_sleep":
                 return self.data_247.save_daily_sleep_scores(
                     db, user_id, self.data_247.normalize_daily_sleep_scores(docs, user_id)

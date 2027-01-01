@@ -18,6 +18,7 @@ from redis import RedisError
 from app.config import settings
 from app.constants.celery_tasks import CeleryTask
 from app.database import SessionLocal
+from app.integrations.redis_client import LockBusyError
 from app.schemas.sync_status import SyncStatus
 from app.services import sync_status_service
 from app.services.providers.api_client import rate_limit_retries
@@ -245,6 +246,20 @@ def process_webhook_push(
         result = {"status": "error", "error": REAUTH_REQUIRED, "user_id": str(exc.user_id)}
         _emit_webhook_sync_status(provider_name, result)
         return result
+    except LockBusyError as exc:
+        # Nothing is broken: wait as long as the error says, which outlasts the lock.
+        logger.warning(
+            "Webhook push task waits for a lock",
+            provider=provider_name,
+            trace_id=request_trace_id,
+            provider_user_id=provider_user_id,
+            error=describe_error(exc),
+            attempt=self.request.retries,
+            max_retries=self.max_retries,
+        )
+        if self.request.retries >= self.max_retries:
+            _emit_final_failure(provider_name, handler, provider_user_id, exc)
+        raise self.retry(exc=exc, countdown=exc.retry_after)
     except ProviderError as exc:
         # Non-retriable upstream 4xx (deleted/unqueryable object): ack so the task
         # drops instead of retrying forever. 5xx, 429 and no response fall through to retry.

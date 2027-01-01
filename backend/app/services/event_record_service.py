@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import date, datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID, uuid4
@@ -384,6 +384,66 @@ class EventRecordService(
             self.event_record_detail_repo.bulk_create(db_session, refreshed, detail_type=detail_type, replace=replace)
         return len(inserted)
 
+    def replace_nights(
+        self,
+        db_session: DbSession,
+        user_id: str,
+        nights: Sequence[tuple[EventRecordCreate, EventRecordDetailCreate, Collection[str]]],
+    ) -> list[EventRecord]:
+        """Store whole nights, each with the ids of its sessions, in place of their stored copies.
+
+        A stored copy is a sleep of the same provider that shares time with a night or has the id of one of its
+        sessions. Only for a provider that is the one writer of its sleep, and only for nights built from all their
+        sessions. All in one transaction: nights that share a stored copy belong in one call, so that a failed save
+        cannot lose a part of it. A night already stored under its id is refreshed in place, unless another of the
+        nights takes the exact time it had.
+        """
+        stored: dict[UUID, EventRecord] = {}
+        for record, _, session_ids in nights:
+            rows = self.crud.lock_sleep_in_window(
+                db_session,
+                user_id,
+                self.data_source_repo.provider_of(record).value,
+                record.start_datetime,
+                record.end_datetime,
+                session_ids,
+            )
+            stored |= {row.id: row for row in rows}
+        kept = set()
+        for record, _, _ in nights:
+            taken = {(r.start_datetime, r.end_datetime) for r, _, _ in nights if r is not record}
+            same = [
+                row
+                for row in stored.values()
+                if row.external_id is not None
+                and row.external_id == record.external_id
+                and (row.start_datetime, row.end_datetime) not in taken
+            ]
+            if same:
+                kept.add(min(same, key=lambda row: abs(row.start_datetime - record.start_datetime)).id)
+        ends = {record.end_datetime for record, _, _ in nights}
+        # Every old copy goes before the first write, so none holds the time a night is about to take
+        for row in stored.values():
+            if row.id in kept:
+                continue
+            if row.end_datetime not in ends:
+                self.health_score_repo.drop_provider_sleep_score(db_session, row.data_source_id, row.end_datetime)
+            mark_dirty_days(
+                db_session, local_days(row.data_source_id, row.start_datetime, row.end_datetime, row.zone_offset)
+            )
+            self.crud.delete_flush(db_session, row)
+        written = [
+            self._create_or_merge_sleep_inner(
+                db_session, user_id, record, detail, 0, merge_adjacent=False, night_ends=ends
+            )
+            for record, detail, _ in nights
+        ]
+        db_session.commit()
+        return [
+            self._after_sleep_write(db_session, user_id, record, *result)
+            for (record, _, _), result in zip(nights, written)
+        ]
+
     def create_or_merge_sleep(
         self,
         db_session: DbSession,
@@ -409,6 +469,19 @@ class EventRecordService(
         result, inserted, final_detail = self._create_or_merge_sleep_inner(
             db_session, user_id, record, detail, threshold_minutes, merge_adjacent
         )
+        db_session.commit()
+        return self._after_sleep_write(db_session, user_id, record, result, inserted, final_detail)
+
+    def _after_sleep_write(
+        self,
+        db_session: DbSession,
+        user_id: str,
+        record: EventRecordCreate,
+        result: EventRecord,
+        inserted: bool,
+        final_detail: EventRecordDetailCreate,
+    ) -> EventRecord:
+        """Re-flag the naps around a committed sleep, and announce it when it is new."""
         is_nap = final_detail.is_nap
         if self.reclassify_sleep_naps_after_write(db_session, user_id, result) and result.sleep_detail is not None:
             is_nap = result.sleep_detail.is_nap
@@ -474,7 +547,12 @@ class EventRecordService(
         detail: EventRecordDetailCreate,
         threshold_minutes: int,
         merge_adjacent: bool = True,
+        night_ends: Collection[datetime] = (),
     ) -> tuple[EventRecord, bool, EventRecordDetailCreate]:
+        """`create_or_merge_sleep` without the commit and what follows it.
+
+        The provider score at one of `night_ends` stays: a night stored in the same transaction ends there.
+        """
         adjacent = None
         if record.external_id is not None:
             adjacent = self.crud.find_sleep_by_external_id(
@@ -515,7 +593,7 @@ class EventRecordService(
                     nested.rollback()
                     db_session.refresh(adjacent)
                     return adjacent, False, detail
-                if adjacent.end_datetime != old_end:
+                if adjacent.end_datetime != old_end and old_end not in night_ends:
                     # Its provider score sits at the old end, which a shortened night leaves outside its window.
                     self.health_score_repo.drop_provider_sleep_score(db_session, adjacent.data_source_id, old_end)
                 self._widen_sleep_coverage(db_session, adjacent)
@@ -538,7 +616,6 @@ class EventRecordService(
                     detail.model_copy(update={"record_id": adjacent.id}),
                     detail_type=EventCategory.SLEEP,
                 )
-                db_session.commit()
                 return adjacent, False, detail
 
             adj_detail: SleepDetails | None = adjacent.sleep_detail
@@ -720,7 +797,6 @@ class EventRecordService(
                     detail.model_copy(update={"record_id": adjacent.id, **merged_detail_fields}),
                     detail_type=EventCategory.SLEEP,
                 )
-                db_session.commit()
                 return adjacent, False, detail
 
             record = record.model_copy(
@@ -742,7 +818,6 @@ class EventRecordService(
                     detail.model_copy(update={"record_id": adjacent.id, **merged_detail_fields}),
                     detail_type=EventCategory.SLEEP,
                 )
-                db_session.commit()
                 return adjacent, False, detail
 
             merged_final_detail = detail.model_copy(update={"record_id": created_record.id, **merged_detail_fields})
@@ -755,7 +830,6 @@ class EventRecordService(
             # its record; they move to the merged night, where the next segment's values combine with them.
             self.aggregate_repo.move_record(db_session, adjacent.id, created_record.id)
             self.crud.delete_flush(db_session, adjacent)
-            db_session.commit()
             return created_record, True, merged_final_detail
 
         created_record = self.crud.create_and_flush(db_session, record)
@@ -765,14 +839,12 @@ class EventRecordService(
             created_record.external_id = record.external_id
             self.event_record_detail_repo.delete_by_record_id(db_session, created_record.id, EventCategory.SLEEP)
             self.event_record_detail_repo.create_and_flush(db_session, new_detail, detail_type=EventCategory.SLEEP)
-            db_session.commit()
             return created_record, False, new_detail
         self.event_record_detail_repo.create_and_flush(
             db_session,
             new_detail,
             detail_type=EventCategory.SLEEP,
         )
-        db_session.commit()
         return created_record, True, new_detail
 
     @staticmethod

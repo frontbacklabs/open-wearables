@@ -16,6 +16,7 @@ from psycopg.errors import CheckViolation, ForeignKeyViolation, NotNullViolation
 from sqlalchemy.exc import IntegrityError
 
 import app.integrations.celery.tasks.webhook_push_task as task
+from app.integrations.redis_client import LockBusyError
 from app.models import UserConnection
 from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.sync_status import SyncStatus
@@ -225,6 +226,30 @@ def test_batch_results_skip_malformed_entries(user_id: str) -> None:
         task._emit_webhook_sync_status("google_health", result)
     assert len(calls) == 1
     assert calls[0]["status"] == SyncStatus.SUCCESS
+
+
+@pytest.mark.parametrize(("retries", "expect_failed"), [(0, False), (3, True)])
+def test_a_busy_lock_is_retried_after_its_own_delay(retries: int, expect_failed: bool, user_id: str) -> None:
+    calls, fake = _capture()
+    handler = create_autospec(BaseWebhookHandler, instance=True)
+    handler.extract_user_id.return_value = "provider-user"
+    handler.process_payload.side_effect = LockBusyError("busy", retry_after=180)
+    handler.find_connection.return_value = UserConnection(user_id=user_id)
+    task.process_webhook_push.push_request(retries=retries)
+    try:
+        with (
+            patch.object(task, "ProviderFactory", autospec=True) as factory,
+            patch.object(task, "SessionLocal", autospec=True),
+            patch.object(task.process_webhook_push, "retry", autospec=True, side_effect=Retry()) as retry,
+            patch.object(task.sync_status_service, "emit_webhook_delivered", autospec=True, side_effect=fake),
+        ):
+            factory.return_value.get_provider.return_value.webhooks = handler
+            with pytest.raises(Retry):
+                task.process_webhook_push.run("oura", {}, "trace-1")
+    finally:
+        task.process_webhook_push.pop_request()
+    assert retry.call_args.kwargs["countdown"] == 180
+    assert [call["status"] for call in calls] == [SyncStatus.FAILED] * expect_failed
 
 
 def _run_with_failing_handler(exc: Exception) -> dict[str, Any]:

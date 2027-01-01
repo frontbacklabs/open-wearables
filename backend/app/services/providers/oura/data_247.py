@@ -1,21 +1,31 @@
 """Oura Ring 247 Data implementation for sleep, readiness, heart rate, activity, and SpO2."""
 
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import groupby
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
+
+from redis.exceptions import LockNotOwnedError
 
 from app.config import settings
 from app.constants.series_types.oura.sleep_phase import SLEEP_PHASE_MAP
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
+from app.integrations.redis_client import LockBusyError, get_redis_client
 from app.models import EventRecord
 from app.repositories import EventRecordRepository, UserConnectionRepository
 from app.repositories.data_point_series_repository import WriteCounts
-from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName, SeriesType, daily_total_flag
+from app.schemas.enums import (
+    EventCategory,
+    HealthScoreCategory,
+    ProviderName,
+    SeriesType,
+    daily_total_flag,
+    get_series_type_id,
+)
 from app.schemas.model_crud.activities import (
     CalendarPeriod,
     EventRecordCreate,
@@ -43,6 +53,16 @@ from app.services.providers.oura.coverage import (
     SLEEP_INTERVAL_SERIES,
     SLEEP_SCALAR_SERIES,
 )
+from app.services.providers.oura.sleep_nights import (
+    StoredSleep,
+    as_datetime,
+    group_nights,
+    merge_night,
+    night_vitals,
+    nights_to_store_together,
+    session_ids,
+    sessions_of_nights_on,
+)
 from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
@@ -54,6 +74,8 @@ from app.utils.logging_setup import describe_error
 from app.utils.structured_logging import LogContext, get_logger
 
 logger = get_logger(__name__)
+
+SLEEP_LOCK_RETRY_SECONDS = 180
 
 
 class Oura247Data(Base247DataTemplate):
@@ -97,6 +119,7 @@ class Oura247Data(Base247DataTemplate):
         user_id: str,
         endpoint: str,
         params: dict[str, Any],
+        allow_partial: bool = True,
     ) -> list[dict[str, Any]]:
         """Generic paginator for Oura API endpoints that return {data: [...], next_token: ...}."""
         all_data: list[dict[str, Any]] = []
@@ -132,7 +155,7 @@ class Oura247Data(Base247DataTemplate):
                     error=describe_error(e),
                     user_id=str(user_id),
                 )
-                if all_data:
+                if all_data and allow_partial:
                     logger.warning(
                         "Returning partial data due to error",
                         action="oura_api_partial_data",
@@ -627,12 +650,71 @@ class Oura247Data(Base247DataTemplate):
         start_time: datetime,
         end_time: datetime,
     ) -> list[dict[str, Any]]:
-        """Fetch sleep data from Oura API."""
-        params = {
-            "start_date": start_time.strftime("%Y-%m-%d"),
-            "end_date": end_time.strftime("%Y-%m-%dT23:59:59"),
-        }
-        return self._paginate(db, user_id, "/v2/usercollection/sleep", params)
+        """Fetch the nights with a session on one of these days, each with all its sessions."""
+        return self.get_sleep_nights(db, user_id, start_time, end_time)
+
+    @contextmanager
+    def sleep_lock(self, user_id: str) -> Generator[Callable[[], None]]:
+        """Held from the fetch to the save, so that an older list is not stored over the nights of a newer one.
+
+        Call what it yields right before the save: it renews the lock, or raises if a slow fetch outlasted it.
+        One holder, even a killed one, keeps the lock for at most twice its timeout, and a webhook retries longer.
+        """
+        lock = get_redis_client().lock(f"oura:sleep:{user_id}", timeout=300, blocking_timeout=30)
+        if not lock.acquire():
+            raise LockBusyError("Another worker is storing this user's Oura sleep", SLEEP_LOCK_RETRY_SECONDS)
+
+        def renew() -> None:
+            try:
+                lock.reacquire()
+            except LockNotOwnedError as e:
+                raise LockBusyError("The Oura sleep fetch outlasted its lock", SLEEP_LOCK_RETRY_SECONDS) from e
+
+        try:
+            yield renew
+        finally:
+            with suppress(LockNotOwnedError):  # It expired, with nothing left to release
+                lock.release()
+
+    def _sync_sleep(self, db: DbSession, user_id: str, start_time: datetime, end_time: datetime) -> int:
+        with self.sleep_lock(user_id) as renew:
+            sleeps = self.normalize_sleeps(self.get_sleep_data(db, user_id, start_time, end_time), user_id)
+            renew()
+            return self.save_sleep_data(db, user_id, sleeps)
+
+    def get_sleep_nights(
+        self,
+        db: DbSession,
+        user_id: str,
+        start_time: datetime,
+        end_time: datetime,
+        sent: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """`get_sleep_data`, with `sent` in place of the list's copy of that session, because the list can lag.
+
+        Two more days on each side make the nights whole, and the other nights of a stored sleep they replace. A
+        list that breaks off is an error, because storing a night replaces its stored copy.
+        """
+        start, end = start_time - timedelta(days=2), end_time + timedelta(days=2)
+        params = {"start_date": start.strftime("%Y-%m-%d"), "end_date": end.strftime("%Y-%m-%dT23:59:59")}
+        raw = self._paginate(db, user_id, "/v2/usercollection/sleep", params, allow_partial=False)
+        if sent:
+            raw = [*(item for item in raw if item.get("id") != sent.get("id")), sent]
+        # A day's sleep can start the day before, and local days are up to 14 hours from UTC
+        stored = self._stored_sleeps(
+            db,
+            user_id,
+            start - timedelta(days=2),
+            end + timedelta(days=2),
+            [str(item["id"]) for item in raw if item.get("id")],
+        )
+        return sessions_of_nights_on(raw, start_time.date(), end_time.date(), settings.sleep_end_gap_minutes, stored)
+
+    def _stored_sleeps(
+        self, db: DbSession, user_id: str, start: datetime, end: datetime, session_ids: list[str]
+    ) -> list[StoredSleep]:
+        rows = event_record_service.crud.sleep_in_window(db, user_id, self.provider_name, start, end, session_ids)
+        return [(row.start_datetime, row.end_datetime, row.external_id) for row in rows]
 
     def _extract_sleep_stages(
         self, hypnogram: str | None, epoch_seconds: int, sleep_start: str | None
@@ -736,26 +818,12 @@ class Oura247Data(Base247DataTemplate):
         """Save normalized sleep data to database as EventRecord with SleepDetails."""
         provider_user_id, trace_id = log_ctx or LogContext()
         count = 0
+        sessions: dict[UUID, tuple[EventRecordCreate, EventRecordDetailCreate]] = {}
         for normalized_sleep in normalized_items:
             sleep_id = normalized_sleep["id"]
 
-            start_dt = None
-            end_dt = None
+            start_dt, end_dt = (as_datetime(normalized_sleep.get(key)) for key in ("start_time", "end_time"))
             zone_offset = None
-            if normalized_sleep.get("start_time"):
-                start_time = normalized_sleep["start_time"]
-                if isinstance(start_time, str):
-                    start_dt = datetime.fromisoformat(start_time.replace("Z", "+00:00"))
-                elif isinstance(start_time, datetime):
-                    start_dt = start_time
-
-            if normalized_sleep.get("end_time"):
-                end_time = normalized_sleep["end_time"]
-                if isinstance(end_time, str):
-                    end_dt = datetime.fromisoformat(end_time.replace("Z", "+00:00"))
-                elif isinstance(end_time, datetime):
-                    end_dt = end_time
-
             if not start_dt or not end_dt:
                 logger.warning(
                     "Skipping sleep record: missing start/end time",
@@ -814,24 +882,43 @@ class Oura247Data(Base247DataTemplate):
                 sleep_stages=normalized_sleep.get("stage_timestamps", []),
             )
 
-            sleep_record_id = None
+            sessions[sleep_id] = (record, detail)
+
+        stored_ids: dict[UUID, UUID] = {}
+        nights = group_nights(list(sessions.values()), settings.sleep_end_gap_minutes)
+        stored = (
+            self._stored_sleeps(
+                db,
+                user_id,
+                min(record.start_datetime for record, _ in sessions.values()),
+                max(record.end_datetime for record, _ in sessions.values()),
+                session_ids(list(sessions.values())),
+            )
+            if sessions
+            else []
+        )
+        for batch in nights_to_store_together(nights, stored):
+            merged = [(*merge_night(night), session_ids(night)) for night in batch]
             try:
-                stored = event_record_service.create_or_merge_sleep(
-                    db, user_id, record, detail, settings.sleep_end_gap_minutes
-                )
-                sleep_record_id = stored.id
-                count += 1
+                rows = event_record_service.replace_nights(db, user_id, merged)
+                stored_ids |= {session.id: row.id for night, row in zip(batch, rows) for session, _ in night}
+                count += sum(len(night) for night in batch)
             except Exception as e:
                 db.rollback()
                 logger.error(
                     "Error saving sleep record",
                     action="oura_sleep_save_error",
-                    sleep_id=str(sleep_id),
+                    sleep_id=", ".join(str(record.id) for record, _, _ in merged),
                     error=describe_error(e),
                     user_id=str(user_id),
                     provider_user_id=provider_user_id,
                     trace_id=trace_id,
                 )
+
+        for normalized_sleep in normalized_items:
+            sleep_id = normalized_sleep["id"]
+            if sleep_id not in sessions:
+                continue
 
             hr: OuraIntervalData | None = normalized_sleep.get("heart_rate")
             hrv: OuraIntervalData | None = normalized_sleep.get("hrv")
@@ -874,38 +961,46 @@ class Oura247Data(Base247DataTemplate):
                         trace_id=trace_id,
                     )
 
-            if start_dt is not None:
-                for raw_key, series_type in SLEEP_SCALAR_SERIES.items():
-                    scalar_value = normalized_sleep.get(raw_key)
-                    if scalar_value is None:
-                        continue
-                    try:
+        by_id = {item["id"]: item for item in normalized_items}
+        for night in nights:
+            first = night[0][0]
+            sleep_record_id = stored_ids.get(first.id)
+            vitals = night_vitals([(by_id[record.id], record, detail) for record, detail in night])
+            for raw_key, series_type in SLEEP_SCALAR_SERIES.items():
+                value = vitals[raw_key]
+                try:
+                    if value is not None:
                         timeseries_service.bulk_create_samples(
                             db,
                             [
                                 TimeSeriesSampleCreate(
                                     user_id=user_id,
                                     source=self.provider_name,
-                                    recorded_at=start_dt,
-                                    zone_offset=zone_offset,
-                                    value=Decimal(str(scalar_value)),
+                                    recorded_at=first.start_datetime,
+                                    zone_offset=first.zone_offset,
+                                    value=value,
                                     series_type=series_type,
                                     session=SessionValue(record_id=sleep_record_id) if sleep_record_id else None,
                                 )
                             ],
                         )
-                        db.commit()
-                    except Exception as e:
-                        logger.warning(
-                            "Failed to save sleep scalar series",
-                            action=f"oura_{series_type.value}_save_error",
-                            series_type=series_type.value,
-                            sleep_id=str(sleep_id),
-                            error=describe_error(e),
-                            user_id=str(user_id),
-                            provider_user_id=provider_user_id,
-                            trace_id=trace_id,
+                    elif sleep_record_id:
+                        # The night was refreshed in place, and the session the stored value came from is gone
+                        timeseries_service.crud.event_aggregate_repo.drop_provider_value(
+                            db, sleep_record_id, get_series_type_id(series_type)
                         )
+                    db.commit()
+                except Exception as e:
+                    logger.warning(
+                        "Failed to save sleep scalar series",
+                        action=f"oura_{series_type.value}_save_error",
+                        series_type=series_type.value,
+                        sleep_id=str(first.id),
+                        error=describe_error(e),
+                        user_id=str(user_id),
+                        provider_user_id=provider_user_id,
+                        trace_id=trace_id,
+                    )
 
         return count
 
@@ -1331,9 +1426,7 @@ class Oura247Data(Base247DataTemplate):
                 user_id,
                 self.normalize_readiness(self.get_readiness_data(db, user_id, start_time, end_time), user_id),
             ),
-            "sleep": lambda: self.save_sleep_data(
-                db, user_id, self.normalize_sleeps(self.get_sleep_data(db, user_id, start_time, end_time), user_id)
-            ),
+            "sleep": lambda: self._sync_sleep(db, user_id, start_time, end_time),
             "sleep_score": lambda: self.save_daily_sleep_scores(
                 db,
                 user_id,

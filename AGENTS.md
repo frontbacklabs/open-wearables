@@ -559,6 +559,20 @@ fork divergence.
     277 leaves an active connection with no durable explanation when live runs
     are ephemeral. Candidate for upstreaming.
 40. Upstream anonymous telemetry is off in our deployment (TELEMETRY_ENABLED=false in buildspec SHARED_ENVIRONMENT): it sends usage data to openwearables.io and its exact series_sample count exceeds our statement_timeout (Backend Engineer, FRO-8646).
+55. **An Oura night is stored whole (FRO-12124).** Oura can re-send a night under new ids or
+    cut at other times, and a stored night holds several sessions, so no single session shows
+    which stored time it replaces. Keep `sleep_nights.py` in the Oura provider, the two days
+    on each side, the stored sleeps and `allow_partial=False` in Oura's `get_sleep_nights`, its
+    call for `sleep` in the Oura webhook handler, and `replace_nights` in `event_record_service.py`:
+    every save builds the night from all its sessions and replaces the stored rows it shares time
+    or a session id with, and nights that share a stored row are saved in one transaction.
+    Keep `sleep_lock` around the fetch and the save, in the webhook handler and in `_sync_sleep`:
+    a list fetched earlier must not be stored over a later one. Both call what it yields right
+    before the save, which fails if the fetch outlasted the lock. Its error is a `LockBusyError`,
+    which the webhook task retries after the error's own delay, for longer than one holder can keep
+    the lock. redis' `LockError` is a `ValueError`, which the task does not retry. Without
+    this every sync appends the stages again. Only for a provider that is the one writer of its
+    sleep. Candidate for upstreaming.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
     `f09130aa1201`. Its composite FK follows sample rekeys and cascades all
