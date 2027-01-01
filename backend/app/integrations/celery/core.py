@@ -291,6 +291,14 @@ def create_celery() -> Celery:
             "args": (),
             "kwargs": {},
         },
+        # Fork. TODO: Remove after ~2027-05-01, with the task. Picks a lost run up again; once the repair is done it
+        # only deletes the saved copies older than 30 days.
+        "repair-series-aggregates": {
+            "task": CeleryTask.REPAIR_SERIES_AGGREGATES,
+            "schedule": crontab(minute="*/15"),
+            "args": (),
+            "kwargs": {},
+        },
         # Safety net: picks the one-off aggregate backfill up again if a run was lost; a no-op once it is done.
         "run-aggregate-backfill": {
             "task": CeleryTask.RUN_AGGREGATE_BACKFILL,

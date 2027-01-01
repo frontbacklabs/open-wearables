@@ -216,6 +216,13 @@ uv run python scripts/data_migrations/repair_condensed_series.py \
     || echo "Warning: HealthKit condensed series repair not queued — will retry on next startup."
 
 # TODO: Remove this after ~2027-05-01 once all deployments have migrated.
+# Queues the repair of daily totals that kept samples which had moved to another local day: it runs in
+# Celery and saves a copy of every row it changes. Queued until done (data_migration).
+echo 'Queueing daily totals repair...'
+uv run python scripts/data_migrations/repair_series_aggregates.py \
+    || echo "Warning: daily totals repair not queued — beat queues it within 15 minutes."
+
+# TODO: Remove this after ~2027-05-01 once all deployments have migrated.
 # Deletes workouts re-delivered with revised times that were stored twice under one external_id, keeping
 # the newest copy of each overlapping set. Runs once per instance (data_migration).
 echo 'Running workout external_id dedupe...'

@@ -168,6 +168,17 @@ class SeriesRollupRepository:
             changed.update(self._roll_up_sessions(db_session, session_sources, lo, hi, frozen_before))
         return changed
 
+    def recalculate_days(self, db_session: DbSession, source_id: UUID, days: Iterable[date]) -> set[date]:
+        """Recompute the source's day rows only, never its sessions', for the one-off repair of day rows (fork).
+
+        The caller holds the locks of a rollup and leaves out the days retention has emptied."""
+        changed: set[date] = set()
+        for run in _runs(sorted(set(days))):
+            lo = utc_midnight(run[0]) - OFFSET_REACH
+            hi = utc_midnight(run[-1]) + timedelta(days=1) + OFFSET_REACH
+            changed.update(self._roll_up_days(db_session, source_id, run, lo, hi, None))
+        return changed
+
     @staticmethod
     def _lock_mutable_source(db_session: DbSession, source_id: UUID) -> list[UUID]:  # fork-provider: coros
         owner = db_session.execute(

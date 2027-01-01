@@ -26,6 +26,7 @@ LOCK_TIMEOUT = "5s"
 _CHILD_TABLES = (
     "event_record",
     "series_aggregate",
+    "series_aggregate_repair",
     "data_point_series_archive",
     "series_sample_backup",
     "health_score",

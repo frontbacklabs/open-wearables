@@ -49,7 +49,7 @@ RECONCILE_DAYS_KEY = "series_reconcile:queue"
 
 # One rollup at a time, whoever runs it: two rolling up the same day would leave whichever read its samples first.
 LOCK_KEY = "series_rollup:lock"
-# Longer than any holder may run, so a killed worker cannot hold the lock for good.
+# Longer than any holder may run without extending it, so a killed worker cannot hold the lock for good.
 _LOCK_TTL_SECONDS = 400
 
 # ZPOPMAX and the hand-over to the in-progress set in one step, so a kill between the two cannot lose a day.
@@ -155,6 +155,11 @@ _queue_reads = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rollup-queu
 def take_lock() -> str | None:
     """The token that releases the lock, or None while another rollup holds it."""
     return redis_lock.acquire(LOCK_KEY, _LOCK_TTL_SECONDS)
+
+
+def extend_lock(token: str) -> bool:
+    """Start the lock's time again (fork); False once it has expired or another rollup holds it."""
+    return redis_lock.extend(LOCK_KEY, token, _LOCK_TTL_SECONDS)
 
 
 def release_lock(token: str) -> None:

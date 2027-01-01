@@ -32,6 +32,7 @@ from app.models import (
     HealthScore,
     SampleOwner,
     SeriesAggregate,
+    SeriesAggregateRepair,
     SeriesSample,
     SeriesSampleBackup,
     User,
@@ -91,6 +92,7 @@ CHILDREN = (
     WorkoutDetails,
     EventRecordAggregate,
     SeriesAggregate,
+    SeriesAggregateRepair,
     DataPointSeriesArchive,
     SeriesSampleBackup,
     HealthScore,
@@ -169,6 +171,7 @@ def seed_source(user: User, provider: str, **identity: Any) -> UUID:
             WorkoutDetails(record_id=workout.id),
             SampleOwner(**key, recorded_at=START, owner_id="session"),
             SeriesSampleBackup(**key, id=uuid4(), recorded_at=START, value=60),
+            SeriesAggregateRepair(**key, id=uuid4(), local_day=START.date(), before={"count": 1}),
             EventRecordAggregate(
                 id=uuid4(),
                 record_id=workout.id,

@@ -20,9 +20,11 @@ version: 0.2
 # It decrypts every stored provider token and ends on f11911aa1228. Run it with the
 # code that is being rolled back and the containers stopped, then start the older image.
 # The target is <branch>@<revision>: it undoes only the upstream branch that holds the
-# encryption migration 7045b6620672. The other targets do not work here: f11911aa1228
-# undoes only the merge revision f11911bb1228 and leaves the tokens encrypted, and -1
-# fails with "Ambiguous walk" while the head is a merge revision.
+# encryption migration 7045b6620672 and everything after it. The other targets do not
+# work here: f11911aa1228 leaves the tokens encrypted, and so does -1, which undoes only
+# the newest migration or fails with "Ambiguous walk" on a merge revision.
+# It also drops series_aggregate_repair, the only copies that can undo the daily total
+# repair (AGENTS.md rule 51). To undo that repair, run its --restore before this.
 #
 # MIGRATION_DIRECTION (upgrade|downgrade) and MIGRATION_TARGET (any alembic
 # revision: head, <rev-id>, <branch>@<rev-id>, base) are project environment

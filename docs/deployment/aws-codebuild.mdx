@@ -69,11 +69,13 @@ aws codebuild start-build --project-name open-wearables-migrate \
     name=MIGRATION_TARGET,value=<rev-id>
 ```
 
-`MIGRATION_TARGET` accepts any Alembic revision (`head`, `<rev-id>`, `<branch>@<rev-id>`, `base`). A downgrade has to name one. Don't use `-1`: it fails with "Ambiguous walk" while the head is a merge revision, which is usual after an upstream sync. Downgrades are **manual only** — the deploy pipeline never runs them.
+`MIGRATION_TARGET` accepts any Alembic revision (`head`, `<rev-id>`, `<branch>@<rev-id>`, `base`). A downgrade has to name one. Don't use `-1`: it undoes only the newest migration, and fails with "Ambiguous walk" while the head is a merge revision, which is usual after an upstream sync. Downgrades are **manual only** — the deploy pipeline never runs them.
 
 ### Roll back to a release from before the provider token encryption
 
-An older image can't read encrypted provider tokens: it sends them to the providers as they are, and the connections are revoked. It also doesn't know the short id columns. So undo the migrations before you start it:
+An older image can't read encrypted provider tokens: it sends them to the providers as they are, and the connections are revoked. It also doesn't know the short id columns. So undo the migrations before you start it.
+
+This downgrade also drops `series_aggregate_repair`, the only copies that can undo the daily total repair. The corrected totals stay. If the repair has to be undone too, do that first, while the app still runs: `scripts/data_migrations/repair_series_aggregates.py --restore`.
 
 1. Stop the backend, worker and beat services, also in the first 7 days after the upgrade, when the tokens are still plaintext.
 2. Run the downgrade with the code that is being rolled back (`--source-version <its commit>`) and the same `SECRET_KEY`:
@@ -88,7 +90,7 @@ An older image can't read encrypted provider tokens: it sends them to the provid
 
 3. Check that the build ends on `f11911aa1228`, then start the older image.
 
-Don't use `f11911aa1228` as the target: that build succeeds but leaves the tokens encrypted.
+Don't use `f11911aa1228` or `-1` as the target: that build can succeed but leaves the tokens encrypted.
 
 ## Failure behavior
 
