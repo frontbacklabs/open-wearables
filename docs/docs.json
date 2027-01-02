@@ -177,6 +177,7 @@
               "dev-guides/integration-guide",
               "dev-guides/how-to-add-new-provider",
               "dev-guides/data-migrations",
+              "dev-guides/oura-sleep-repair",
               "dev-guides/ngrok-setup"
             ]
           },

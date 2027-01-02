@@ -1,0 +1,195 @@
+---
+title: "Repair a historical Oura night"
+description: "Preview one explicitly scoped replacement, approve its exact counts and retain an encrypted undo receipt."
+---
+
+Use this operator command for a stored Oura sleep with repeated stages after a revision.
+Each request covers one account and one connected set of overlapping sleeps. Handle
+unrelated nights in separate requests. Run from `backend` with the application's
+PostgreSQL configuration and access to the same Redis instance as the sleep writers.
+Keep the same code revision and database through undo.
+
+## Prepare a private request
+
+Use a dedicated operator account and a fresh, durable directory outside the checkout.
+Set `OW_REPAIR_DIR` to its absolute path. Use mode `0700` for the directory and
+`0600` for `request.json`, owned by the operator. Use regular single-link files.
+Keep inputs, inventories, approvals and receipts off shared logs and tickets. Disable shell tracing.
+
+## Discover the current sessions
+
+When the current Oura keys are unknown, put only a `selection` object in
+`request.json`. Supply the first four fields below and the stored event key.
+Use the internal event UUID even if Oura has changed the session key.
+The command accepts identifiers only through the private request.
+
+| Field | Required value |
+| --- | --- |
+| `user_id` | One exact string account key |
+| `connection_id` | UUID of its active Oura grant with an unexpired token and confirmed provider identity |
+| `source_id` | UUID of its sole Oura source created at or after that grant. See the ownership rules below. |
+| `days` | One to seven unique ISO wake dates within seven calendar days, ending at least three UTC dates ago |
+| `event_id` | UUID of one stored sleep on that source within the selected wake dates |
+
+Run `uv run python -m scripts.oura_sleep_repair --discover`. Discovery checks the
+grant and stored record in a read-only transaction, verifies Oura identity and
+reads paginated sleep by GET with two surrounding dates on each side. It rechecks
+ownership and stored state in a second read-only transaction after the fetch.
+The surrounding dates help detect neighbors and constituent sessions. They grant
+no additional scope. No token refresh or source metadata update occurs.
+
+All modes require complete pages, unique keys, known session types and ordered
+timestamps with UTC offsets. A `rest` or `deleted` row, or a row whose Oura day
+differs from its local end date, can be excluded from grouping only when its key
+is unrelated and its interval is separate from the selected night. The check
+includes the stored window even when the target is absent. It follows chains of
+sessions within the configured sleep gap on either side. An overlap, possible
+join or matching key stops the operation. The approval still binds the fetched
+padding, so a later change there can invalidate apply or undo.
+
+Standard output contains counts and a fixed reason. Use a fresh directory for
+each discovery. For a complete match the command exclusively creates
+`candidates.json` with mode `0600`. This is a private plaintext inventory on
+operator-controlled storage. Inspect it privately and discard it after review.
+
+- `unchanged` means the stored night already matches. Stop.
+- `candidate_replacement` means the proposed whole night differs. Review
+  `sessions`, the `stored` and `proposed` windows, and `provenance` in the file.
+- `absent` means the completed fetch has no matching night. Stop. Absence never
+  authorizes deletion.
+- Exit one with `skipped` and a reason such as `partial_fetch`, `incomplete_stages`,
+  `uncovered_stage` or `unlisted_record` means stop. Discovery excludes unrelated
+  nights and refuses to include another stored event, even for an overlapping pair.
+  Retrieve a complete, independently verified inventory for such a pair before preview.
+
+### Check ownership
+
+The provider identity must match the sole active grant for that Oura account.
+A non-null source link must point to the selected grant. A normal Oura writer can
+leave the link null. Discovery accepts the canonical Oura source without device
+or app overrides and reports `unverified_provenance` equal to one in this case.
+An inventory establishes neither approval nor write authority.
+
+For an unlinked source, preview, apply and undo require a single stored event and
+a single fresh session with the **same surviving provider key and exact interval**.
+Only an in-place refresh qualifies. Both source and event must have been created
+at or after the grant's last material update. A later token rotation can be
+indistinguishable from a reconnect, so even a valid rotation can block this path.
+A new key alone, an adjacent matching key, a moved interval, a split or a merged
+pair lacks the required proof. Stop on `unverified_provenance` or
+`ambiguous_grant_history`. Leave the source link untouched.
+
+## Construct the exact allowlist
+
+Create a separate private request containing only `scope`. Copy the verified
+`user_id`, `connection_id`, `source_id` and `days`. Omit `event_id`. Add the
+following fields after reviewing the inventory. Discovery leaves the request
+untouched and never supplies approval.
+
+| Field | Required value |
+| --- | --- |
+| `windows` | One to sixteen unique pairs of ISO timestamps with offsets. Include every old and proposed whole-night start and end, including each side of a split. Each span is at most two days. |
+| `sessions` | One to sixteen unique current Oura session keys, including every constituent of each selected night |
+
+## Preview and approve
+
+Run `uv run python -m scripts.oura_sleep_repair` or add `--dry-run`.
+Preview uses a read-only repeatable-read transaction. It reads identity and paginated
+sleep with two days on each side, without refreshing credentials. The CLI discards
+the provider's interval arrays. It reads existing samples for the selected source
+and keeps sample rows, day aggregates, sync status and webhooks outside the write set.
+
+Exit zero returns `version`, `counts`, `digest` and an opaque authenticated
+`cursor` checkpoint. Review inserts, updates and
+deletes per table, including cascaded details, aggregates and scores. A zero count
+across all operations means stop. A changed session key can replace an event and
+its children. An unlinked provider sleep score is removed only at an abandoned end.
+The command does not recompute scores or downstream summaries.
+
+The three `event_record_aggregate` counts include both kinds of session values.
+
+- For each proposed window, the normal session statistics use stored samples from
+  start through end inclusive. This covers heart rate, HRV and other stored series.
+  Split windows get separate statistics. A night with no samples and no evidence
+  of missing history can still carry provider values.
+- Oura supplies the lowest heart rate and the sleep-weighted breathing rate across
+  contributing sessions. The same whole-night rules account for overlap. A complete
+  replacement removes a stale scalar if no contributing session supplies it.
+
+Stop on `aggregate_coverage`. The command refuses windows that may intersect
+retention, including the possible range of local sample offsets. It also refuses
+evidence of lost readings, unsupported provider aggregates or an unsafe sample
+schema. It cannot recover purged samples. These checks can block a night near
+the retention boundary even when its own local start date is still available.
+
+For an approved change, copy the complete preview result verbatim into a sibling
+`approval` field beside `scope`. The digest binds the request, grouping configuration,
+source response, account and row generations, neighboring sleeps, sample versions
+across the old and new windows, and planned changes.
+Keep the original approval through undo. A new preview cannot substitute for it.
+
+Use the same application secret and code revision throughout. Version three
+requires a fresh preview for any earlier plan. A routine advance of
+`last_synced_at` is allowed between preview, apply and undo. The checkpoint
+protects the preview minimum and the encrypted receipt records the apply minimum.
+A reset or regression below an observed minimum stops the operation. Each other
+grant column, including creation and update times, identity, status, client,
+scope, expiry and credentials, is bound to the plan. Reauthorization, including
+to the same provider account, invalidates the approval and receipt. Edits to
+the user, source, sleeps or dependencies still invalidate their row versions.
+
+## Apply and verify
+
+<Warning>
+  Keeping the receipt does not guarantee undo. A routine background token
+  refresh invalidates the receipt even for the same Oura account (`wrong_receipt`).
+  Token expiry also blocks undo (`token_unavailable`). Verify immediately after
+  apply and complete any undo before the next refresh or expiry, whichever comes
+  first. Skip apply if you cannot ensure this window. If either event occurs,
+  stop. Never force a restore or reauthorize to bypass the check.
+</Warning>
+
+Inject `OW_REPAIR_KEY` through a protected process environment from a secret store.
+Use an independent Fernet key generated with `cryptography.fernet.Fernet.generate_key()`.
+Keep it recoverable separately from the directory. Never put it on a command line.
+
+Run `uv run python -m scripts.oura_sleep_repair --apply`. Expect `applied` to be true.
+Apply and undo acquire the normal Oura sleep lock, fetch again, verify the grant,
+and hold the rollup lock during the database transaction. On `rollup_busy`,
+recheck the undo window after the current run finishes. The command locks affected
+rows and sample inputs and renews both leases before commit. Apply checks the
+approved plan, writes session values in the same transaction and verifies that
+replanning yields zero changes. It queues no rollup work.
+Before commit it exclusively creates, syncs and authenticates `recovery.fernet`.
+The receipt contains affected PostgreSQL row images, inserted keys and state digests,
+including aggregate inserts on retained events. Sample values stay out of the receipt.
+Immediately repeat the default preview with the same request to check for zero changes.
+
+## Undo and failure handling
+
+Run `uv run python -m scripts.oura_sleep_repair --undo` with the original directory,
+key and request. Expect `undone` to be true. Undo checks the authenticated receipt,
+fresh source and exact post-state, removes inserted keys and restores the prior
+column values and relationships in one transaction. It verifies the restored values
+before commit. PostgreSQL creates new physical row versions during restoration.
+
+Exit one returns `skipped` and a reason for the entire request.
+
+- `lock_or_timeout` covers lock contention, timeouts and PostgreSQL statement
+  cancellation. The command makes one attempt. If the commit outcome is uncertain,
+  stop and verify the current state privately before considering another attempt.
+- For missing coverage, a nap, an unlisted window, incomplete pagination, ambiguous
+  ownership or an inactive grant, stop. Missing data never authorizes removal.
+  Every stored stage and both boundaries need positive source coverage. A split
+  may expose a gap only where no stored stage would be discarded.
+- For `stale_plan`, inspect changes and start with a fresh preview. For
+  `changed_post_state`, `wrong_receipt`, a changed grant or erasure, stop undo.
+  Never force a restore. Even equal-value edits to samples or aggregate rows can
+  invalidate approval or undo.
+- A receipt may survive rollback, and a lost connection around commit can leave
+  the outcome uncertain. Preserve the original files and check the current state
+  privately before any retry. Receipt existence alone cannot establish success.
+  Never overwrite a receipt or reuse a directory for another operation.
+
+Treat the inventory, receipt and request as sensitive account data. Restrict access throughout
+the approved recovery period and remove them and the separate key at expiry or erasure.
