@@ -4,7 +4,7 @@ import json
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -15,15 +15,17 @@ from pytest_mock import MockerFixture
 from sqlalchemy import Engine, delete, event, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.integrations import rollup_queue
 from app.integrations.redis_client import get_redis_client
 from app.models import DataSource, EventRecord, EventRecordAggregate, HealthScore, SleepDetails, User, UserConnection
+from app.models.series_sample import SeriesSample
 from app.schemas.auth import ConnectionStatus
-from app.schemas.enums import ComputedBy, EventCategory, ProviderName
+from app.schemas.enums import ComputedBy, EventCategory, ProviderName, SeriesType, get_series_type_id
 from scripts.oura_sleep_repair import Item, SkipError
 from scripts.oura_sleep_repair import __main__ as cli
 from scripts.oura_sleep_repair.plan import snapshot
-from scripts.oura_sleep_repair.source import Scope
-from scripts.oura_sleep_repair.transaction import execute, preview
+from scripts.oura_sleep_repair.source import Scope, Selection
+from scripts.oura_sleep_repair.transaction import discover, execute, preview
 from tests.factories import HealthScoreFactory, UserConnectionFactory, UserFactory
 from tests.services.test_oura_whole_nights import at, sent
 from tests.utils import RecordingRouter
@@ -142,7 +144,11 @@ def test_preview_and_exact_undo(case: Case, engine: Engine) -> None:
         )
         db.add(
             EventRecordAggregate(
-                id=uuid4(), record_id=case.key, series_type_definition_id=81, count=1, computed_by=ComputedBy.PROVIDER
+                id=uuid4(),
+                record_id=case.key,
+                series_type_definition_id=BREATH,
+                count=1,
+                computed_by=ComputedBy.PROVIDER,
             )
         )
     with db.begin():
@@ -169,6 +175,8 @@ def test_preview_and_exact_undo(case: Case, engine: Engine) -> None:
         "sleep_details_update": 0,
         "health_score_delete": 1,
         "event_record_aggregate_delete": 1,
+        "event_record_aggregate_insert": 0,
+        "event_record_aggregate_update": 0,
     }
     receipt = case.repair(approved)
     assert not any(preview(db, scope)["counts"].values())
@@ -205,7 +213,7 @@ def test_pair_requires_both_windows_and_preserves_score_at_surviving_end(case: C
 
 def test_split_needs_full_stage_coverage_and_explicit_dates(case: Case) -> None:
     db, scope = case.db, case.scope
-    case.items = [session(0, 90), session(300, 480)]
+    case.items = [session(0, 90) | {"average_breath": 15}, session(300, 480) | {"lowest_heart_rate": 50}]
     case.serve()
     scope.windows += [(at(0), at(90)), (at(300), at(480))]
     with pytest.raises(SkipError, match="incomplete_session"):
@@ -214,6 +222,9 @@ def test_split_needs_full_stage_coverage_and_explicit_dates(case: Case) -> None:
     with pytest.raises(SkipError, match="uncovered_stage"):
         preview(db, scope)
     with db.begin():
+        samples(case)
+        db.add(aggregate(case.key, HR, ComputedBy.OPEN_WEARABLES))
+        db.add(aggregate(case.key, BREATH, ComputedBy.PROVIDER))
         db.execute(update(EventRecord).where(EventRecord.id == case.key).values(external_id=case.items[1]["id"]))
         db.execute(
             update(SleepDetails)
@@ -230,6 +241,17 @@ def test_split_needs_full_stage_coverage_and_explicit_dates(case: Case) -> None:
     approved = preview(db, scope)
     assert approved["counts"]["event_record_update"] == approved["counts"]["event_record_insert"] == 1
     receipt = case.repair(approved)
+    with db.begin():
+        state = snapshot(db, scope, False)
+        metrics = {(r.record_id, r.series_type_definition_id): r.avg for r in state.aggregates}
+        first = UUID(receipt["inserted"][0])
+        assert metrics == {
+            (first, BREATH): 15,
+            (first, HR): 60,
+            (case.key, HR): 45,
+            (case.key, HRV): 8,
+            (case.key, RESTING): 50,
+        }
     assert not any(preview(db, scope)["counts"].values())
     execute(db, scope, approved, None, receipt)
     with db.begin():
@@ -320,19 +342,28 @@ def test_stale_plan(case: Case, field: str, engine: Engine) -> None:
     assert case.state() == before
 
 
-@pytest.mark.parametrize("failure", ["lost_lock", "backup", "insert"])
+@pytest.mark.parametrize("failure", ["lost_lock", "rollup_lock", "backup", "insert", "aggregate"])
 def test_failure_rolls_back(case: Case, mocker: MockerFixture, failure: str, engine: Engine) -> None:
     db, scope = case.db, case.scope
+    with db.begin():
+        samples(case)
+        db.add(aggregate(case.key, HR, ComputedBy.OPEN_WEARABLES))
+    case.items[0]["average_breath"] = 15
+    case.serve()
     approved = preview(db, scope)
     before = case.state()
 
     def persist(_receipt: Item) -> None:
+        if failure == "rollup_lock":
+            get_redis_client().delete(rollup_queue.LOCK_KEY)
         if failure == "backup":
             raise OSError
         if failure == "lost_lock":
             get_redis_client().delete(f"oura:sleep:{scope.user_id}")
 
     def fail_insert(_conn: object, _cursor: object, sql: str, *args: object) -> None:
+        if failure == "aggregate" and sql.startswith("INSERT INTO event_record_aggregate"):
+            raise OSError
         if failure == "insert" and sql.startswith("INSERT INTO sleep_details"):
             raise OSError
 
@@ -543,3 +574,238 @@ def test_detail_only_update_and_undo(case: Case) -> None:
     execute(db, scope, approved, None, receipt)
     with db.begin():
         assert snapshot(db, scope, False).images == before
+
+
+HR = get_series_type_id(SeriesType.heart_rate)
+HRV = get_series_type_id(SeriesType.heart_rate_variability_rmssd)
+BREATH = get_series_type_id(SeriesType.respiratory_rate)
+RESTING = get_series_type_id(SeriesType.resting_heart_rate)
+
+
+def samples(case: Case) -> None:
+    for minute, metric, value in [(0, HR, 60), (240, HR, 90), (480, HR, 45), (320, HRV, 8), (481, HRV, 10)]:
+        case.db.add(
+            SeriesSample(
+                data_source_id=case.scope.source_id,
+                recorded_at=at(minute),
+                series_type_definition_id=metric,
+                value=value,
+            )
+        )
+
+
+def aggregate(key: UUID, metric: int, by: ComputedBy) -> EventRecordAggregate:
+    return EventRecordAggregate(
+        id=uuid4(), record_id=key, series_type_definition_id=metric, computed_by=by, avg=99, count=1
+    )
+
+
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("with_samples", [False, True])
+def test_vitals_round_trip(case: Case, keep: bool, with_samples: bool) -> None:
+    db, scope = case.db, case.scope
+    case.items = [
+        session(0, 360) | {"lowest_heart_rate": 55, "average_breath": 14},
+        session(360, 480) | {"lowest_heart_rate": 50, "average_breath": 18},
+    ]
+    case.serve()
+    scope.windows.append((at(60), at(420)))
+    with db.begin():
+        if keep:
+            db.execute(update(EventRecord).where(EventRecord.id == case.key).values(external_id=scope.sessions[0]))
+        duplicate = add(db, scope.source_id, 60, 420)
+        neighbor = add(db, scope.source_id, 1440, 1920)
+        db.add(aggregate(neighbor, HR, ComputedBy.OPEN_WEARABLES))
+        db.add(aggregate(case.key, RESTING, ComputedBy.PROVIDER))
+        db.add(aggregate(duplicate, BREATH, ComputedBy.PROVIDER))
+        db.add(
+            HealthScoreFactory.build(
+                user_id=scope.user_id, provider=ProviderName.OURA, recorded_at=at(420), event_record_id=duplicate
+            )
+        )
+        if with_samples:
+            samples(case)
+            db.add(aggregate(case.key, HR, ComputedBy.OPEN_WEARABLES))
+        db.flush()
+        before = snapshot(db, scope, False)
+    approved = preview(db, scope)
+    receipt = case.repair(approved)
+    key = case.key if keep else UUID(receipt["inserted"][0])
+    with db.begin():
+        after = snapshot(db, scope, False)
+        rows = {r.series_type_definition_id: r for r in after.aggregates if r.record_id == key}
+        assert set(rows) == ({HR, HRV, BREATH, RESTING} if with_samples else {BREATH, RESTING})
+        assert rows[RESTING].avg == 50
+        assert rows[BREATH].avg == 15
+        assert all(rows[m].computed_by == ComputedBy.PROVIDER and rows[m].count == 1 for m in (BREATH, RESTING))
+        if with_samples:
+            hr = rows[HR]
+            assert hr.computed_by == ComputedBy.OPEN_WEARABLES
+            assert (hr.sum, hr.avg, hr.min, hr.max, hr.last, hr.count) == (None, 65, 45, 90, 45, 3)
+            assert rows[HRV].avg == 8
+            assert rows[HRV].count == 1
+        assert not after.scores
+        untouched = next(r for r in after.aggregates if r.record_id == neighbor)
+        name = "event_record_aggregate"
+        assert after.versions[name][str(untouched.id)] == before.versions[name][str(untouched.id)]
+    counts = approved["counts"]
+    updates = (1 + int(with_samples)) if keep else 0
+    assert counts["event_record_aggregate_update"] == updates
+    assert counts["event_record_aggregate_insert"] == len(rows) - updates
+    assert counts["event_record_aggregate_delete"] == 2 + int(with_samples) - updates
+    assert not any(preview(db, scope)["counts"].values())
+    execute(db, scope, approved, None, receipt)
+    with db.begin():
+        assert snapshot(db, scope, False).images == before.images
+
+
+@pytest.mark.parametrize("when", ["apply", "undo", "aggregate"])
+def test_vitals_concurrent_edit(case: Case, when: str) -> None:
+    db, scope = case.db, case.scope
+    with db.begin():
+        samples(case)
+    approved = preview(db, scope)
+    receipt = None if when == "apply" else case.repair(approved)
+    with db.begin():
+        if when == "aggregate":
+            assert receipt
+            db.execute(
+                update(EventRecordAggregate)
+                .where(EventRecordAggregate.record_id == UUID(receipt["inserted"][0]))
+                .values(count=10)
+            )
+        else:
+            # Even identical replacement values carry a new row version.
+            db.execute(
+                update(SeriesSample)
+                .where(SeriesSample.data_source_id == scope.source_id)
+                .values(value=SeriesSample.value)
+            )
+    before = case.state()
+    with pytest.raises(SkipError):
+        execute(db, scope, approved, None if receipt else lambda _: None, receipt)
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("reason", ["retention", "missing_samples", "unsupported_provider"])
+def test_vitals_missing_coverage(case: Case, mocker: MockerFixture, reason: str) -> None:
+    with case.db.begin():
+        if reason == "retention":
+            mocker.patch.object(rollup_queue, "source_deleted_before", return_value=at(480).date())
+        elif reason == "missing_samples":
+            case.db.add(aggregate(case.key, HR, ComputedBy.OPEN_WEARABLES))
+        else:
+            case.db.add(aggregate(case.key, get_series_type_id(SeriesType.active_energy), ComputedBy.PROVIDER))
+    before = case.state()
+    with pytest.raises(SkipError, match="aggregate_coverage"):
+        preview(case.db, case.scope)
+    assert case.state() == before
+
+
+def selection(case: Case) -> Selection:
+    return Selection(**case.scope.model_dump(exclude={"windows", "sessions"}), event_id=case.key)
+
+
+@pytest.mark.parametrize("kind", ["rest", "deleted", "mismatch"])
+@pytest.mark.parametrize("absent", [True, False])
+def test_padding_both_sides(case: Case, kind: str, absent: bool) -> None:
+    padding = []
+    for offset, start in [(-7, -900), (9, 1440)]:
+        row = session(start, start + 120)
+        zone = timezone(timedelta(hours=offset))
+        row["bedtime_start"] = at(start).astimezone(zone).isoformat()
+        end = at(start + 120).astimezone(zone)
+        row["bedtime_end"] = end.isoformat()
+        row["day"] = (end.date() - timedelta(days=int(kind == "mismatch"))).isoformat()
+        if kind != "mismatch":
+            row["type"] = kind
+        padding.append(row)
+    data = padding if absent else [*padding, *case.items]
+    case.router.get(API + "sleep").respond(200, json={"data": data, "next_token": None})
+    before = case.state()
+    report, inventory = discover(case.db, selection(case))
+    if absent:
+        assert report["reason"] == "absent"
+        assert inventory is None
+        with pytest.raises(SkipError, match="missing_session"):
+            preview(case.db, case.scope)
+        assert case.state() == before
+        return
+    assert inventory
+    assert inventory["sessions"] == case.scope.sessions
+    approved = preview(case.db, case.scope)
+    receipt = case.repair(approved)
+    execute(case.db, case.scope, approved, None, receipt)
+
+
+@pytest.mark.parametrize("kind", ["rest", "deleted", "mismatch"])
+@pytest.mark.parametrize("position", ["overlap", "join", "chain", "stored_key", "absent"])
+def test_padding_relevant(case: Case, kind: str, position: str) -> None:
+    start = {"overlap": 420, "join": 600, "chain": 750, "stored_key": 1440, "absent": 120}[position]
+    row = session(start, start + 60)
+    if kind == "mismatch":
+        row["day"] = (at(start + 60).astimezone(timezone(timedelta(hours=9))).date() - timedelta(days=1)).isoformat()
+    else:
+        row["type"] = kind
+    if position == "stored_key":
+        with case.db.begin():
+            row["id"] = case.db.get_one(EventRecord, case.key).external_id
+    # The wall clock alone puts this beyond the night. The instant still overlaps or joins.
+    zone = timezone(timedelta(hours=9))
+    row["bedtime_start"] = at(start).astimezone(zone).isoformat()
+    row["bedtime_end"] = at(start + 60).astimezone(zone).isoformat()
+    data = [row] if position == "absent" else [*case.items, row]
+    if position == "chain":
+        data.append(session(570, 650))
+    case.router.get(API + "sleep").respond(200, json={"data": data, "next_token": None})
+    with pytest.raises(SkipError):
+        discover(case.db, selection(case))
+    with pytest.raises(SkipError):
+        preview(case.db, case.scope)
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "unknown", "naive", "bad_time", "listed"])
+def test_padding_cannot_hide_invalid_rows(case: Case, problem: str) -> None:
+    row = session(1440, 1500) | {"type": "rest"}
+    if problem == "duplicate":
+        row["id"] = case.scope.sessions[0]
+    elif problem == "unknown":
+        row["type"] = "unknown"
+    elif problem == "naive":
+        row["bedtime_end"] = at(1500).replace(tzinfo=None).isoformat()
+    elif problem == "bad_time":
+        row["bedtime_start"] = "invalid"
+    else:
+        case.scope.sessions.append(row["id"])
+    case.router.get(API + "sleep").respond(200, json={"data": [*case.items, row], "next_token": None})
+    with pytest.raises(SkipError):
+        preview(case.db, case.scope)
+
+
+@pytest.mark.parametrize("phase", ["apply", "undo"])
+def test_padding_must_still_match_approval(case: Case, phase: str) -> None:
+    db, scope = case.db, case.scope
+    padding = session(1440, 1500) | {"type": "deleted"}
+    route = case.router.get(API + "sleep")
+    route.respond(200, json={"data": [*case.items, padding], "next_token": None})
+    approved = preview(db, scope)
+    receipt = case.repair(approved) if phase == "undo" else None
+    before = case.state()
+    moved = session(480, 540) | {"id": padding["id"], "type": "deleted"}
+    route.respond(200, json={"data": [*case.items, moved], "next_token": None})
+    with pytest.raises(SkipError):
+        execute(db, scope, approved, None if receipt else lambda _: None, receipt)
+    assert case.state() == before
+
+
+def test_vitals_retention_after_preview_stops_before_mutation(case: Case, mocker: MockerFixture) -> None:
+    with case.db.begin():
+        samples(case)
+    approved = preview(case.db, case.scope)
+    before = case.state()
+    mocker.patch.object(rollup_queue, "source_deleted_before", return_value=at(480).date())
+    write = mocker.patch("scripts.oura_sleep_repair.transaction._write")
+    with pytest.raises(SkipError, match="aggregate_coverage"):
+        case.repair(approved)
+    write.assert_not_called()
+    assert case.state() == before

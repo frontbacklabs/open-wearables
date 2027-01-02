@@ -38,6 +38,15 @@ ownership and stored state in a second read-only transaction after the fetch.
 The surrounding dates help detect neighbors and constituent sessions. They grant
 no additional scope. No token refresh or source metadata update occurs.
 
+All modes require complete pages, unique keys, known session types and ordered
+timestamps with UTC offsets. A `rest` or `deleted` row, or a row whose Oura day
+differs from its local end date, can be excluded from grouping only when its key
+is unrelated and its interval is separate from the selected night. The check
+includes the stored window even when the target is absent. It follows chains of
+sessions within the configured sleep gap on either side. An overlap, possible
+join or matching key stops the operation. The approval still binds the fetched
+padding, so a later change there can invalidate apply or undo.
+
 Standard output contains counts and a fixed reason. Use a fresh directory for
 each discovery. For a complete match the command exclusively creates
 `candidates.json` with mode `0600`. This is a private plaintext inventory on
@@ -86,9 +95,9 @@ untouched and never supplies approval.
 
 Run `uv run python -m scripts.oura_sleep_repair` or add `--dry-run`.
 Preview uses a read-only repeatable-read transaction. It reads identity and paginated
-sleep with two days on each side, without refreshing credentials. Only the night
-fields feed the repair. Sample time series, sync status and webhooks stay outside
-the write set.
+sleep with two days on each side, without refreshing credentials. The CLI discards
+the provider's interval arrays. It reads existing samples for the selected source
+and keeps sample rows, day aggregates, sync status and webhooks outside the write set.
 
 Exit zero returns `version`, `counts`, `digest` and an opaque authenticated
 `cursor` checkpoint. Review inserts, updates and
@@ -97,12 +106,29 @@ across all operations means stop. A changed session key can replace an event and
 its children. An unlinked provider sleep score is removed only at an abandoned end.
 The command does not recompute scores or downstream summaries.
 
+The three `event_record_aggregate` counts include both kinds of session values.
+
+- For each proposed window, the normal session statistics use stored samples from
+  start through end inclusive. This covers heart rate, HRV and other stored series.
+  Split windows get separate statistics. A night with no samples and no evidence
+  of missing history can still carry provider values.
+- Oura supplies the lowest heart rate and the sleep-weighted breathing rate across
+  contributing sessions. The same whole-night rules account for overlap. A complete
+  replacement removes a stale scalar if no contributing session supplies it.
+
+Stop on `aggregate_coverage`. The command refuses windows that may intersect
+retention, including the possible range of local sample offsets. It also refuses
+evidence of lost readings, unsupported provider aggregates or an unsafe sample
+schema. It cannot recover purged samples. These checks can block a night near
+the retention boundary even when its own local start date is still available.
+
 For an approved change, copy the complete preview result verbatim into a sibling
 `approval` field beside `scope`. The digest binds the request, grouping configuration,
-source response, account and row generations, neighboring sleeps and planned changes.
+source response, account and row generations, neighboring sleeps, sample versions
+across the old and new windows, and planned changes.
 Keep the original approval through undo. A new preview cannot substitute for it.
 
-Use the same application secret and code revision throughout. Version two
+Use the same application secret and code revision throughout. Version three
 requires a fresh preview for any earlier plan. A routine advance of
 `last_synced_at` is allowed between preview, apply and undo. The checkpoint
 protects the preview minimum and the encrypted receipt records the apply minimum.
@@ -120,10 +146,14 @@ Keep it recoverable separately from the directory. Never put it on a command lin
 
 Run `uv run python -m scripts.oura_sleep_repair --apply`. Expect `applied` to be true.
 Apply and undo acquire the normal Oura sleep lock, fetch again, verify the grant,
-take PostgreSQL advisory and row locks, and renew the lease before commit. Apply
-checks the approved plan and verifies that replanning yields zero changes.
+and hold the rollup lock during the database transaction. If the rollup lock is
+busy, wait for the current run to finish and retry. The command locks affected
+rows and sample inputs and renews both leases before commit. Apply checks the
+approved plan, writes session values in the same transaction and verifies that
+replanning yields zero changes. It queues no rollup work.
 Before commit it exclusively creates, syncs and authenticates `recovery.fernet`.
-The receipt contains affected PostgreSQL row images, inserted keys and state digests.
+The receipt contains affected PostgreSQL row images, inserted keys and state digests,
+including aggregate inserts on retained events. Sample values stay out of the receipt.
 Repeat the default preview with the same request to check for zero changes.
 
 ## Undo and failure handling
@@ -142,7 +172,8 @@ Exit one returns `skipped` and a reason for the entire request.
   may expose a gap only where no stored stage would be discarded.
 - For `stale_plan`, inspect changes and start with a fresh preview. For
   `changed_post_state`, `wrong_receipt`, a changed grant or erasure, stop undo.
-  Never force a restore. Even equal-value edits can invalidate approval.
+  Never force a restore. Even equal-value edits to samples or aggregate rows can
+  invalidate approval or undo.
 - A receipt may survive rollback, and a lost connection around commit can leave
   the outcome uncertain. Preserve the original files and check the current state
   privately before any retry. Receipt existence alone cannot establish success.

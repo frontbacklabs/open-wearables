@@ -576,7 +576,10 @@ fork divergence.
     guarded transaction aligned with those helpers. Preserve `prove_provenance` for unlinked
     sources and the separate monotonic sync cursor check in `transaction.py`. Overlap alone
     cannot prove ownership, and routine cursor advances must keep undo usable. Routing repairs
-    through sync would emit events and allow unapproved neighboring changes. Candidate for upstreaming.
+    through sync would emit events and allow unapproved neighboring changes. Keep
+    `_screen_padding` in `source.py` aware of keys and the full sleep gap chain. Keep
+    `vitals.py` aligned with session rollup statistics and `night_vitals` so a replacement
+    preserves session values inside the undo guard without queuing work. Candidate for upstreaming.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
     `f09130aa1201`. Its composite FK follows sample rekeys and cascades all

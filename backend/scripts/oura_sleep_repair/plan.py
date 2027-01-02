@@ -30,8 +30,9 @@ from app.utils.config_utils import derive_secret
 from app.utils.dates import local_date
 from scripts.oura_sleep_repair import Item, encode, require
 from scripts.oura_sleep_repair.source import Scope, Selection, Target, Window, surrounding_nights, whole_nights
+from scripts.oura_sleep_repair.vitals import check_coverage, desired
 
-VERSION = 2
+VERSION = 3
 TABLES = (EventRecord, SleepDetails, EventRecordAggregate, HealthScore)
 Images = dict[str, dict[str, str]]
 
@@ -214,35 +215,47 @@ def snapshot(db: Session, scope: Scope | Selection, lock: bool, previous_ids: tu
 @dataclass
 class Plan:
     removed: dict[str, list[UUID]] = field(default_factory=lambda: {model.__tablename__: [] for model in TABLES})
-    updates: dict[str, dict[str, Item]] = field(default_factory=lambda: {"event_record": {}, "sleep_details": {}})
+    updates: dict[str, dict[str, Item]] = field(
+        default_factory=lambda: {"event_record": {}, "sleep_details": {}, "event_record_aggregate": {}}
+    )
     inserts: list[tuple[Item, Item]] = field(default_factory=list)
+
+    # An existing event UUID or the index of a proposed event in inserts.
+    aggregate_inserts: list[tuple[UUID | int, Item]] = field(default_factory=list)
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.inserts or self.aggregate_inserts or any(self.updates.values()) or any(self.removed.values()))
 
     def summary(self, context: str, state: State) -> Item:
         counts = {f"{name}_delete": len(keys) for name, keys in self.removed.items()}
         for name, changes in self.updates.items():
             counts[f"{name}_update"] = len(changes)
-            counts[f"{name}_insert"] = len(self.inserts)
+            counts[f"{name}_insert"] = len(self.aggregate_inserts if name == "event_record_aggregate" else self.inserts)
         changes = {name: sorted(map(str, keys)) for name, keys in self.removed.items()}
         return {
             "version": VERSION,
             "counts": counts,
-            "digest": digest([context, state.fingerprint(), counts, changes, self.updates, self.inserts]),
+            "digest": digest(
+                [context, state.fingerprint(), counts, changes, self.updates, self.inserts, self.aggregate_inserts]
+            ),
         }
 
-    def refresh(self, row: EventRecord | SleepDetails, values: Item) -> None:
-        key = row.id if isinstance(row, EventRecord) else row.record_id
+    def refresh(self, row: EventRecord | SleepDetails | EventRecordAggregate, values: Item) -> None:
+        key = row.record_id if isinstance(row, SleepDetails) else row.id
         changed = {k: v for k, v in values.items() if getattr(row, k) != v}
         if changed:
             self.updates[row.__tablename__][str(key)] = changed
 
 
-def context_digest(scope: Scope, owner: str, items: list[Item]) -> str:
+def context_digest(scope: Scope, owner: str, items: list[Item], samples: str) -> str:
     return digest(
         [
             VERSION,
             scope.model_dump(mode="json"),
             settings.sleep_end_gap_minutes,
             owner,
+            samples,
             sorted(items, key=lambda item: item["id"]),
         ]
     )
@@ -295,18 +308,19 @@ def prove_provenance(owner: Account, scope: Scope, items: list[Item], state: Sta
     require(
         row.external_id == key and window(row) == span and row.created_at >= owner.updated_at, "unverified_provenance"
     )
-    groups = whole_nights(scope, items)
+    groups, _ = whole_nights(scope, items)
     require(len(groups) == 1 and len(groups[0]) == 1 and window(groups[0][0][0]) == span, "unverified_provenance")
 
 
 def inventory(
-    selection: Selection, row: EventRecord, state: State, items: list[Item], linked: bool
+    db: Session, selection: Selection, row: EventRecord, state: State, items: list[Item], linked: bool
 ) -> tuple[Item, Item | None]:
     """Construct a hypothetical scope in memory only. Never expand to a second stored event."""
     old = window(row)
     proposed = []
     keys = []
-    for group in surrounding_nights(selection, items):
+    groups, _ = surrounding_nights(selection, items, [old], {str(row.external_id)})
+    for group in groups:
         span = window(merge_night(group)[0])
         if overlaps(span, old):
             proposed.append(span)
@@ -327,9 +341,8 @@ def inventory(
         **selection.model_dump(exclude={"event_id"}), sessions=keys, windows=list(dict.fromkeys([old, *proposed]))
     )
     scope.check()
-    plan = build(scope, items, state)
-    changed = plan.inserts or any(plan.updates.values()) or any(plan.removed.values())
-    result["reason"] = "candidate_replacement" if changed else "unchanged"
+    plan = build(db, scope, items, state)
+    result["reason"] = "candidate_replacement" if plan.changed else "unchanged"
     windows = TypeAdapter(list[Window])
     return result, {
         "sessions": keys,
@@ -339,8 +352,8 @@ def inventory(
     }
 
 
-def build(scope: Scope, items: list[Item], state: State) -> Plan:
-    groups = whole_nights(scope, items)
+def build(db: Session, scope: Scope, items: list[Item], state: State) -> Plan:
+    groups, by_id = whole_nights(scope, items)
     nights = [merge_night(group) for group in groups]
     windows = [window(record) for record, _ in nights]
     require(set(windows).issubset(scope.windows), "unlisted_night")
@@ -387,8 +400,9 @@ def build(scope: Scope, items: list[Item], state: State) -> Plan:
 
     plan = Plan()
     kept = set()
+    check_coverage(db, scope.source_id, stored, state.aggregates)
     # replace_nights keeps a matching id unless another night takes that exact slot.
-    for record, detail in nights:
+    for (record, detail), group in zip(nights, groups, strict=True):
         same = next((r for r in stored if r.external_id == record.external_id), None)
         event = record.model_dump(
             include={
@@ -406,16 +420,32 @@ def build(scope: Scope, items: list[Item], state: State) -> Plan:
         values = event_record_service.event_record_detail_repo._creation_data(detail, EventCategory.SLEEP)
         values.pop("record_id")
         if same and (window(same) == window(record) or window(same) not in windows):
+            target: UUID | int = same.id
             kept.add(same.id)
             plan.refresh(same, event)
             plan.refresh(state.details[same.id], values)
         else:
+            target = len(plan.inserts)
             plan.inserts.append((event, values))
+
+        pending = desired(db, scope.source_id, window(record), group, by_id)
+        for aggregate in state.aggregates:
+            if aggregate.record_id != target:
+                continue
+            stats = pending.pop((aggregate.series_type_definition_id, aggregate.computed_by), None)
+            if stats is None:
+                plan.removed["event_record_aggregate"].append(aggregate.id)
+            else:
+                plan.refresh(aggregate, stats)
+        for (metric, computed_by), stats in pending.items():
+            plan.aggregate_inserts.append(
+                (target, {"series_type_definition_id": metric, "computed_by": computed_by, **stats})
+            )
 
     removed = [row.id for row in stored if row.id not in kept]
     plan.removed["event_record"] = removed
     plan.removed["sleep_details"] = removed
-    plan.removed["event_record_aggregate"] = [row.id for row in state.aggregates if row.record_id in removed]
+    plan.removed["event_record_aggregate"].extend(row.id for row in state.aggregates if row.record_id in removed)
     abandoned = {b for _, b in old} - {b for _, b in windows}
     for score in state.scores:
         if score.event_record_id in kept:
@@ -430,7 +460,7 @@ def build(scope: Scope, items: list[Item], state: State) -> Plan:
             )
             plan.removed["health_score"].append(score.id)
 
-    if removed or plan.inserts or any(plan.updates.values()):
+    if plan.changed:
         require(set(old + windows) == set(scope.windows), "missing_window")
         # An ID move alone must not join unrelated nights. A split must share
         # a stored interval by time as well as belonging to one provider batch.

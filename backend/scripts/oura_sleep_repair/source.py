@@ -20,6 +20,7 @@ from app.utils.dates import offset_of
 from scripts.oura_sleep_repair import Item, SkipError, require, unique_fields
 
 Window = tuple[datetime, datetime]
+Nights = tuple[list[list[SleepSession]], dict[UUID, Item]]
 
 
 class Target(BaseModel):
@@ -109,16 +110,25 @@ def fetch(scope: Target, token: str, provider_user: str) -> list[Item]:
     raise SkipError("page_limit")
 
 
-def _validate(item: Item, scope: Target) -> None:
-    require(item["type"] in {"long_sleep", "sleep", "late_nap"}, "ambiguous_session")
+def _validate(item: Item, scope: Target) -> tuple[Window, str | None]:
+    """Only expected non-sleeps and day mismatches may be set aside after checking membership."""
+    require(item["type"] in {"long_sleep", "sleep", "late_nap", "rest", "deleted"}, "ambiguous_session")
     require(isinstance(item["id"], str) and item["id"].strip() and len(item["id"]) <= 100, "invalid_session")
     start, end = datetime.fromisoformat(item["bedtime_start"]), datetime.fromisoformat(item["bedtime_end"])
     day = date.fromisoformat(item["day"])
-    require(start.tzinfo and end.tzinfo and start < end and day == end.date(), "ambiguous_time")
-    require(scope.start.date() <= day <= scope.end.date(), "unexpected_day")
+    require(start.tzinfo and end.tzinfo and start < end, "ambiguous_time")
     require(end - start <= timedelta(days=1), "invalid_duration")
-    if not isinstance(scope, Scope) or item["id"] not in scope.sessions:
-        return
+    if item["type"] in {"rest", "deleted"}:
+        return (start, end), "ambiguous_session"
+    if day != end.date():
+        return (start, end), "ambiguous_time"
+    require(scope.start.date() <= day <= scope.end.date(), "unexpected_day")
+    if isinstance(scope, Scope) and item["id"] in scope.sessions:
+        _validate_selected(item, scope, day, start, end)
+    return (start, end), None
+
+
+def _validate_selected(item: Item, scope: Scope, day: date, start: datetime, end: datetime) -> None:
     require(day in scope.days and not item.get("low_battery_alert"), "incomplete_session")
     duration = (end - start).total_seconds()
     require(0 < duration <= 86400 and item["time_in_bed"] == duration, "invalid_duration")
@@ -187,28 +197,58 @@ def provider() -> Oura247Data:
     return cast(Oura247Data, OuraStrategy().data_247)
 
 
-def surrounding_nights(scope: Target, items: list[Item]) -> list[list[SleepSession]]:
+def _screen_padding(scope: Target, items: list[Item], windows: list[Window], keys: set[str]) -> list[Item]:
+    # Walk the same connected intervals as group_nights, including the stored
+    # windows even if Oura returned no replacement. An invalid row can bridge
+    # two other sessions, so check the whole component before filtering.
+    spans: list[tuple[Window, bool, str | None]] = [(w, True, None) for w in windows]
+    seen = set()
+    sleeps = []
+    for item in items:
+        interval, reason = _validate(item, scope)
+        key = item["id"]
+        require(key not in seen, "duplicate_session")
+        seen.add(key)
+        spans.append((interval, key in keys, reason))
+        if reason is None:
+            sleeps.append(item)
+
+    gap = timedelta(minutes=settings.sleep_end_gap_minutes)
+    latest = None
+    relevant = False
+    problem = None
+    for (start, end), selected, reason in sorted(spans, key=lambda span: span[0]):
+        if latest is None or start - latest > gap:
+            latest, relevant, problem = end, False, None
+        latest = max(latest, end)
+        relevant = relevant or selected
+        problem = problem or reason
+        if relevant and problem:
+            raise SkipError(problem)
+    if isinstance(scope, Scope):
+        require(seen.issuperset(scope.sessions), "missing_session")
+    return sleeps
+
+
+def surrounding_nights(scope: Target, items: list[Item], windows: list[Window], keys: set[str]) -> Nights:
     try:
-        for item in items:
-            _validate(item, scope)
-        ids = {item["id"] for item in items}
-        require(len(ids) == len(items), "duplicate_session")
-        if isinstance(scope, Scope):
-            require(ids.issuperset(scope.sessions), "missing_session")
-        normalized = provider().normalize_sleeps(items, scope.user_id)
-        require(len(normalized) == len(items), "incomplete_source")
         require(0 <= settings.sleep_end_gap_minutes <= 1440, "unsupported_gap")
-        return group_nights([_session(item) for item in normalized], settings.sleep_end_gap_minutes)
+        sleeps = _screen_padding(scope, items, windows, keys)
+        normalized = provider().normalize_sleeps(sleeps, scope.user_id)
+        require(len(normalized) == len(sleeps), "incomplete_source")
+        groups = group_nights([_session(item) for item in normalized], settings.sleep_end_gap_minutes)
+        return groups, {item["id"]: item for item in normalized}
     except (KeyError, ValueError, TypeError, OverflowError) as error:
         raise SkipError("incomplete_source") from error
 
 
-def whole_nights(scope: Scope, items: list[Item]) -> list[list[SleepSession]]:
+def whole_nights(scope: Scope, items: list[Item]) -> Nights:
     chosen = []
-    for group in surrounding_nights(scope, items):
+    groups, by_id = surrounding_nights(scope, items, scope.windows, set(scope.sessions))
+    for group in groups:
         members = set(session_ids(group))
         if members.intersection(scope.sessions):
             require(members.issubset(scope.sessions), "unlisted_session")
             require(all(detail.is_nap is False for _, detail in group), "nap")
             chosen.append(group)
-    return chosen
+    return chosen, by_id

@@ -13,8 +13,11 @@ from pytest_mock import MockerFixture
 from sqlalchemy import Engine, delete, event, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.integrations import rollup_queue
+from app.integrations.redis_client import get_redis_client
 from app.models import DataSource, EventRecord, SleepDetails, User, UserConnection
 from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.series_rollup_repository import SeriesRollupRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.enums import ProviderName
 from app.schemas.model_crud.credentials import OAuthState
@@ -468,3 +471,34 @@ def test_material_change_refused(writer: Case, phase: str, change: str, statemen
         with pytest.raises(SkipError):
             execute(db, scope, approved, None, receipt)
     assert set(statements) <= {"SET", "SELECT"}
+
+
+@pytest.mark.parametrize("writer", [True], indirect=True)
+def test_vitals_match_normal_writer_and_rollup(writer: Case) -> None:
+    db, scope = writer.db, writer.scope
+    sleep = source.provider()
+    item = writer.items[0]
+    item.update(average_breath=14.5, lowest_heart_rate=54)
+    interval = {"timestamp": item["bedtime_start"], "interval": 300}
+    seed = item | {"heart_rate": interval | {"items": [60, 65, 54]}, "hrv": interval | {"items": [9, None, 12]}}
+    assert sleep.save_sleep_data(db, scope.user_id, sleep.normalize_sleeps([seed], scope.user_id)) == 1
+    with db.begin():
+        SeriesRollupRepository().roll_up(db, scope.source_id, [at(0).date(), at(480).date()])
+        original = snapshot(db, scope, False)
+        assert len(original.aggregates) == 4
+    queue = get_redis_client()
+    pending = queue.zrange(rollup_queue.DIRTY_DAYS_KEY, 0, -1, withscores=True)
+    writer.items = [item | {"id": str(uuid4())}]
+    writer.serve()
+    approval = preview(db, scope)
+    receipt = writer.repair(approval)
+    with db.begin():
+        after = snapshot(db, scope, False)
+        assert len(after.aggregates) == 4
+        # A normal session rollup should find every statistic already exact.
+        assert not SeriesRollupRepository()._roll_up_sessions(db, [scope.source_id], at(0), at(480), None)
+    assert not any(preview(db, scope)["counts"].values())
+    execute(db, scope, approval, None, receipt)
+    with db.begin():
+        assert snapshot(db, scope, False).images == original.images
+    assert queue.zrange(rollup_queue.DIRTY_DAYS_KEY, 0, -1, withscores=True) == pending

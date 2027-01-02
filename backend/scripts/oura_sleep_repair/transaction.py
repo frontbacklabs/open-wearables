@@ -1,6 +1,7 @@
 """Compare-and-swap a whole batch and restore its exact PostgreSQL values."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -10,7 +11,8 @@ from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import DETAIL_MODELS, EventRecord, SleepDetails
+from app.integrations import rollup_queue
+from app.models import DETAIL_MODELS, EventRecord, EventRecordAggregate, SleepDetails
 from app.utils.config_utils import derive_secret
 from scripts.oura_sleep_repair import Item, SkipError, encode, require
 from scripts.oura_sleep_repair.plan import (
@@ -28,6 +30,7 @@ from scripts.oura_sleep_repair.plan import (
     validate_record,
 )
 from scripts.oura_sleep_repair.source import Scope, Selection, fetch, provider
+from scripts.oura_sleep_repair.vitals import sample_guard
 
 
 def _schema(db: Session) -> None:
@@ -46,6 +49,22 @@ def _schema(db: Session) -> None:
     """)
     )
     require(not unsafe, "unsupported_schema")
+    # A source lock fences new samples only with the expected foreign key.
+    # Hidden readings would also make a complete session rollup impossible.
+    samples_safe = db.scalar(
+        text("""
+        SELECT EXISTS (
+            SELECT FROM pg_constraint c
+            JOIN pg_class s ON c.conrelid = s.oid
+            JOIN pg_attribute a ON a.attrelid = s.oid AND c.conkey = ARRAY[a.attnum]
+            JOIN pg_attribute b ON b.attrelid = c.confrelid AND c.confkey = ARRAY[b.attnum]
+            WHERE s.oid = 'series_sample'::regclass AND NOT s.relrowsecurity
+                AND c.contype = 'f' AND c.convalidated AND a.attname = 'data_source_id'
+                AND c.confrelid = 'data_source'::regclass AND b.attname = 'id'
+        )
+    """)
+    )
+    require(samples_safe, "aggregate_coverage")
     # Protect against additional cascades in a different database revision. Other
     # detail tables are checked for actual references by snapshot().
     children = db.execute(
@@ -63,7 +82,7 @@ def _schema(db: Session) -> None:
         require(parent == "event_record" and child in allowed and field == expected, "unknown_dependency")
 
 
-def _write(db: Session, plan: Plan) -> list[str]:
+def _write(db: Session, plan: Plan) -> tuple[list[str], list[str]]:
     # Child rows of discarded records cascade. Delete scores explicitly as some
     # belong to a provider/end pair instead of an event.
     for model in reversed(TABLES):
@@ -71,8 +90,8 @@ def _write(db: Session, plan: Plan) -> list[str]:
         if keys and model is not SleepDetails:
             deleted = db.scalars(delete(model).where(model.id.in_(keys)).returning(model.id))
             require(set(deleted) == set(keys), "delete_conflict")
-    for model in (EventRecord, SleepDetails):
-        column = SleepDetails.record_id if model is SleepDetails else EventRecord.id
+    for model in (EventRecord, SleepDetails, EventRecordAggregate):
+        column = SleepDetails.record_id if model is SleepDetails else model.id
         for key, values in plan.updates[model.__tablename__].items():
             changed = db.scalar(update(model).where(column == UUID(key)).values(**values).returning(column))
             require(str(changed) == key, "update_conflict")
@@ -82,17 +101,25 @@ def _write(db: Session, plan: Plan) -> list[str]:
         db.execute(insert(EventRecord).values(id=key, **event))
         db.execute(insert(SleepDetails).values(record_id=key, **detail))
         inserted.append(str(key))
-    return inserted
+    aggregates = []
+    for target, values in plan.aggregate_inserts:
+        record_id = UUID(inserted[target]) if isinstance(target, int) else target
+        key = uuid4()
+        db.execute(insert(EventRecordAggregate).values(id=key, record_id=record_id, **values))
+        aggregates.append(str(key))
+    return inserted, aggregates
 
 
-def _backup(plan: Plan, before: State, after: State, inserted: list[str]) -> Item:
+def _backup(plan: Plan, before: State, after: State, inserted: list[str], aggregates: list[str]) -> Item:
     """Prove exact key sets and untouched versions, then keep only affected images."""
     deleted: Images = {}
     updated: Images = {}
     for name, rows in before.images.items():
         removed = set(map(str, plan.removed[name]))
         changed = set(plan.updates.get(name, {}))
-        added = set(inserted) if name in plan.updates else set()
+        added = set(inserted) if name in ("event_record", "sleep_details") else set()
+        if name == "event_record_aggregate":
+            added = set(aggregates)
         require(after.images[name].keys() == (rows.keys() - removed) | added, "unexpected_keys")
         for key in rows.keys() - removed - changed:
             require(
@@ -106,6 +133,7 @@ def _backup(plan: Plan, before: State, after: State, inserted: list[str]) -> Ite
         "deleted": deleted,
         "updated": updated,
         "inserted": inserted,
+        "inserted_aggregates": aggregates,
         "before": digest(before.images),
         "after": after.fingerprint(),
     }
@@ -113,6 +141,14 @@ def _backup(plan: Plan, before: State, after: State, inserted: list[str]) -> Ite
 
 def _restore(db: Session, receipt: Item, current: State) -> None:
     require(receipt["after"] == current.fingerprint(), "changed_post_state")
+    aggregates = {UUID(key) for key in receipt["inserted_aggregates"]}
+    if aggregates:
+        deleted = db.scalars(
+            delete(EventRecordAggregate)
+            .where(EventRecordAggregate.id.in_(aggregates))
+            .returning(EventRecordAggregate.id)
+        )
+        require(set(deleted) == aggregates, "undo_conflict")
     inserted = {UUID(key) for key in receipt["inserted"]}
     if inserted:
         require(inserted.issubset(current.details), "missing_insert")
@@ -170,7 +206,7 @@ def discover(db: Session, selection: Selection) -> tuple[Item, Item | None]:
         state = snapshot(db, selection, False)
         require(state.fingerprint() == before, "changed_state")
         row = next(row for row in state.events if row.id == selection.event_id)
-        result, candidates = inventory(selection, row, state, items, current.linked)
+        result, candidates = inventory(db, selection, row, state, items, current.linked)
         if candidates:
             conflict = select(EventRecord.id).where(
                 EventRecord.data_source_id == selection.source_id,
@@ -213,11 +249,23 @@ def preview(db: Session, scope: Scope) -> Item:
         _schema(db)
         state = snapshot(db, scope, False)
         prove_provenance(owner, scope, items, state)
-        plan = build(scope, items, state)
-        summary = plan.summary(context_digest(scope, owner.version, items), state)
+        plan = build(db, scope, items, state)
+        summary = plan.summary(context_digest(scope, owner.version, items, sample_guard(db, scope, False)), state)
         cursor = owner.cursor.isoformat().encode() if owner.cursor else b""
         summary["cursor"] = _cursor_cipher().encrypt(cursor, [summary["digest"].encode()]).hex()
         return summary
+
+
+@contextmanager
+def _rollup_lock() -> Generator[str]:
+    # Keep retention and rollup from racing the snapshot, inserts and commit.
+    token = rollup_queue.take_lock()
+    if token is None:
+        raise SkipError("rollup_busy")
+    try:
+        yield token
+    finally:
+        rollup_queue.release_lock(token)
 
 
 def execute(
@@ -232,13 +280,14 @@ def execute(
             initial = account(db, scope, False)
         items = fetch(scope, initial.token, initial.identity)
         renew()
-        with db.begin():
+        with _rollup_lock() as token, db.begin():
             _configure(db)
             _schema(db)
             owner = account(db, scope, True)
             require(owner.version == initial.version, "changed_grant")
             _check_cursor(owner.cursor, initial.cursor)
-            context = context_digest(scope, owner.version, items)
+            samples = sample_guard(db, scope, True)
+            context = context_digest(scope, owner.version, items, samples)
             if receipt is not None:
                 require(
                     receipt["context"] == context and encode(receipt["approval"]) == encode(approval), "wrong_receipt"
@@ -251,21 +300,24 @@ def execute(
             elif save is not None:
                 before = snapshot(db, scope, True)
                 prove_provenance(owner, scope, items, before)
-                plan = build(scope, items, before)
+                plan = build(db, scope, items, before)
                 expected = plan.summary(context, before)
                 _check_approval(approval, expected, initial.cursor)
                 require(any(expected["counts"].values()), "already_current")
-                inserted = _write(db, plan)
+                inserted, aggregates = _write(db, plan)
                 after = snapshot(db, scope, True)
-                verified = build(scope, items, after)
+                verified = build(db, scope, items, after)
                 require(not any(verified.summary(context, after)["counts"].values()), "post_mismatch")
                 save(
                     {
                         "approval": approval,
                         "context": context,
                         "cursor": owner.cursor.isoformat() if owner.cursor else None,
-                        **_backup(plan, before, after, inserted),
+                        **_backup(plan, before, after, inserted, aggregates),
                     }
                 )
+            require(sample_guard(db, scope, True) == samples, "changed_samples")
             require(account(db, scope, True) == owner, "changed_grant")
+            if not rollup_queue.extend_lock(token):
+                raise TimeoutError
             renew()
