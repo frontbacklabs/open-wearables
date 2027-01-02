@@ -1,12 +1,13 @@
 """Tests for deleting the outgoing webhook payloads of a deleted user from Svix."""
 
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, create_autospec, patch
 from uuid import uuid4
 
 import httpx
 import pytest
+import time_machine
 from celery.exceptions import Retry
 from pydantic import SecretStr
 from pytest_mock import MockerFixture
@@ -128,6 +129,29 @@ class TestDeleteUserMessagePayloads:
         assert second_opts.iterator == "it_1"
         sent = mock_client.message.bulk_expunge_content.call_args.args[1]
         assert sent.ids == ["msg_1", "msg_2", "msg_3"]
+
+    @pytest.mark.parametrize("retention_days", [5, 7, 90])
+    def test_searches_the_retention_period_plus_a_day(
+        self, mock_client: MagicMock, mocker: MockerFixture, retention_days: int
+    ) -> None:
+        mocker.patch.object(svix_service.settings, "outgoing_webhook_payload_retention_days", retention_days)
+        now = datetime(2025, 6, 15, 12, 0, tzinfo=UTC)
+        pages = iter([_page(["msg_1"], done=False, iterator="it_1"), _page(["msg_2"], done=True)])
+        mock_client.message.bulk_expunge_content.return_value = BulkExpungeContentsOut(results={})
+
+        with time_machine.travel(now, tick=False) as traveller:
+
+            def slow_page(*_: object) -> ListResponseMessageOut:
+                traveller.shift(timedelta(minutes=2))
+                return next(pages)
+
+            mock_client.message.list.side_effect = slow_page
+            svix_service.delete_user_message_payloads("app_1", str(uuid4()))
+
+        # The second page is fetched later but must keep the first page's filter.
+        assert [c.args[1].after for c in mock_client.message.list.call_args_list] == [
+            now - timedelta(days=retention_days + 1)
+        ] * 2
 
     def test_batches_bulk_delete(self, mock_client: MagicMock) -> None:
         ids = [f"msg_{i}" for i in range(250)]
