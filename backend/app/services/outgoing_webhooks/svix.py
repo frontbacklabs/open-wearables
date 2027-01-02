@@ -12,6 +12,7 @@ Responsibilities:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -62,11 +63,14 @@ _USER_CHANNEL_PREFIX = "user."
 _MESSAGE_LIST_PAGE_SIZE = 250
 _PAYLOAD_DELETE_BATCH_SIZE = 100
 
-# Listing one user's messages can make Svix scan its whole message table, which takes
-# far longer than the SDK's default 15 s. The limit is per request: one purge makes several
+# Listing one user's messages can make Svix scan every message in the searched period,
+# which can take longer than the SDK's default 15 s. The limit is per request: one purge makes several
 # and can hold its worker thread for longer. There is no overall deadline, because nothing is
 # deleted until every page is listed, so a purge cut short would start again from the first page.
 _PAYLOAD_DELETION_TIMEOUT_SECONDS = 180.0
+
+# Svix removes expired payloads in a periodic cleanup, so one can outlive its retention a little.
+_PAYLOAD_EXPIRY_MARGIN = timedelta(days=1)
 
 
 def _walk_pages(fetch_page: Callable[[str | None], Any], listing: str) -> Iterator[Any]:
@@ -413,11 +417,13 @@ def list_messages(
 
 
 def delete_user_message_payloads(app_id: str, user_id: str) -> int:
-    """Delete the payloads of every message sent on a user's channel in one application.
+    """Delete the payloads still stored for a user's channel in one application.
 
     The message records themselves stay in Svix (there is no API to delete them), but
-    without the payload they can no longer be read, replayed or retried. Messages older
-    than Svix's 90-day payload retention are not listed and already have no payload.
+    without the payload they can no longer be read, replayed or retried. Only messages
+    from the payload retention period plus a margin are searched: older ones have no payload
+    left. The exception is a message sent under a longer retention that was lowered since;
+    its payload stays until its own expiry.
 
     Returns:
         Number of messages whose payload was deleted.
@@ -430,12 +436,18 @@ def delete_user_message_payloads(app_id: str, user_id: str) -> int:
     assert _payload_deletion_client is not None
     channel = f"{_USER_CHANNEL_PREFIX}{user_id}"
 
+    # Computed once, so every page of the list uses the same filter.
+    after = (
+        datetime.now(UTC) - timedelta(days=settings.outgoing_webhook_payload_retention_days) - _PAYLOAD_EXPIRY_MARGIN
+    )
+
     client = _payload_deletion_client
     msg_ids = [
         msg.id
         for msg in _walk_pages(
             lambda iterator: client.message.list(
-                app_id, MessageListOptions(limit=_MESSAGE_LIST_PAGE_SIZE, iterator=iterator, channel=channel)
+                app_id,
+                MessageListOptions(limit=_MESSAGE_LIST_PAGE_SIZE, iterator=iterator, channel=channel, after=after),
             ),
             f"messages of app {app_id}",
         )
