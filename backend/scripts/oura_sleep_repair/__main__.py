@@ -7,11 +7,13 @@ import stat
 import sys
 
 from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy.exc import DBAPIError
 
 from scripts.oura_sleep_repair import Item, SkipError, encode, require, unique_fields
 
 BACKUP = "recovery.fernet"
 LIMIT = 16 * 1024 * 1024
+GENERIC_FAILURE = "invalid_input_or_operation_failed"
 
 
 def _private(fd: int) -> None:
@@ -103,8 +105,11 @@ def main() -> int:
         reason = "invalid_receipt"
     except TimeoutError:
         reason = "lock_or_timeout"
+    except DBAPIError as error:
+        sqlstate = getattr(error.orig, "sqlstate", None) or getattr(error.orig, "pgcode", None)
+        reason = "lock_or_timeout" if sqlstate in ("55P03", "57014") else GENERIC_FAILURE
     except Exception:
-        reason = "invalid_input_or_operation_failed"
+        reason = GENERIC_FAILURE
     print(json.dumps({"skipped": 1, "reason": reason}))
     return 1
 

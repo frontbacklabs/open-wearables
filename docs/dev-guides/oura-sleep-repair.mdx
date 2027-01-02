@@ -140,21 +140,30 @@ the user, source, sleeps or dependencies still invalidate their row versions.
 
 ## Apply and verify
 
+<Warning>
+  Keeping the receipt does not guarantee undo. A routine background token
+  refresh invalidates the receipt even for the same Oura account (`wrong_receipt`).
+  Token expiry also blocks undo (`token_unavailable`). Verify immediately after
+  apply and complete any undo before the next refresh or expiry, whichever comes
+  first. Skip apply if you cannot ensure this window. If either event occurs,
+  stop. Never force a restore or reauthorize to bypass the check.
+</Warning>
+
 Inject `OW_REPAIR_KEY` through a protected process environment from a secret store.
 Use an independent Fernet key generated with `cryptography.fernet.Fernet.generate_key()`.
 Keep it recoverable separately from the directory. Never put it on a command line.
 
 Run `uv run python -m scripts.oura_sleep_repair --apply`. Expect `applied` to be true.
 Apply and undo acquire the normal Oura sleep lock, fetch again, verify the grant,
-and hold the rollup lock during the database transaction. If the rollup lock is
-busy, wait for the current run to finish and retry. The command locks affected
+and hold the rollup lock during the database transaction. On `rollup_busy`,
+recheck the undo window after the current run finishes. The command locks affected
 rows and sample inputs and renews both leases before commit. Apply checks the
 approved plan, writes session values in the same transaction and verifies that
 replanning yields zero changes. It queues no rollup work.
 Before commit it exclusively creates, syncs and authenticates `recovery.fernet`.
 The receipt contains affected PostgreSQL row images, inserted keys and state digests,
 including aggregate inserts on retained events. Sample values stay out of the receipt.
-Repeat the default preview with the same request to check for zero changes.
+Immediately repeat the default preview with the same request to check for zero changes.
 
 ## Undo and failure handling
 
@@ -166,6 +175,9 @@ before commit. PostgreSQL creates new physical row versions during restoration.
 
 Exit one returns `skipped` and a reason for the entire request.
 
+- `lock_or_timeout` covers lock contention, timeouts and PostgreSQL statement
+  cancellation. The command makes one attempt. If the commit outcome is uncertain,
+  stop and verify the current state privately before considering another attempt.
 - For missing coverage, a nap, an unlisted window, incomplete pagination, ambiguous
   ownership or an inactive grant, stop. Missing data never authorizes removal.
   Every stored stage and both boundaries need positive source coverage. A split

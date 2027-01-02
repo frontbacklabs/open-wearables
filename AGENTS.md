@@ -575,7 +575,10 @@ fork divergence.
     sleep. Keep the operator-only `backend/scripts/oura_sleep_repair` discovery, preview and
     guarded transaction aligned with those helpers. Preserve `prove_provenance` for unlinked
     sources and the separate monotonic sync cursor check in `transaction.py`. Overlap alone
-    cannot prove ownership, and routine cursor advances must keep undo usable. Routing repairs
+    cannot prove ownership, and routine cursor advances must keep undo usable. Token refresh
+    invalidates the receipt and expiry blocks undo. Keep `main` in `__main__.py` reporting
+    PostgreSQL lock conflicts and cancellations by SQLSTATE so operators can distinguish
+    contention from bad input without exposing driver messages. Routing repairs
     through sync would emit events and allow unapproved neighboring changes. Keep
     `_screen_padding` in `source.py` aware of keys and the full sleep gap chain. Keep
     `vitals.py` aligned with session rollup statistics and `night_vitals` so a replacement

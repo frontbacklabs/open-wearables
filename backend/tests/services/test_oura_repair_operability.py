@@ -9,8 +9,11 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import time_machine
+from cryptography.fernet import Fernet
 from pytest_mock import MockerFixture
-from sqlalchemy import Engine, delete, event, select, update
+from sqlalchemy import Engine, delete, event, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.integrations import rollup_queue
@@ -25,7 +28,7 @@ from app.services.providers.oura.data_247 import Oura247Data
 from app.services.providers.oura.strategy import OuraStrategy
 from scripts.oura_sleep_repair import SkipError, source, transaction
 from scripts.oura_sleep_repair import __main__ as cli
-from scripts.oura_sleep_repair.plan import snapshot
+from scripts.oura_sleep_repair.plan import Plan, snapshot
 from scripts.oura_sleep_repair.source import Scope
 from scripts.oura_sleep_repair.transaction import execute, preview
 from tests.factories import UserConnectionFactory, UserFactory
@@ -229,6 +232,123 @@ def selection_for(writer: Case) -> source.Selection:
     return source.Selection(**writer.scope.model_dump(exclude={"sessions", "windows"}), event_id=writer.key)
 
 
+@pytest.fixture
+def cli_request(
+    writer: Case,
+    engine: Engine,
+    tmp_path: Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    mocker.patch("app.database.SessionLocal", sessionmaker(engine))
+    monkeypatch.setenv("OW_REPAIR_DIR", str(tmp_path))
+    monkeypatch.setenv("OW_REPAIR_KEY", Fernet.generate_key().decode())
+    writer.items = [session(0, 480)]
+    writer.serve()
+    path = tmp_path / "request.json"
+    request = {"scope": writer.scope.model_dump(mode="json"), "approval": preview(writer.db, writer.scope)}
+    path.write_text(json.dumps(request))
+    path.chmod(0o600)
+    return path
+
+
+@pytest.mark.parametrize("writer", [True], indirect=True)
+@pytest.mark.parametrize("mode", ["--discover", "--dry-run", "--apply", "--undo"])
+def test_cli_postgres_contention(
+    writer: Case,
+    mode: str,
+    engine: Engine,
+    cli_request: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if mode == "--discover":
+        cli_request.write_text(json.dumps({"selection": selection_for(writer).model_dump(mode="json")}))
+    if mode == "--undo":
+        monkeypatch.setattr(sys, "argv", ["repair", "--apply"])
+        assert cli.main() == 0
+        capsys.readouterr()
+    before = writer.state()
+    files = {p: p.read_bytes() for p in cli_request.parent.iterdir()}
+    monkeypatch.setattr(sys, "argv", ["repair", mode])
+    with engine.begin() as blocker:
+        if mode in ("--discover", "--dry-run"):
+            # Plain SELECT waits for lock_timeout. The write modes use FOR UPDATE NOWAIT.
+            blocker.execute(text("LOCK TABLE user_connection IN ACCESS EXCLUSIVE MODE"))
+        else:
+            blocker.execute(
+                select(UserConnection.id).where(UserConnection.id == writer.scope.connection_id).with_for_update()
+            )
+        assert cli.main() == 1
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert json.loads(captured.out) == {"skipped": 1, "reason": "lock_or_timeout"}
+    assert writer.state() == before
+    assert {p: p.read_bytes() for p in cli_request.parent.iterdir()} == files
+
+
+@pytest.mark.parametrize("writer", [True], indirect=True)
+def test_cli_postgres_cancellation_rolls_back(
+    writer: Case,
+    cli_request: Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["repair", "--apply"])
+    before = writer.state()
+    write = transaction._write
+
+    def cancel_after_write(db: Session, plan: Plan) -> None:
+        write(db, plan)
+        db.execute(text("SET LOCAL statement_timeout = '20ms'"))
+        db.execute(text("SELECT pg_sleep(1)"))
+
+    attempt = mocker.patch.object(transaction, "_write", side_effect=cancel_after_write)
+    assert cli.main() == 1
+    attempt.assert_called_once()
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert json.loads(captured.out) == {"skipped": 1, "reason": "lock_or_timeout"}
+    assert writer.state() == before
+    assert list(cli_request.parent.iterdir()) == [cli_request]
+
+
+@pytest.mark.parametrize("writer", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("attribute", "code", "reason"),
+    [
+        ("sqlstate", "55P03", "lock_or_timeout"),
+        ("pgcode", "57014", "lock_or_timeout"),
+        ("sqlstate", "23505", "invalid_input_or_operation_failed"),
+        ("sqlstate", None, "invalid_input_or_operation_failed"),
+        (None, None, "lock_or_timeout"),
+    ],
+)
+def test_cli_driver_error_privacy(
+    attribute: str | None,
+    code: str | None,
+    reason: str,
+    cli_request: Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["repair"])
+    error: Exception = TimeoutError()
+    if attribute:
+        original = Exception("55P03 57014 private driver message")
+        setattr(original, attribute, code)
+        error = DBAPIError("SELECT private_column", {"id": str(uuid4())}, original)
+    check = mocker.patch.object(transaction, "_schema", side_effect=error)
+    assert cli.main() == 1
+    check.assert_called_once()
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert json.loads(captured.out) == {"skipped": 1, "reason": reason}
+    assert list(cli_request.parent.iterdir()) == [cli_request]
+
+
 @pytest.mark.parametrize("writer", [True], indirect=True)
 def test_linked_paginated_discovery_roundtrip(writer: Case, statements: list[str]) -> None:
     db, scope = writer.db, writer.scope
@@ -392,6 +512,31 @@ def test_cursor_only_advance(writer: Case, method: str, phase: str) -> None:
     execute(db, scope, approved, None, receipt)
     with db.begin():
         assert db.get(EventRecord, writer.key) is not None
+
+
+@pytest.mark.parametrize("writer", [True], indirect=True)
+@pytest.mark.parametrize("reason", ["wrong_receipt", "token_unavailable"])
+def test_undo_after_token_refresh_or_expiry(writer: Case, statements: list[str], reason: str) -> None:
+    writer.items = [session(0, 480)]
+    writer.serve()
+    db, scope = writer.db, writer.scope
+    approved = preview(db, scope)
+    receipt = writer.repair(approved)
+    before = writer.state()
+    grant = db.get_one(UserConnection, scope.connection_id)
+    assert grant.token_expires_at is not None
+    when = grant.token_expires_at
+    if reason == "wrong_receipt":
+        identity = grant.provider_user_id
+        UserConnectionRepository().update_tokens(db, grant, str(uuid4()), str(uuid4()), 7200)
+        assert grant.provider_user_id == identity
+        when = datetime.now(UTC)
+    db.rollback()
+    statements.clear()
+    with time_machine.travel(when, tick=False), pytest.raises(SkipError, match=f"^{reason}$"):
+        execute(db, scope, approved, None, receipt)
+    assert set(statements) <= {"SET", "SELECT"}
+    assert writer.state() == before
 
 
 def test_cursor_checkpoint_bound_to_plan(writer: Case, statements: list[str]) -> None:
