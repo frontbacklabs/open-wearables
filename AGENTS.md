@@ -629,9 +629,13 @@ fork divergence.
     longer than the retry window so late deliveries cannot repopulate purged health
     data during normal retries. Candidate for upstreaming.
     Keep `delete_user_message_payloads` on `_payload_deletion_client` (FRO-12108): 180 s per
-    request and no SDK retries. Finding a user's messages can scan Svix's whole message
-    table, so the SDK's 15 s default fails the purge, and its instant retries start more
-    scans while the first still runs. The Celery task does the retrying.
+    request and no SDK retries. Finding a user's messages can scan every message in the
+    searched period, so the SDK's 15 s default can fail the purge, and its instant retries
+    start more scans while the first still runs. The Celery task does the retrying.
+    Keep its `after` filter (FRO-12109): payload retention plus one day, taken from
+    `OUTGOING_WEBHOOK_PAYLOAD_RETENTION_DAYS`. Older messages have no payload left.
+    Lowering the setting leaves payloads sent under the longer one outside the search
+    until they expire, so delete those separately if that matters.
 50. **Overlapping sleep counts once (FRO-11978).** On upstream sync, keep both halves:
     - Writes: `EventRecordRepository.replace_overlapping_sleep`, called through
       `event_record_service` by Garmin's `process_items_batch` and `save_sleep_data` before
