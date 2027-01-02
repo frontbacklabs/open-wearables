@@ -1,13 +1,18 @@
 """Compare-and-swap a whole batch and restore its exact PostgreSQL values."""
 
 from collections.abc import Callable
+from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, insert, text, update
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESSIV
+from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import DETAIL_MODELS, EventRecord, SleepDetails
-from scripts.oura_sleep_repair import Item, encode, require
+from app.utils.config_utils import derive_secret
+from scripts.oura_sleep_repair import Item, SkipError, encode, require
 from scripts.oura_sleep_repair.plan import (
     TABLES,
     Images,
@@ -17,9 +22,12 @@ from scripts.oura_sleep_repair.plan import (
     build,
     context_digest,
     digest,
+    inventory,
+    prove_provenance,
     snapshot,
+    validate_record,
 )
-from scripts.oura_sleep_repair.source import Scope, fetch, provider
+from scripts.oura_sleep_repair.source import Scope, Selection, fetch, provider
 
 
 def _schema(db: Session) -> None:
@@ -135,17 +143,81 @@ def _configure(db: Session) -> None:
     db.execute(text("SET LOCAL lock_timeout = '2s'"))
 
 
+def _read_only(db: Session) -> None:
+    db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+    _configure(db)
+
+
+def discover(db: Session, selection: Selection) -> tuple[Item, Item | None]:
+    selection.check()
+    with db.begin():
+        _read_only(db)
+        owner = account(db, selection, False)
+        _schema(db)
+        state = snapshot(db, selection, False)
+        matches = [row for row in state.events if row.id == selection.event_id]
+        require(len(matches) == 1, "missing_stored_night")
+        validate_record(selection, state, matches[0])
+        before = state.fingerprint()
+    items = fetch(selection, owner.token, owner.identity)
+    # A disconnect, erasure or sleep edit during pagination invalidates even
+    # a read-only inventory. Never export a key belonging to a different row.
+    with db.begin():
+        _read_only(db)
+        current = account(db, selection, False)
+        require(current.version == owner.version, "changed_grant")
+        _check_cursor(current.cursor, owner.cursor)
+        state = snapshot(db, selection, False)
+        require(state.fingerprint() == before, "changed_state")
+        row = next(row for row in state.events if row.id == selection.event_id)
+        result, candidates = inventory(selection, row, state, items, current.linked)
+        if candidates:
+            conflict = select(EventRecord.id).where(
+                EventRecord.data_source_id == selection.source_id,
+                EventRecord.id != selection.event_id,
+                EventRecord.external_id.in_(candidates["sessions"]),
+            )
+            require(db.scalar(conflict.limit(1)) is None, "unlisted_record")
+        return result, candidates
+
+
+def _cursor_cipher() -> AESSIV:
+    # Deterministic authenticated encryption keeps repeated previews identical
+    # without printing the sync time. Bind the minimum cursor to this exact plan.
+    return AESSIV(bytes.fromhex(derive_secret(settings.secret_key, "oura-repair-cursor")))
+
+
+def _check_cursor(current: datetime | None, minimum: datetime | None) -> None:
+    require(minimum is None or (current is not None and current >= minimum), "regressed_cursor")
+
+
+def _check_approval(approval: Item, expected: Item, cursor: datetime | None) -> None:
+    checkpoint = approval.get("cursor")
+    if not isinstance(checkpoint, str) or encode(approval) != encode({**expected, "cursor": checkpoint}):
+        raise SkipError("stale_plan")
+    try:
+        sealed = bytes.fromhex(checkpoint)
+        require(sealed.hex() == checkpoint, "stale_plan")
+        value = _cursor_cipher().decrypt(sealed, [expected["digest"].encode()])
+    except (InvalidTag, ValueError) as error:
+        raise SkipError("stale_plan") from error
+    _check_cursor(cursor, datetime.fromisoformat(value.decode()) if value else None)
+
+
 def preview(db: Session, scope: Scope) -> Item:
     scope.check()
     with db.begin():
-        db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-        _configure(db)
-        token, identity, owner = account(db, scope, False)
-        items = fetch(scope, token, identity)
+        _read_only(db)
+        owner = account(db, scope, False)
+        items = fetch(scope, owner.token, owner.identity)
         _schema(db)
         state = snapshot(db, scope, False)
+        prove_provenance(owner, scope, items, state)
         plan = build(scope, items, state)
-        return plan.summary(context_digest(scope, owner, items), state)
+        summary = plan.summary(context_digest(scope, owner.version, items), state)
+        cursor = owner.cursor.isoformat().encode() if owner.cursor else b""
+        summary["cursor"] = _cursor_cipher().encrypt(cursor, [summary["digest"].encode()]).hex()
+        return summary
 
 
 def execute(
@@ -156,32 +228,44 @@ def execute(
     require((save is None) != (receipt is None), "invalid_mode")
     with provider().sleep_lock(scope.user_id) as renew:
         with db.begin():
-            db.execute(text("SET TRANSACTION READ ONLY"))
-            token, identity, owner = account(db, scope, False)
-        items = fetch(scope, token, identity)
+            _read_only(db)
+            initial = account(db, scope, False)
+        items = fetch(scope, initial.token, initial.identity)
         renew()
         with db.begin():
             _configure(db)
             _schema(db)
-            require(account(db, scope, True)[2] == owner, "changed_grant")
-            context = context_digest(scope, owner, items)
+            owner = account(db, scope, True)
+            require(owner.version == initial.version, "changed_grant")
+            _check_cursor(owner.cursor, initial.cursor)
+            context = context_digest(scope, owner.version, items)
             if receipt is not None:
                 require(
                     receipt["context"] == context and encode(receipt["approval"]) == encode(approval), "wrong_receipt"
                 )
                 current = snapshot(db, scope, True, tuple(receipt["previous_ids"]))
+                _check_cursor(initial.cursor, datetime.fromisoformat(receipt["cursor"]) if receipt["cursor"] else None)
+                prove_provenance(owner, scope, items, current)
                 _restore(db, receipt, current)
                 require(digest(snapshot(db, scope, True).images) == receipt["before"], "undo_mismatch")
             elif save is not None:
                 before = snapshot(db, scope, True)
+                prove_provenance(owner, scope, items, before)
                 plan = build(scope, items, before)
                 expected = plan.summary(context, before)
-                require(encode(approval) == encode(expected), "stale_plan")
+                _check_approval(approval, expected, initial.cursor)
                 require(any(expected["counts"].values()), "already_current")
                 inserted = _write(db, plan)
                 after = snapshot(db, scope, True)
                 verified = build(scope, items, after)
                 require(not any(verified.summary(context, after)["counts"].values()), "post_mismatch")
-                save({"approval": expected, "context": context, **_backup(plan, before, after, inserted)})
-            require(account(db, scope, True)[2] == owner, "changed_grant")
+                save(
+                    {
+                        "approval": approval,
+                        "context": context,
+                        "cursor": owner.cursor.isoformat() if owner.cursor else None,
+                        **_backup(plan, before, after, inserted),
+                    }
+                )
+            require(account(db, scope, True) == owner, "changed_grant")
             renew()

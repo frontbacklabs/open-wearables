@@ -1,11 +1,13 @@
 """Read a versioned scope and calculate the complete replacement before any DML."""
 
 import hashlib
+import hmac
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+from pydantic import TypeAdapter
 from sqlalchemy import literal_column, or_, select
 from sqlalchemy.orm import Session
 
@@ -23,12 +25,13 @@ from app.models import (
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName
 from app.services.event_record_service import event_record_service
-from app.services.providers.oura.sleep_nights import merge_night, nights_to_store_together
+from app.services.providers.oura.sleep_nights import merge_night, nights_to_store_together, session_ids
+from app.utils.config_utils import derive_secret
 from app.utils.dates import local_date
 from scripts.oura_sleep_repair import Item, encode, require
-from scripts.oura_sleep_repair.source import Scope, Window, whole_nights
+from scripts.oura_sleep_repair.source import Scope, Selection, Target, Window, surrounding_nights, whole_nights
 
-VERSION = 1
+VERSION = 2
 TABLES = (EventRecord, SleepDetails, EventRecordAggregate, HealthScore)
 Images = dict[str, dict[str, str]]
 
@@ -37,11 +40,28 @@ def digest(value: object) -> str:
     return hashlib.sha256(encode(value)).hexdigest()
 
 
-def account(db: Session, scope: Scope, lock: bool) -> tuple[str, str, str]:
+@dataclass(frozen=True)
+class Account:
+    token: str = field(repr=False)
+    identity: str = field(repr=False)
+    version: str
+    cursor: datetime | None
+    linked: bool
+    updated_at: datetime
+
+
+def account(db: Session, scope: Target, lock: bool) -> Account:
     """Read fresh after the fetch, including the row generations, even across revoke/reconnect."""
 
     def read(model: Any, *where: Any) -> tuple[Any, str]:
-        query = select(model, literal_column("xmin::text || ':' || ctid::text")).where(*where).limit(2)
+        # Include every persisted grant column, including credential ciphertext.
+        # Only the routine sync cursor has an independent monotonic check.
+        version = (
+            "(to_jsonb(user_connection) - 'last_synced_at')::text"
+            if model is UserConnection
+            else "xmin::text || ':' || ctid::text"
+        )
+        query = select(model, literal_column(version)).where(*where).limit(2)
         if lock:
             query = query.with_for_update(nowait=True)
         rows = db.execute(query.execution_options(populate_existing=True)).all()
@@ -65,7 +85,7 @@ def account(db: Session, scope: Scope, lock: bool) -> tuple[str, str, str]:
     )
     require(
         source.id == scope.source_id
-        and source.user_connection_id == connection.id
+        and source.user_connection_id in (None, connection.id)
         and source.created_at >= connection.created_at,
         "ambiguous_source",
     )
@@ -79,8 +99,36 @@ def account(db: Session, scope: Scope, lock: bool) -> tuple[str, str, str]:
         .limit(2)
     ).all()
     require(len(owners) == 1, "ambiguous_account")
-    version = digest([user_version, grant_version, source_version, connection.provider_user_id])
-    return connection.access_token, connection.provider_user_id, version
+    linked = source.user_connection_id is not None
+    if not linked:
+        require(
+            source.source == "oura"
+            and source.device_id is None
+            and source.source_app_id is None
+            and source.device_model is None,
+            "ambiguous_source",
+        )
+        if isinstance(scope, Scope):
+            # A grant rotation and a reconnect are indistinguishable here.
+            require(source.created_at >= connection.updated_at, "ambiguous_grant_history")
+            anchor = select(EventRecord.id).where(
+                EventRecord.data_source_id == scope.source_id,
+                EventRecord.category == EventCategory.SLEEP,
+                EventRecord.external_id.in_(scope.sessions),
+                EventRecord.start_datetime > scope.start,
+                EventRecord.end_datetime < scope.end,
+            )
+            require(db.scalar(anchor.limit(1)) is not None, "unverified_provenance")
+    key = derive_secret(settings.secret_key, "oura-repair-grant").encode()
+    version = hmac.new(key, encode([user_version, grant_version, source_version]), hashlib.sha256).hexdigest()
+    return Account(
+        connection.access_token,
+        connection.provider_user_id,
+        version,
+        connection.last_synced_at,
+        linked,
+        connection.updated_at,
+    )
 
 
 @dataclass
@@ -96,10 +144,11 @@ class State:
         return digest([self.images, self.versions])
 
 
-def snapshot(db: Session, scope: Scope, lock: bool, previous_ids: tuple[str, ...] = ()) -> State:
+def snapshot(db: Session, scope: Scope | Selection, lock: bool, previous_ids: tuple[str, ...] = ()) -> State:
     """Include neighboring sleeps and dependencies in the guard, never in the allowlist."""
     repo = event_record_service.crud
-    args = (db, scope.user_id, "oura", scope.start, scope.end, [*scope.sessions, *previous_ids])
+    sessions = scope.sessions if isinstance(scope, Scope) else []
+    args = (db, scope.user_id, "oura", scope.start, scope.end, [*sessions, *previous_ids])
     if lock:
         repo.lock_sleep_in_window(*args)
     ids = repo.sleep_in_window(*args).with_entities(EventRecord.id).limit(257).subquery()
@@ -215,6 +264,81 @@ def _covered(span: Window, sessions: list[Window]) -> bool:
     return start >= end
 
 
+def validate_record(target: Target, state: State, row: EventRecord) -> None:
+    require(
+        row.data_source_id == target.source_id
+        and row.external_id
+        and row.zone_offset
+        and row.type == "sleep_session"
+        and row.source_name == "Oura"
+        and local_date(row.end_datetime, row.zone_offset) in target.days
+        and target.start < row.start_datetime < row.end_datetime < target.end,
+        "ambiguous_record",
+    )
+    detail = state.details.get(row.id)
+    require(
+        detail and detail.is_nap is False and detail.sleep_stages and not detail.provider_state, "nap_or_incomplete"
+    )
+
+
+def prove_provenance(owner: Account, scope: Scope, items: list[Item], state: State) -> None:
+    """An unlinked source can only refresh one already-identical key and interval in place."""
+    if owner.linked:
+        return
+    require(len(scope.windows) == len(scope.sessions) == 1, "unverified_provenance")
+    span = scope.windows[0]
+    key = scope.sessions[0]
+    matches = [r for r in state.events if r.external_id == key or overlaps(window(r), span)]
+    require(len(matches) == 1, "unverified_provenance")
+    row = matches[0]
+    validate_record(scope, state, row)
+    require(
+        row.external_id == key and window(row) == span and row.created_at >= owner.updated_at, "unverified_provenance"
+    )
+    groups = whole_nights(scope, items)
+    require(len(groups) == 1 and len(groups[0]) == 1 and window(groups[0][0][0]) == span, "unverified_provenance")
+
+
+def inventory(
+    selection: Selection, row: EventRecord, state: State, items: list[Item], linked: bool
+) -> tuple[Item, Item | None]:
+    """Construct a hypothetical scope in memory only. Never expand to a second stored event."""
+    old = window(row)
+    proposed = []
+    keys = []
+    for group in surrounding_nights(selection, items):
+        span = window(merge_night(group)[0])
+        if overlaps(span, old):
+            proposed.append(span)
+            keys.extend(session_ids(group))
+        else:
+            require(row.external_id not in session_ids(group), "moved_session")
+    result: Item = {"sessions": len(keys), "nights": len(proposed), "unverified_provenance": int(not linked)}
+    if not keys:
+        return {**result, "reason": "absent"}, None
+    for other in state.events:
+        if other.id != row.id:
+            require(
+                not any(overlaps(window(other), w) for w in proposed),
+                "unlisted_record",
+            )
+    require(len(keys) <= 16 and len(set([old, *proposed])) <= 16, "oversize_window")
+    scope = Scope(
+        **selection.model_dump(exclude={"event_id"}), sessions=keys, windows=list(dict.fromkeys([old, *proposed]))
+    )
+    scope.check()
+    plan = build(scope, items, state)
+    changed = plan.inserts or any(plan.updates.values()) or any(plan.removed.values())
+    result["reason"] = "candidate_replacement" if changed else "unchanged"
+    windows = TypeAdapter(list[Window])
+    return result, {
+        "sessions": keys,
+        "stored": windows.dump_python([old], mode="json"),
+        "proposed": windows.dump_python(proposed, mode="json"),
+        "provenance": "linked" if linked else "unverified",
+    }
+
+
 def build(scope: Scope, items: list[Item], state: State) -> Plan:
     groups = whole_nights(scope, items)
     nights = [merge_night(group) for group in groups]
@@ -227,18 +351,7 @@ def build(scope: Scope, items: list[Item], state: State) -> Plan:
         if not matches:
             continue
         require(row.data_source_id == scope.source_id and window(row) in scope.windows, "unlisted_record")
-        require(
-            row.external_id
-            and row.zone_offset
-            and row.type == "sleep_session"
-            and row.source_name == "Oura"
-            and local_date(row.end_datetime, row.zone_offset) in scope.days,
-            "ambiguous_record",
-        )
-        detail = state.details.get(row.id)
-        require(
-            detail and detail.is_nap is False and detail.sleep_stages and not detail.provider_state, "nap_or_incomplete"
-        )
+        validate_record(scope, state, row)
         # A split may expose a real gap. Every previously recorded stage must still have
         # positive source coverage. A matching id alone cannot erase the old window.
         for stage in state.details[row.id].sleep_stages or []:

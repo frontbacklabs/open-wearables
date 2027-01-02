@@ -572,9 +572,11 @@ fork divergence.
     which the webhook task retries after the error's own delay, for longer than one holder can keep
     the lock. redis' `LockError` is a `ValueError`, which the task does not retry. Without
     this every sync appends the stages again. Only for a provider that is the one writer of its
-    sleep. Keep the operator-only `backend/scripts/oura_sleep_repair` preview and guarded
-    transaction aligned with those helpers. Routing historical repairs through normal sync
-    would emit events and allow unapproved neighboring changes. Candidate for upstreaming.
+    sleep. Keep the operator-only `backend/scripts/oura_sleep_repair` discovery, preview and
+    guarded transaction aligned with those helpers. Preserve `prove_provenance` for unlinked
+    sources and the separate monotonic sync cursor check in `transaction.py`. Overlap alone
+    cannot prove ownership, and routine cursor advances must keep undo usable. Routing repairs
+    through sync would emit events and allow unapproved neighboring changes. Candidate for upstreaming.
 41. **Fork sample ownership (FRO-9130).** Keep `SampleOwner` in
     `backend/app/models/sample_owner.py`, its registration and migration
     `f09130aa1201`. Its composite FK follows sample rekeys and cascades all

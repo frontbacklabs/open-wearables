@@ -1,4 +1,4 @@
-"""Run with python -m scripts.oura_sleep_repair [--dry-run | --apply | --undo]."""
+"""Run with python -m scripts.oura_sleep_repair [--discover | --dry-run | --apply | --undo]."""
 
 import json
 import logging
@@ -30,28 +30,44 @@ def read(directory: int, name: str, limit: int) -> bytes:
         return data
 
 
+def create_private(directory: int, name: str, data: bytes) -> None:
+    try:
+        fd = os.open(name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_EXCL, 0o600, dir_fd=directory)
+    except FileExistsError as error:
+        raise SkipError("output_exists") from error
+    with os.fdopen(fd, "wb") as stream:
+        _private(fd)
+        stream.write(data)
+        stream.flush()
+        os.fsync(fd)
+    os.fsync(directory)
+
+
 def save(directory: int, cipher: Fernet, receipt: Item) -> None:
     plain = encode(receipt)
     ciphertext = cipher.encrypt(plain)
     require(len(ciphertext) <= LIMIT, "oversize_backup")
-    fd = os.open(BACKUP, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_EXCL, 0o600, dir_fd=directory)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(ciphertext)
-        stream.flush()
-        os.fsync(fd)
-    os.fsync(directory)
+    create_private(directory, BACKUP, ciphertext)
     require(cipher.decrypt(read(directory, BACKUP, LIMIT)) == plain, "backup_failed")
 
 
 def run(directory: int, args: list[str]) -> Item:
     # Keep settings validation and driver initialization inside the sanitized error boundary.
     from app.database import SessionLocal
-    from scripts.oura_sleep_repair.source import Scope
-    from scripts.oura_sleep_repair.transaction import execute, preview
+    from scripts.oura_sleep_repair.source import Scope, Selection
+    from scripts.oura_sleep_repair.transaction import discover, execute, preview
 
-    require(args in ([], ["--dry-run"], ["--apply"], ["--undo"]), "invalid_mode")
+    require(args in ([], ["--discover"], ["--dry-run"], ["--apply"], ["--undo"]), "invalid_mode")
     _private(directory)
     request = json.loads(read(directory, "request.json", 32768), object_pairs_hook=unique_fields)
+    if args == ["--discover"]:
+        require(set(request) == {"selection"}, "invalid_request")
+        selection = Selection.model_validate_json(encode(request["selection"]), strict=True)
+        with SessionLocal() as db:
+            result, candidates = discover(db, selection)
+        if candidates is not None:
+            create_private(directory, "candidates.json", encode(candidates))
+        return result
     require(set(request) in ({"scope"}, {"scope", "approval"}), "invalid_request")
     scope = Scope.model_validate_json(encode(request["scope"]), strict=True)
     scope.check()

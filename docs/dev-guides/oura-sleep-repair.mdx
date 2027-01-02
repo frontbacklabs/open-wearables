@@ -14,17 +14,71 @@ Keep the same code revision and database through undo.
 Use a dedicated operator account and a fresh, durable directory outside the checkout.
 Set `OW_REPAIR_DIR` to its absolute path. Use mode `0700` for the directory and
 `0600` for `request.json`, owned by the operator. Use regular single-link files.
-Keep inputs, approvals and receipts off shared logs and tickets. Disable shell tracing.
+Keep inputs, inventories, approvals and receipts off shared logs and tickets. Disable shell tracing.
 
-Create a JSON object containing only `scope`. Supply the following fields privately
-from an independently verified inventory. The command accepts no inline identifiers.
+## Discover the current sessions
+
+When the current Oura keys are unknown, put only a `selection` object in
+`request.json`. Supply the first four fields below and the stored event key.
+Use the internal event UUID even if Oura has changed the session key.
+The command accepts identifiers only through the private request.
 
 | Field | Required value |
 | --- | --- |
 | `user_id` | One exact string account key |
 | `connection_id` | UUID of its active Oura grant with an unexpired token and confirmed provider identity |
-| `source_id` | UUID of its sole Oura source, directly linked to that grant and created at or after it |
+| `source_id` | UUID of its sole Oura source created at or after that grant. See the ownership rules below. |
 | `days` | One to seven unique ISO wake dates within seven calendar days, ending at least three UTC dates ago |
+| `event_id` | UUID of one stored sleep on that source within the selected wake dates |
+
+Run `uv run python -m scripts.oura_sleep_repair --discover`. Discovery checks the
+grant and stored record in a read-only transaction, verifies Oura identity and
+reads paginated sleep by GET with two surrounding dates on each side. It rechecks
+ownership and stored state in a second read-only transaction after the fetch.
+The surrounding dates help detect neighbors and constituent sessions. They grant
+no additional scope. No token refresh or source metadata update occurs.
+
+Standard output contains counts and a fixed reason. Use a fresh directory for
+each discovery. For a complete match the command exclusively creates
+`candidates.json` with mode `0600`. This is a private plaintext inventory on
+operator-controlled storage. Inspect it privately and discard it after review.
+
+- `unchanged` means the stored night already matches. Stop.
+- `candidate_replacement` means the proposed whole night differs. Review
+  `sessions`, the `stored` and `proposed` windows, and `provenance` in the file.
+- `absent` means the completed fetch has no matching night. Stop. Absence never
+  authorizes deletion.
+- Exit one with `skipped` and a reason such as `partial_fetch`, `incomplete_stages`,
+  `uncovered_stage` or `unlisted_record` means stop. Discovery excludes unrelated
+  nights and refuses to include another stored event, even for an overlapping pair.
+  Retrieve a complete, independently verified inventory for such a pair before preview.
+
+### Check ownership
+
+The provider identity must match the sole active grant for that Oura account.
+A non-null source link must point to the selected grant. A normal Oura writer can
+leave the link null. Discovery accepts the canonical Oura source without device
+or app overrides and reports `unverified_provenance` equal to one in this case.
+An inventory establishes neither approval nor write authority.
+
+For an unlinked source, preview, apply and undo require a single stored event and
+a single fresh session with the **same surviving provider key and exact interval**.
+Only an in-place refresh qualifies. Both source and event must have been created
+at or after the grant's last material update. A later token rotation can be
+indistinguishable from a reconnect, so even a valid rotation can block this path.
+A new key alone, an adjacent matching key, a moved interval, a split or a merged
+pair lacks the required proof. Stop on `unverified_provenance` or
+`ambiguous_grant_history`. Leave the source link untouched.
+
+## Construct the exact allowlist
+
+Create a separate private request containing only `scope`. Copy the verified
+`user_id`, `connection_id`, `source_id` and `days`. Omit `event_id`. Add the
+following fields after reviewing the inventory. Discovery leaves the request
+untouched and never supplies approval.
+
+| Field | Required value |
+| --- | --- |
 | `windows` | One to sixteen unique pairs of ISO timestamps with offsets. Include every old and proposed whole-night start and end, including each side of a split. Each span is at most two days. |
 | `sessions` | One to sixteen unique current Oura session keys, including every constituent of each selected night |
 
@@ -36,7 +90,8 @@ sleep with two days on each side, without refreshing credentials. Only the night
 fields feed the repair. Sample time series, sync status and webhooks stay outside
 the write set.
 
-Exit zero returns `version`, `counts` and `digest`. Review inserts, updates and
+Exit zero returns `version`, `counts`, `digest` and an opaque authenticated
+`cursor` checkpoint. Review inserts, updates and
 deletes per table, including cascaded details, aggregates and scores. A zero count
 across all operations means stop. A changed session key can replace an event and
 its children. An unlinked provider sleep score is removed only at an abandoned end.
@@ -46,6 +101,16 @@ For an approved change, copy the complete preview result verbatim into a sibling
 `approval` field beside `scope`. The digest binds the request, grouping configuration,
 source response, account and row generations, neighboring sleeps and planned changes.
 Keep the original approval through undo. A new preview cannot substitute for it.
+
+Use the same application secret and code revision throughout. Version two
+requires a fresh preview for any earlier plan. A routine advance of
+`last_synced_at` is allowed between preview, apply and undo. The checkpoint
+protects the preview minimum and the encrypted receipt records the apply minimum.
+A reset or regression below an observed minimum stops the operation. Each other
+grant column, including creation and update times, identity, status, client,
+scope, expiry and credentials, is bound to the plan. Reauthorization, including
+to the same provider account, invalidates the approval and receipt. Edits to
+the user, source, sleeps or dependencies still invalidate their row versions.
 
 ## Apply and verify
 
@@ -83,5 +148,5 @@ Exit one returns `skipped` and a reason for the entire request.
   privately before any retry. Receipt existence alone cannot establish success.
   Never overwrite a receipt or reuse a directory for another operation.
 
-Treat the receipt and request as sensitive account data. Restrict access throughout
+Treat the inventory, receipt and request as sensitive account data. Restrict access throughout
 the approved recovery period and remove them and the separate key at expiry or erasure.

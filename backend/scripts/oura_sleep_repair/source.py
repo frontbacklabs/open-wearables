@@ -22,25 +22,19 @@ from scripts.oura_sleep_repair import Item, SkipError, require, unique_fields
 Window = tuple[datetime, datetime]
 
 
-class Scope(BaseModel):
+class Target(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     user_id: str = Field(min_length=1, max_length=255)
     connection_id: UUID
     source_id: UUID
     days: list[date] = Field(min_length=1, max_length=7)
-    windows: list[tuple[AwareDatetime, AwareDatetime]] = Field(min_length=1, max_length=16)
-    sessions: list[str] = Field(min_length=1, max_length=16)
 
     def check(self) -> None:
         require(self.user_id.strip() and self.user_id != "*", "invalid_scope")
-        require(all(x.strip() and len(x) <= 100 for x in self.sessions), "invalid_scope")
-        for values in (self.windows, self.sessions, self.days):
-            require(len(values) == len(set(values)), "invalid_scope")
+        require(len(self.days) == len(set(self.days)), "invalid_scope")
         require(max(self.days) - min(self.days) < timedelta(days=7), "invalid_scope")
         require(max(self.days) < datetime.now(UTC).date() - timedelta(days=2), "recent_day")
-        for start, end in self.windows:
-            require(self.start < start < end < self.end and end - start <= timedelta(days=2), "invalid_window")
 
     @property
     def start(self) -> datetime:
@@ -49,6 +43,23 @@ class Scope(BaseModel):
     @property
     def end(self) -> datetime:
         return datetime.combine(max(self.days) + timedelta(days=2), datetime.max.time(), UTC)
+
+
+class Selection(Target):
+    event_id: UUID
+
+
+class Scope(Target):
+    windows: list[tuple[AwareDatetime, AwareDatetime]] = Field(min_length=1, max_length=16)
+    sessions: list[str] = Field(min_length=1, max_length=16)
+
+    def check(self) -> None:
+        super().check()
+        require(all(x.strip() and len(x) <= 100 for x in self.sessions), "invalid_scope")
+        for values in (self.windows, self.sessions):
+            require(len(values) == len(set(values)), "invalid_scope")
+        for start, end in self.windows:
+            require(self.start < start < end < self.end and end - start <= timedelta(days=2), "invalid_window")
 
 
 def _get(client: httpx.Client, path: str, params: dict[str, str]) -> Item:
@@ -64,7 +75,7 @@ def _get(client: httpx.Client, path: str, params: dict[str, str]) -> Item:
         return page
 
 
-def fetch(scope: Scope, token: str, provider_user: str) -> list[Item]:
+def fetch(scope: Target, token: str, provider_user: str) -> list[Item]:
     """The sync paginator stores payloads and can refresh tokens. Use only these two GETs."""
     params = {"start_date": scope.start.date().isoformat(), "end_date": scope.end.strftime("%Y-%m-%dT23:59:59")}
     items: list[Item] = []
@@ -98,7 +109,7 @@ def fetch(scope: Scope, token: str, provider_user: str) -> list[Item]:
     raise SkipError("page_limit")
 
 
-def _validate(item: Item, scope: Scope) -> None:
+def _validate(item: Item, scope: Target) -> None:
     require(item["type"] in {"long_sleep", "sleep", "late_nap"}, "ambiguous_session")
     require(isinstance(item["id"], str) and item["id"].strip() and len(item["id"]) <= 100, "invalid_session")
     start, end = datetime.fromisoformat(item["bedtime_start"]), datetime.fromisoformat(item["bedtime_end"])
@@ -106,7 +117,7 @@ def _validate(item: Item, scope: Scope) -> None:
     require(start.tzinfo and end.tzinfo and start < end and day == end.date(), "ambiguous_time")
     require(scope.start.date() <= day <= scope.end.date(), "unexpected_day")
     require(end - start <= timedelta(days=1), "invalid_duration")
-    if item["id"] not in scope.sessions:
+    if not isinstance(scope, Scope) or item["id"] not in scope.sessions:
         return
     require(day in scope.days and not item.get("low_battery_alert"), "incomplete_session")
     duration = (end - start).total_seconds()
@@ -176,21 +187,25 @@ def provider() -> Oura247Data:
     return cast(Oura247Data, OuraStrategy().data_247)
 
 
-def whole_nights(scope: Scope, items: list[Item]) -> list[list[SleepSession]]:
+def surrounding_nights(scope: Target, items: list[Item]) -> list[list[SleepSession]]:
     try:
         for item in items:
             _validate(item, scope)
         ids = {item["id"] for item in items}
         require(len(ids) == len(items), "duplicate_session")
-        require(ids.issuperset(scope.sessions), "missing_session")
+        if isinstance(scope, Scope):
+            require(ids.issuperset(scope.sessions), "missing_session")
         normalized = provider().normalize_sleeps(items, scope.user_id)
         require(len(normalized) == len(items), "incomplete_source")
         require(0 <= settings.sleep_end_gap_minutes <= 1440, "unsupported_gap")
-        groups = group_nights([_session(item) for item in normalized], settings.sleep_end_gap_minutes)
+        return group_nights([_session(item) for item in normalized], settings.sleep_end_gap_minutes)
     except (KeyError, ValueError, TypeError, OverflowError) as error:
         raise SkipError("incomplete_source") from error
+
+
+def whole_nights(scope: Scope, items: list[Item]) -> list[list[SleepSession]]:
     chosen = []
-    for group in groups:
+    for group in surrounding_nights(scope, items):
         members = set(session_ids(group))
         if members.intersection(scope.sessions):
             require(members.issubset(scope.sessions), "unlisted_session")
