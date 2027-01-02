@@ -1,0 +1,98 @@
+"""Run with python -m scripts.oura_sleep_repair [--dry-run | --apply | --undo]."""
+
+import json
+import logging
+import os
+import stat
+import sys
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from scripts.oura_sleep_repair import Item, SkipError, encode, require, unique_fields
+
+BACKUP = "recovery.fernet"
+LIMIT = 16 * 1024 * 1024
+
+
+def _private(fd: int) -> None:
+    info = os.fstat(fd)
+    require(os.geteuid() == info.st_uid and not info.st_mode & 0o077, "unsafe_permissions")
+
+
+def read(directory: int, name: str, limit: int) -> bytes:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        _private(fd)
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe_file")
+        data = stream.read(limit + 1)
+        require(len(data) <= limit, "oversize_file")
+        return data
+
+
+def save(directory: int, cipher: Fernet, receipt: Item) -> None:
+    plain = encode(receipt)
+    ciphertext = cipher.encrypt(plain)
+    require(len(ciphertext) <= LIMIT, "oversize_backup")
+    fd = os.open(BACKUP, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_EXCL, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(ciphertext)
+        stream.flush()
+        os.fsync(fd)
+    os.fsync(directory)
+    require(cipher.decrypt(read(directory, BACKUP, LIMIT)) == plain, "backup_failed")
+
+
+def run(directory: int, args: list[str]) -> Item:
+    # Keep settings validation and driver initialization inside the sanitized error boundary.
+    from app.database import SessionLocal
+    from scripts.oura_sleep_repair.source import Scope
+    from scripts.oura_sleep_repair.transaction import execute, preview
+
+    require(args in ([], ["--dry-run"], ["--apply"], ["--undo"]), "invalid_mode")
+    _private(directory)
+    request = json.loads(read(directory, "request.json", 32768), object_pairs_hook=unique_fields)
+    require(set(request) in ({"scope"}, {"scope", "approval"}), "invalid_request")
+    scope = Scope.model_validate_json(encode(request["scope"]), strict=True)
+    scope.check()
+    with SessionLocal() as db:
+        if not args or args == ["--dry-run"]:
+            return preview(db, scope)
+        require("approval" in request, "approval_required")
+        try:
+            cipher = Fernet(os.environ["OW_REPAIR_KEY"].encode("ascii"))
+        except (KeyError, ValueError) as error:
+            raise SkipError("invalid_recovery_key") from error
+        if args == ["--apply"]:
+            execute(db, scope, request["approval"], lambda data: save(directory, cipher, data), None)
+            return {"applied": True}
+        receipt = json.loads(cipher.decrypt(read(directory, BACKUP, LIMIT)))
+        require(isinstance(receipt, dict), "invalid_receipt")
+        execute(db, scope, request["approval"], None, receipt)
+        return {"undone": True}
+
+
+def main() -> int:
+    try:
+        directory = os.open(os.environ["OW_REPAIR_DIR"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            result = run(directory, sys.argv[1:])
+        finally:
+            os.close(directory)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except SkipError as error:
+        reason = str(error)
+    except InvalidToken:
+        reason = "invalid_receipt"
+    except TimeoutError:
+        reason = "lock_or_timeout"
+    except Exception:
+        reason = "invalid_input_or_operation_failed"
+    print(json.dumps({"skipped": 1, "reason": reason}))
+    return 1
+
+
+if __name__ == "__main__":
+    logging.disable(logging.CRITICAL)
+    sys.exit(main())

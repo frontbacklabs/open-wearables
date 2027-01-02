@@ -1,0 +1,87 @@
+---
+title: "Repair a historical Oura night"
+description: "Preview one explicitly scoped replacement, approve its exact counts and retain an encrypted undo receipt."
+---
+
+Use this operator command for a stored Oura sleep with repeated stages after a revision.
+Each request covers one account and one connected set of overlapping sleeps. Handle
+unrelated nights in separate requests. Run from `backend` with the application's
+PostgreSQL configuration and access to the same Redis instance as the sleep writers.
+Keep the same code revision and database through undo.
+
+## Prepare a private request
+
+Use a dedicated operator account and a fresh, durable directory outside the checkout.
+Set `OW_REPAIR_DIR` to its absolute path. Use mode `0700` for the directory and
+`0600` for `request.json`, owned by the operator. Use regular single-link files.
+Keep inputs, approvals and receipts off shared logs and tickets. Disable shell tracing.
+
+Create a JSON object containing only `scope`. Supply the following fields privately
+from an independently verified inventory. The command accepts no inline identifiers.
+
+| Field | Required value |
+| --- | --- |
+| `user_id` | One exact string account key |
+| `connection_id` | UUID of its active Oura grant with an unexpired token and confirmed provider identity |
+| `source_id` | UUID of its sole Oura source, directly linked to that grant and created at or after it |
+| `days` | One to seven unique ISO wake dates within seven calendar days, ending at least three UTC dates ago |
+| `windows` | One to sixteen unique pairs of ISO timestamps with offsets. Include every old and proposed whole-night start and end, including each side of a split. Each span is at most two days. |
+| `sessions` | One to sixteen unique current Oura session keys, including every constituent of each selected night |
+
+## Preview and approve
+
+Run `uv run python -m scripts.oura_sleep_repair` or add `--dry-run`.
+Preview uses a read-only repeatable-read transaction. It reads identity and paginated
+sleep with two days on each side, without refreshing credentials. Only the night
+fields feed the repair. Sample time series, sync status and webhooks stay outside
+the write set.
+
+Exit zero returns `version`, `counts` and `digest`. Review inserts, updates and
+deletes per table, including cascaded details, aggregates and scores. A zero count
+across all operations means stop. A changed session key can replace an event and
+its children. An unlinked provider sleep score is removed only at an abandoned end.
+The command does not recompute scores or downstream summaries.
+
+For an approved change, copy the complete preview result verbatim into a sibling
+`approval` field beside `scope`. The digest binds the request, grouping configuration,
+source response, account and row generations, neighboring sleeps and planned changes.
+Keep the original approval through undo. A new preview cannot substitute for it.
+
+## Apply and verify
+
+Inject `OW_REPAIR_KEY` through a protected process environment from a secret store.
+Use an independent Fernet key generated with `cryptography.fernet.Fernet.generate_key()`.
+Keep it recoverable separately from the directory. Never put it on a command line.
+
+Run `uv run python -m scripts.oura_sleep_repair --apply`. Expect `applied` to be true.
+Apply and undo acquire the normal Oura sleep lock, fetch again, verify the grant,
+take PostgreSQL advisory and row locks, and renew the lease before commit. Apply
+checks the approved plan and verifies that replanning yields zero changes.
+Before commit it exclusively creates, syncs and authenticates `recovery.fernet`.
+The receipt contains affected PostgreSQL row images, inserted keys and state digests.
+Repeat the default preview with the same request to check for zero changes.
+
+## Undo and failure handling
+
+Run `uv run python -m scripts.oura_sleep_repair --undo` with the original directory,
+key and request. Expect `undone` to be true. Undo checks the authenticated receipt,
+fresh source and exact post-state, removes inserted keys and restores the prior
+column values and relationships in one transaction. It verifies the restored values
+before commit. PostgreSQL creates new physical row versions during restoration.
+
+Exit one returns `skipped` and a reason for the entire request.
+
+- For missing coverage, a nap, an unlisted window, incomplete pagination, ambiguous
+  ownership or an inactive grant, stop. Missing data never authorizes removal.
+  Every stored stage and both boundaries need positive source coverage. A split
+  may expose a gap only where no stored stage would be discarded.
+- For `stale_plan`, inspect changes and start with a fresh preview. For
+  `changed_post_state`, `wrong_receipt`, a changed grant or erasure, stop undo.
+  Never force a restore. Even equal-value edits can invalidate approval.
+- A receipt may survive rollback, and a lost connection around commit can leave
+  the outcome uncertain. Preserve the original files and check the current state
+  privately before any retry. Receipt existence alone cannot establish success.
+  Never overwrite a receipt or reuse a directory for another operation.
+
+Treat the receipt and request as sensitive account data. Restrict access throughout
+the approved recovery period and remove them and the separate key at expiry or erasure.
